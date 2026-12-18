@@ -67,6 +67,12 @@ impl CliTransport for MockNextTransport {
                     }),
                     "next_rules_list" => json!({"saved_rules": [], "active_session_grants": 0}),
                     "next_rules_revoke" => json!({"rule_id": req["rule_id"], "revoked": true}),
+                    "next_vault_reload" => json!({
+                        "vaults": [
+                            {"id": "11111111-1111-4111-8111-111111111111", "name": "sandbox", "status": "reloaded", "reloaded": true}
+                        ],
+                        "reloaded_count": 1
+                    }),
                     _ => json!({"error": "invalid_request", "detail": "unexpected op"}),
                 };
                 let mut bytes = serde_json::to_vec(&resp).unwrap();
@@ -981,4 +987,41 @@ fn cli_binaries_and_parsers_handle_version_flags() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn keeper_agent_vault_reload_sends_next_vault_reload_rpc() {
+    let dir = tempdir().unwrap();
+    let transport = MockNextTransport::default();
+    let mut stdin = Cursor::new(Vec::<u8>::new());
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+
+    let code = run_keeper_agent_with(
+        [
+            "keeper-agent",
+            "vault",
+            "reload",
+            "--vault",
+            "sandbox",
+            "--json",
+        ],
+        dir.path(),
+        r"\\.\pipe\keeper-broker-test",
+        &transport,
+        &mut stdin,
+        &mut stdout,
+        &mut stderr,
+    )
+    .await;
+    assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&stderr));
+    let out: Value = serde_json::from_slice(&stdout).expect("json output");
+    assert_eq!(out["reloaded_count"], 1);
+    assert_eq!(out["vaults"][0]["status"], "reloaded");
+
+    let captured = transport.captured.lock().unwrap();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0]["operation"], "next_vault_reload");
+    assert_eq!(captured[0]["vault"], "sandbox");
+    assert_eq!(captured[0]["force"], true);
 }

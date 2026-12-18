@@ -196,6 +196,24 @@ pub struct RulesRevokeArgs {
     pub json: bool,
 }
 
+/// `vault` subcommands (`vault reload`).
+#[derive(Debug, Clone, Subcommand)]
+pub enum VaultCommand {
+    /// Check unlocked vaults for external `.kdbx` modifications and reload them in place.
+    Reload(VaultReloadArgs),
+}
+
+/// `vault reload [--vault <NAME_OR_UUID>] [--json]` arguments.
+#[derive(Debug, Clone, Args)]
+pub struct VaultReloadArgs {
+    /// Optional vault name or UUID filter (defaults to all unlocked vaults).
+    #[arg(long)]
+    pub vault: Option<String>,
+    /// Emit compact JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
 /// `doctor` — local diagnostics & ready-to-paste MCP JSON config for Windows/Ubuntu/Arch.
 #[derive(Debug, Clone, Args)]
 pub struct DoctorArgs {
@@ -971,6 +989,40 @@ pub async fn run_rules(
                 Value::String("next_rules_revoke".into()),
             );
             payload.insert("rule_id".to_owned(), Value::String(args.id));
+        }
+    }
+    attach_optional_context(&mut payload, config);
+    send_next_rpc(
+        Value::Object(payload),
+        config,
+        transport,
+        CLIENT_TIMEOUT,
+        stdout,
+        stderr,
+    )
+    .await
+}
+
+/// Executes `vault reload [--vault <NAME_OR_UUID>] [--json]`.
+pub async fn run_vault(
+    cmd: VaultCommand,
+    config: &CliRuntimeConfig,
+    transport: &dyn CliTransport,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    let mut payload = Map::new();
+    payload.insert("version".to_owned(), Value::from(PROTOCOL_VERSION));
+    match cmd {
+        VaultCommand::Reload(args) => {
+            payload.insert(
+                "operation".to_owned(),
+                Value::String("next_vault_reload".into()),
+            );
+            payload.insert("force".to_owned(), Value::Bool(true));
+            if let Some(vault) = args.vault {
+                payload.insert("vault".to_owned(), Value::String(vault));
+            }
         }
     }
     attach_optional_context(&mut payload, config);

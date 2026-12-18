@@ -76,6 +76,7 @@ pub const NEXT_OPERATIONS: &[&str] = &[
     "next_ssh_upload",
     "next_ssh_download",
     "next_vault_edit",
+    "next_vault_reload",
     "next_doctor_status",
     "next_pair_consumer",
 ];
@@ -666,6 +667,10 @@ impl ScopedBroker {
                     .await
             }
             "next_vault_edit" => self.handle_next_vault_edit(obj, attribution, ctx).await,
+            "next_vault_reload" => {
+                self.handle_next_vault_reload(obj, attribution, &ctx.caller)
+                    .await
+            }
             "next_approval_status" => self.handle_next_approval_status(obj).await,
             "next_rules_list" => self.handle_next_rules_list(obj).await,
             "next_rules_revoke" => self.handle_next_rules_revoke(obj).await,
@@ -1220,6 +1225,10 @@ impl ScopedBroker {
             .map(str::to_lowercase);
         let vault_filter = opt_string_field(obj, "vault")?.map(str::trim);
 
+        let _ = self
+            .refresh_unlocked_vaults_by_filter(vault_filter, false, true)
+            .await;
+
         let state = self.lock_state();
         let event_id = state.activity.begin(BeginActivity {
             uid: caller.uid,
@@ -1320,6 +1329,7 @@ impl ScopedBroker {
         self.check_not_paused()?;
 
         let raw_uri = req_nonempty_str(obj, "uri")?;
+        self.refresh_vaults_for_uris(&[raw_uri]).await;
         let state = self.lock_state();
         let event_id = state.activity.begin(BeginActivity {
             uid: caller.uid,
@@ -1497,6 +1507,8 @@ impl ScopedBroker {
         let json_body = obj.get("json").cloned();
         let raw_body = opt_string_field(obj, "body")?.map(ToOwned::to_owned);
 
+        self.refresh_vaults_for_uris(&[raw_uri]).await;
+
         let resolved = self
             .resolve_uri_in_workspace(raw_uri)
             .map_err(ResolveUriError::into_protocol)?;
@@ -1563,6 +1575,8 @@ impl ScopedBroker {
 
         // Post-wait re-validation: re-check pause state, workspace unlock/deny status, and keeper.origins.
         self.check_not_paused()?;
+        self.refresh_vaults_for_uris_with_cooldown(&[raw_uri], false)
+            .await;
         let resolved = self
             .resolve_uri_in_workspace(raw_uri)
             .map_err(ResolveUriError::into_protocol)?;
@@ -1784,6 +1798,12 @@ impl ScopedBroker {
             canonical_origins: Vec<String>,
         }
 
+        let proxy_uris: Vec<&str> = secrets_arr
+            .iter()
+            .filter_map(|item| item.as_object()?.get("uri")?.as_str())
+            .collect();
+        self.refresh_vaults_for_uris(&proxy_uris).await;
+
         let mut bindings = Vec::with_capacity(secrets_arr.len());
         let mut all_origins = BTreeSet::new();
 
@@ -1913,6 +1933,9 @@ impl ScopedBroker {
 
         // Post-wait re-validation: re-check pause state, workspace unlock/deny status, and origins.
         self.check_not_paused()?;
+        let post_proxy_uris: Vec<&str> = bindings.iter().map(|b| b.raw_uri.as_str()).collect();
+        self.refresh_vaults_for_uris_with_cooldown(&post_proxy_uris, false)
+            .await;
         for b in &mut bindings {
             let refreshed = self
                 .resolve_uri_in_workspace(&b.raw_uri)
@@ -2111,6 +2134,20 @@ impl ScopedBroker {
         // Fast-fail exfil guardrail before approval or secret fetch!
         check_exfil_guardrail(&command, &file_vars, &[])?;
 
+        let mut all_run_uris: Vec<&str> = Vec::with_capacity(
+            env_specs.len() + file_specs.len() + usize::from(stdin_uri.is_some()),
+        );
+        for (_, u) in &env_specs {
+            all_run_uris.push(u.as_str());
+        }
+        for (_, _, u) in &file_specs {
+            all_run_uris.push(u.as_str());
+        }
+        if let Some(ref u) = stdin_uri {
+            all_run_uris.push(u.as_str());
+        }
+        self.refresh_vaults_for_uris(&all_run_uris).await;
+
         let mut resolved_env = Vec::with_capacity(env_specs.len());
         for (var, uri) in env_specs {
             validate_env_var_name(&var)?;
@@ -2255,6 +2292,20 @@ impl ScopedBroker {
 
         // Post-wait re-validation: re-check pause state and re-resolve every workspace URI.
         self.check_not_paused()?;
+        let mut post_run_uris: Vec<&str> = Vec::with_capacity(
+            resolved_env.len() + resolved_files.len() + usize::from(resolved_stdin.is_some()),
+        );
+        for (_, u, _) in &resolved_env {
+            post_run_uris.push(u.as_str());
+        }
+        for (_, _, u, _) in &resolved_files {
+            post_run_uris.push(u.as_str());
+        }
+        if let Some((ref u, _)) = resolved_stdin {
+            post_run_uris.push(u.as_str());
+        }
+        self.refresh_vaults_for_uris_with_cooldown(&post_run_uris, false)
+            .await;
         for (_, uri, r) in &mut resolved_env {
             *r = self
                 .resolve_uri_in_workspace(uri)
@@ -2528,6 +2579,8 @@ impl ScopedBroker {
             )
         })?;
 
+        self.refresh_vaults_for_uris(&[raw_uri]).await;
+
         let resolved = self
             .resolve_uri_in_workspace(raw_uri)
             .map_err(ResolveUriError::into_protocol)?;
@@ -2603,6 +2656,8 @@ impl ScopedBroker {
 
         // Post-wait re-validation: re-check pause state, registered consumer + scope, workspace
         // unlock/deny/autonomous status, and origins before fetching secret bytes.
+        self.refresh_vaults_for_uris_with_cooldown(&[raw_uri], false)
+            .await;
         let post_scope = self.registered_consumer_scope(consumer_id).ok_or_else(|| {
             proto_err(
                 ErrorCode::InvalidRequest,
@@ -2971,6 +3026,8 @@ impl ScopedBroker {
             _ => unreachable!(),
         };
 
+        let _ = self.check_and_reload_vault(vault_id, false, true).await;
+
         let entry_uri = SecretUri::id(vault_id, entry_id, SecretField::Password).to_uri_string();
         let resolved = self
             .resolve_uri_in_workspace(&entry_uri)
@@ -3061,6 +3118,7 @@ impl ScopedBroker {
 
         // Post-wait re-validation.
         self.check_not_paused()?;
+        let _ = self.check_and_reload_vault(vault_id, false, false).await;
         let resolved = self
             .resolve_uri_in_workspace(&entry_uri)
             .map_err(ResolveUriError::into_protocol)?;
@@ -3557,6 +3615,9 @@ impl ScopedBroker {
             Ok((reg.name.clone(), target_title))
         };
 
+        let _ = self
+            .check_and_reload_vault(edit_req.vault, false, false)
+            .await;
         let (vault_name, target_title) = validate_edit_target()?;
         let target_entry_id = edit_req
             .entry
@@ -3600,6 +3661,10 @@ impl ScopedBroker {
         };
 
         // Post-wait re-validation before mutating vault!
+        let _ = self
+            .check_and_reload_vault(edit_req.vault, false, false)
+            .await;
+        let _sync_guard = self.lock_vault_sync(edit_req.vault).await;
         let (vault_name, target_title) = validate_edit_target()?;
         let spec = edit_request_to_vault_spec(&edit_req, None)?;
 
@@ -3681,6 +3746,190 @@ impl ScopedBroker {
             resp.insert("result".to_owned(), Value::String(res));
         }
         Ok(Value::Object(resp))
+    }
+
+    async fn handle_next_vault_reload(
+        &self,
+        obj: &Map<String, Value>,
+        attribution: &Attribution,
+        caller: &CallerIdentity,
+    ) -> BrokerResult<Value> {
+        reject_unknown_keys(
+            obj,
+            &["version", "operation", "vault", "force", "context", "token"],
+        )?;
+        self.check_not_paused()?;
+
+        let vault_filter = opt_string_field(obj, "vault")?
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let force = opt_bool_field(obj, "force", true)?;
+
+        let matched_vaults: Vec<(Uuid, String, bool)> = {
+            let state = self.lock_state();
+            state
+                .workspace
+                .registry
+                .registrations()
+                .iter()
+                .filter(|reg| {
+                    vault_filter.is_none_or(|vf| {
+                        reg.name.eq_ignore_ascii_case(vf)
+                            || reg.id.hyphenated().to_string().eq_ignore_ascii_case(vf)
+                    })
+                })
+                .map(|reg| {
+                    let unlocked = state.workspace.owner_session(reg.id).is_some()
+                        && self.vault_provider().is_vault_unlocked(reg.id);
+                    (reg.id, reg.name.clone(), unlocked)
+                })
+                .collect()
+        };
+
+        if let Some(vf) = vault_filter {
+            if matched_vaults.is_empty() {
+                return Err(proto_err(
+                    ErrorCode::InvalidRequest,
+                    format!("Vault '{vf}' not found."),
+                )
+                .into());
+            }
+        }
+
+        let event_id = {
+            let state = self.lock_state();
+            state.activity.begin(BeginActivity {
+                uid: caller.uid,
+                os_sid: caller.os_sid.as_deref(),
+                context: attribution,
+                action: "next_vault_reload",
+                ..Default::default()
+            })?
+        };
+
+        let mut vaults_json = Vec::with_capacity(matched_vaults.len());
+        let mut reloaded_count = 0usize;
+        let mut unlocked_targets: Vec<(usize, Uuid, String)> = Vec::new();
+        let mut ordered_slots: Vec<Option<Value>> = vec![None; matched_vaults.len()];
+
+        for (idx, (vid, vname, was_unlocked)) in matched_vaults.into_iter().enumerate() {
+            if !was_unlocked {
+                ordered_slots[idx] = Some(json!({
+                    "id": vid.hyphenated().to_string(),
+                    "name": vname,
+                    "status": "locked",
+                    "reloaded": false,
+                }));
+            } else {
+                unlocked_targets.push((idx, vid, vname));
+            }
+        }
+
+        let map_status = |vid: Uuid,
+                          vname: String,
+                          status: crate::scoped::BrokerVaultReloadStatus|
+         -> (Value, bool) {
+            match status {
+                crate::scoped::BrokerVaultReloadStatus::Reloaded { fingerprint, .. } => (
+                    json!({
+                        "id": vid.hyphenated().to_string(),
+                        "name": vname,
+                        "status": "reloaded",
+                        "reloaded": true,
+                        "fingerprint": fingerprint,
+                    }),
+                    true,
+                ),
+                crate::scoped::BrokerVaultReloadStatus::Unchanged
+                | crate::scoped::BrokerVaultReloadStatus::CooldownSkipped => (
+                    json!({
+                        "id": vid.hyphenated().to_string(),
+                        "name": vname,
+                        "status": "unchanged",
+                        "reloaded": false,
+                    }),
+                    false,
+                ),
+                crate::scoped::BrokerVaultReloadStatus::Locked => (
+                    json!({
+                        "id": vid.hyphenated().to_string(),
+                        "name": vname,
+                        "status": "locked",
+                        "reloaded": false,
+                    }),
+                    false,
+                ),
+                crate::scoped::BrokerVaultReloadStatus::AuthFailed { .. } => (
+                    json!({
+                        "id": vid.hyphenated().to_string(),
+                        "name": vname,
+                        "status": "auth_failed",
+                        "reloaded": false,
+                        "detail": "External vault change could not be decrypted with the current key; kept existing unlocked snapshot.",
+                    }),
+                    false,
+                ),
+                crate::scoped::BrokerVaultReloadStatus::TransientError { detail, .. } => (
+                    json!({
+                        "id": vid.hyphenated().to_string(),
+                        "name": vname,
+                        "status": "transient_error",
+                        "reloaded": false,
+                        "detail": detail,
+                    }),
+                    false,
+                ),
+            }
+        };
+
+        if unlocked_targets.len() == 1 {
+            let (idx, vid, vname) = unlocked_targets.pop().expect("len == 1");
+            let status = self.check_and_reload_vault(vid, force, false).await;
+            let (row, did_reload) = map_status(vid, vname, status);
+            if did_reload {
+                reloaded_count += 1;
+            }
+            ordered_slots[idx] = Some(row);
+        } else if unlocked_targets.len() > 1 {
+            let mut join_set = tokio::task::JoinSet::new();
+            for (idx, vid, vname) in unlocked_targets {
+                let broker = self.clone();
+                join_set.spawn(async move {
+                    let status = broker.check_and_reload_vault(vid, force, false).await;
+                    (idx, vid, vname, status)
+                });
+            }
+            while let Some(res) = join_set.join_next().await {
+                if let Ok((idx, vid, vname, status)) = res {
+                    let (row, did_reload) = map_status(vid, vname, status);
+                    if did_reload {
+                        reloaded_count += 1;
+                    }
+                    ordered_slots[idx] = Some(row);
+                }
+            }
+        }
+
+        for slot in ordered_slots.into_iter().flatten() {
+            vaults_json.push(slot);
+        }
+
+        {
+            let state = self.lock_state();
+            let _ = state.activity.authorize(event_id, "Vault reload check");
+            let _ = state.activity.finish(
+                event_id,
+                FinishActivity {
+                    outcome: "Succeeded",
+                    ..Default::default()
+                },
+            );
+        }
+
+        Ok(json!({
+            "vaults": vaults_json,
+            "reloaded_count": reloaded_count,
+        }))
     }
 
     async fn handle_next_approval_status(&self, obj: &Map<String, Value>) -> BrokerResult<Value> {

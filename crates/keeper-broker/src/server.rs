@@ -159,6 +159,7 @@ fn is_state_mutating_operation(op: Option<&str>) -> bool {
                 | "next_approval_status"
                 | "next_rules_list"
                 | "next_doctor_status"
+                | "next_vault_reload"
         )
     )
 }

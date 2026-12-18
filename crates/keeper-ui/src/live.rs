@@ -551,6 +551,7 @@ pub struct LiveWorkspaceService {
     in_flight_presence_checks: Arc<Mutex<HashMap<Uuid, PresenceProbeSlot>>>,
     vault_op_locks: StdMutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
     in_flight_keyring_items: Arc<Mutex<HashSet<String>>>,
+    vault_reload_poller_stop: Mutex<Option<watch::Sender<bool>>>,
 }
 
 struct InFlightKeyringGuard {
@@ -576,6 +577,7 @@ impl Drop for InFlightKeyringGuard {
 
 impl Drop for LiveWorkspaceService {
     fn drop(&mut self) {
+        self.stop_vault_reload_poller();
         self.cancel_all_startup_retries();
     }
 }
@@ -879,6 +881,7 @@ impl LiveWorkspaceService {
             in_flight_presence_checks: Arc::new(Mutex::new(HashMap::new())),
             vault_op_locks: StdMutex::new(HashMap::new()),
             in_flight_keyring_items: Arc::new(Mutex::new(HashSet::new())),
+            vault_reload_poller_stop: Mutex::new(None),
         };
 
         if initial_locked {
@@ -1110,6 +1113,30 @@ impl LiveWorkspaceService {
         for handle in handles {
             let _ = handle.cancel_tx.send(true);
             handle.abort_handle.abort();
+        }
+    }
+
+    /// Starts the periodic lightweight metadata `stat` poller (`5s` default) that automatically
+    /// reloads already-unlocked `.kdbx` vaults modified externally (including over SMB/CIFS/NFS).
+    pub fn start_vault_reload_poller(&self) {
+        self.start_vault_reload_poller_with_interval(
+            keeper_broker::DEFAULT_VAULT_RELOAD_POLL_INTERVAL,
+        );
+    }
+
+    /// Starts (or restarts) the periodic unlocked-vault live-reload poller with a custom interval.
+    pub fn start_vault_reload_poller_with_interval(&self, interval: Duration) {
+        let stop_tx = self.broker.scoped().spawn_vault_reload_poller(interval);
+        let mut slot = self.vault_reload_poller_stop.lock();
+        if let Some(prev) = slot.replace(stop_tx) {
+            let _ = prev.send(true);
+        }
+    }
+
+    /// Stops the periodic unlocked-vault live-reload poller if running.
+    pub fn stop_vault_reload_poller(&self) {
+        if let Some(stop_tx) = self.vault_reload_poller_stop.lock().take() {
+            let _ = stop_tx.send(true);
         }
     }
 
@@ -2057,6 +2084,23 @@ impl LiveWorkspaceService {
             }
         }
         self.broker.scoped().sync_unlocked_vault(vault_id, snapshot);
+        // Immediately purge and zeroize any live Tier 3 secretRefs invalidated by this owner edit
+        // (e.g., owner added `agent:deny`, narrowed `keeper.origins`, or deleted/recycled an entry).
+        {
+            let state = self.broker.scoped().lock_state();
+            self.broker
+                .scoped()
+                .secret_refs()
+                .purge_vault_where(vault_id, |eid, origin| {
+                    ScopedBroker::check_entry_origin_policy(
+                        &state.workspace,
+                        vault_id,
+                        eid,
+                        Some(origin),
+                    )
+                    .is_err()
+                });
+        }
         Ok(())
     }
 
@@ -3485,6 +3529,12 @@ impl WorkspaceService for LiveWorkspaceService {
             tags,
             custom_attributes,
         };
+        let _ = self
+            .broker
+            .scoped()
+            .check_and_reload_vault(vault_uuid, false, false)
+            .await;
+        let _sync_guard = self.broker.scoped().lock_vault_sync(vault_uuid).await;
         let outcome = self
             .vault_driver
             .as_provider()
@@ -3494,6 +3544,7 @@ impl WorkspaceService for LiveWorkspaceService {
 
         let new_entry_id = outcome.id.to_string();
         self.sync_owner_edit_snapshot(vault_uuid, &outcome.fingerprint, outcome.snapshot)?;
+        drop(_sync_guard);
         self.get_entry_detail(&input.vault_id, &new_entry_id).await
     }
 
@@ -3507,6 +3558,12 @@ impl WorkspaceService for LiveWorkspaceService {
         if self.desktop_locked.load(Ordering::SeqCst) {
             return Err(ServiceError::Locked("Desktop session is locked.".into()));
         }
+        let _ = self
+            .broker
+            .scoped()
+            .check_and_reload_vault(vault_uuid, false, false)
+            .await;
+        let _sync_guard = self.broker.scoped().lock_vault_sync(vault_uuid).await;
         let (_, snap) = self.ensure_unlocked_snapshot(&input.vault_id).await?;
         let entry_uuid = parse_uuid(&input.entry_id, "Entry")?;
         let existing = snap
@@ -3620,6 +3677,7 @@ impl WorkspaceService for LiveWorkspaceService {
         }
 
         self.sync_owner_edit_snapshot(vault_uuid, &outcome.fingerprint, outcome.snapshot)?;
+        drop(_sync_guard);
         self.get_entry_detail(&input.vault_id, &input.entry_id)
             .await
     }
@@ -3634,6 +3692,12 @@ impl WorkspaceService for LiveWorkspaceService {
         if self.desktop_locked.load(Ordering::SeqCst) {
             return Err(ServiceError::Locked("Desktop session is locked.".into()));
         }
+        let _ = self
+            .broker
+            .scoped()
+            .check_and_reload_vault(vault_uuid, false, false)
+            .await;
+        let _sync_guard = self.broker.scoped().lock_vault_sync(vault_uuid).await;
         let (_, snap) = self.ensure_unlocked_snapshot(vault_id).await?;
         let entry_uuid = parse_uuid(entry_id, "Entry")?;
         if let Some(existing) = snap.entries.iter().find(|e| e.id == entry_uuid) {
@@ -3695,6 +3759,18 @@ impl WorkspaceService for LiveWorkspaceService {
         if self.desktop_locked.load(Ordering::SeqCst) {
             return Err(ServiceError::Locked("Desktop session is locked.".into()));
         }
+        let _ = self
+            .broker
+            .scoped()
+            .check_and_reload_vault(first_id, false, false)
+            .await;
+        let _ = self
+            .broker
+            .scoped()
+            .check_and_reload_vault(second_id, false, false)
+            .await;
+        let _first_sync_guard = self.broker.scoped().lock_vault_sync(first_id).await;
+        let _second_sync_guard = self.broker.scoped().lock_vault_sync(second_id).await;
 
         let (source_name, source_autonomous, target_name, target_autonomous) = {
             let state = self.broker.scoped().lock_state();
@@ -3988,6 +4064,12 @@ impl WorkspaceService for LiveWorkspaceService {
         if self.desktop_locked.load(Ordering::SeqCst) {
             return Err(ServiceError::Locked("Desktop session is locked.".into()));
         }
+        let _ = self
+            .broker
+            .scoped()
+            .check_and_reload_vault(vault_uuid, false, false)
+            .await;
+        let _sync_guard = self.broker.scoped().lock_vault_sync(vault_uuid).await;
         let (_, _snap) = self.ensure_unlocked_snapshot(&input.vault_id).await?;
         let parent_uuid = match input.parent_id.as_deref() {
             Some(pid) if !pid.trim().is_empty() => Some(parse_uuid(pid, "Group")?),
@@ -4005,6 +4087,7 @@ impl WorkspaceService for LiveWorkspaceService {
             .map_err(|e| map_vault_err(&e, &[]))?;
         let created_id = outcome.id.to_string();
         self.sync_owner_edit_snapshot(vault_uuid, &outcome.fingerprint, outcome.snapshot)?;
+        drop(_sync_guard);
 
         let groups = self.list_groups(&input.vault_id).await?;
         find_group_node_by_id(&groups, &created_id)
@@ -4021,6 +4104,12 @@ impl WorkspaceService for LiveWorkspaceService {
         if self.desktop_locked.load(Ordering::SeqCst) {
             return Err(ServiceError::Locked("Desktop session is locked.".into()));
         }
+        let _ = self
+            .broker
+            .scoped()
+            .check_and_reload_vault(vault_uuid, false, false)
+            .await;
+        let _sync_guard = self.broker.scoped().lock_vault_sync(vault_uuid).await;
         let (_, _snap) = self.ensure_unlocked_snapshot(vault_id).await?;
         let group_uuid = parse_uuid(group_id, "Group")?;
         let spec = VaultEditSpec::DeleteGroup {

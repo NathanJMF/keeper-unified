@@ -355,6 +355,7 @@ async fn run_headless_daemon_inner(
     };
 
     live.start_startup_auto_unlock().await;
+    live.start_vault_reload_poller();
 
     let connect_endpoint = if let Some(ref runner) = mcp_runner {
         let ep = runner.connect_endpoint().to_owned();
@@ -429,6 +430,7 @@ async fn shutdown_headless_stack(
     if let Some(mut runner) = mcp_runner {
         let _ = tokio::task::spawn_blocking(move || runner.shutdown()).await;
     }
+    live.stop_vault_reload_poller();
     live.cancel_all_startup_retries();
     let _ = live.lock_all_vaults().await;
     consumer_server.shutdown().await;

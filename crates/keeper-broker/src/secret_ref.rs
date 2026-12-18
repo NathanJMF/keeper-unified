@@ -284,19 +284,21 @@ impl SecretRefStore {
     }
 
     /// Redeems a single-use `secret_ref` after the caller has already verified consumer
-    /// credentials and peer identity (e.g. via [`crate::consumers::ConsumerStore`]).
+    /// credentials and peer identity, evaluating a caller-supplied policy check
+    /// `(vault_id, entry_id, normalized_origin) -> Result<(), SecretRefError>` BEFORE returning
+    /// the secret bytes.
     ///
-    /// Invokes `vault_unlocked(vault_id)` BEFORE consuming the token so a locked vault fails
-    /// closed with [`SecretRefError::VaultLocked`].
-    pub fn redeem_verified<F>(
+    /// On policy denial (`ScopeMismatch` / `Unauthorized`), immediately purges and zeroizes the
+    /// invalidated `secret_ref` from RAM before returning the error.
+    pub fn redeem_checked<F>(
         &self,
         consumer_id: &str,
         origin: &str,
         secret_ref: &str,
-        vault_unlocked: F,
+        policy_check: F,
     ) -> Result<RedeemedSecretRef, SecretRefError>
     where
-        F: FnOnce(Uuid) -> bool,
+        F: FnOnce(Uuid, Uuid, &str) -> Result<(), SecretRefError>,
     {
         let normalized_origin = validate_policy_origin(origin)
             .map_err(|e| SecretRefError::InvalidOrigin(origin.to_owned(), e.to_string()))?;
@@ -315,8 +317,15 @@ impl SecretRefStore {
         if existing.consumer_id != consumer_id.trim() || existing.origin != normalized_origin {
             return Err(SecretRefError::ScopeMismatch);
         }
-        if !vault_unlocked(existing.vault_id) {
-            return Err(SecretRefError::VaultLocked);
+        if let Err(err) = policy_check(existing.vault_id, existing.entry_id, &normalized_origin) {
+            if matches!(
+                err,
+                SecretRefError::ScopeMismatch | SecretRefError::Unauthorized
+            ) {
+                // Immediately purge and zeroize policy-invalidated refs (e.g. agent:deny, origin revoked, entry deleted).
+                guard.remove(secret_ref);
+            }
+            return Err(err);
         }
 
         // Single-use: consume immediately!
@@ -331,6 +340,30 @@ impl SecretRefStore {
         })
     }
 
+    /// Redeems a single-use `secret_ref` after the caller has already verified consumer
+    /// credentials and peer identity (e.g. via [`crate::consumers::ConsumerStore`]).
+    ///
+    /// Invokes `vault_unlocked(vault_id)` BEFORE consuming the token so a locked vault fails
+    /// closed with [`SecretRefError::VaultLocked`].
+    pub fn redeem_verified<F>(
+        &self,
+        consumer_id: &str,
+        origin: &str,
+        secret_ref: &str,
+        vault_unlocked: F,
+    ) -> Result<RedeemedSecretRef, SecretRefError>
+    where
+        F: FnOnce(Uuid) -> bool,
+    {
+        self.redeem_checked(consumer_id, origin, secret_ref, |vid, _, _| {
+            if vault_unlocked(vid) {
+                Ok(())
+            } else {
+                Err(SecretRefError::VaultLocked)
+            }
+        })
+    }
+
     /// Purges and zeroizes all live unredeemed secretRefs belonging to `vault_id`.
     ///
     /// Called immediately whenever a vault is locked so no plaintext secret survives in memory.
@@ -338,6 +371,22 @@ impl SecretRefStore {
         let mut guard = self.entries.lock();
         let before = guard.len();
         guard.retain(|_, entry| entry.vault_id != vault_id);
+        before - guard.len()
+    }
+
+    /// Purges and zeroizes all live unredeemed secretRefs in `vault_id` matching `should_purge(entry_id, origin)`.
+    ///
+    /// Called immediately on live vault reloads and vault edits so deleted, rotated, `agent:deny`,
+    /// or origin-revoked entries never survive un-zeroized in RAM.
+    pub fn purge_vault_where<F>(&self, vault_id: Uuid, mut should_purge: F) -> usize
+    where
+        F: FnMut(Uuid, &str) -> bool,
+    {
+        let mut guard = self.entries.lock();
+        let before = guard.len();
+        guard.retain(|_, entry| {
+            entry.vault_id != vault_id || !should_purge(entry.entry_id, entry.origin.as_str())
+        });
         before - guard.len()
     }
 

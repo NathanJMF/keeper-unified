@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use keeper_vault::{
     file_fingerprint, CreateEntryInput, KdbxVault, SecretPayload, SecretPurpose, SecretText,
-    VaultEditSpec, VaultError, VaultWorkerClient, VaultWorkerConfig,
+    VaultEditSpec, VaultError, VaultReloadOutcome, VaultWorkerClient, VaultWorkerConfig,
 };
 use tempfile::tempdir;
 use uuid::Uuid;
@@ -279,4 +279,253 @@ async fn live_worker_rejects_wrong_password_and_recycle_when_disabled() {
         .unwrap_err();
     assert!(matches!(recycle_err, VaultError::RecycleBinDisabled));
     worker2.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_worker_reloads_externally_edited_kdbx_and_preserves_state_on_partial_or_auth_errors()
+{
+    let dir = tempdir().unwrap();
+    let (path, work_id, entry_id) =
+        create_test_vault(dir.path(), "live-reload.kdbx", "reload-pw", true);
+
+    let worker = VaultWorkerClient::spawn(worker_config())
+        .await
+        .expect("spawn keeper-vault-worker");
+
+    let info = worker
+        .unlock(
+            &path,
+            Some(Zeroizing::new("reload-pw".to_string())),
+            None,
+            true,
+        )
+        .await
+        .expect("unlock");
+
+    // 1. Idle stat check sees no change (zero reload).
+    assert_eq!(
+        worker.reload_if_changed(false).await.unwrap(),
+        VaultReloadOutcome::Unchanged
+    );
+
+    // 2. External process edits the .kdbx on disk (adds a new entry + rotates existing password).
+    let mut external =
+        KdbxVault::open(&path, Zeroizing::new("reload-pw".to_string()), None, true).unwrap();
+    let added_id = external
+        .create_entry(
+            work_id,
+            CreateEntryInput {
+                title: "External SMB Entry".to_string(),
+                username: "smb-user".to_string(),
+                url: "https://smb.example.com".to_string(),
+                notes: None,
+                password: Some(Zeroizing::new("ExternalAdded!Pw#1".to_string())),
+                generate_password: false,
+                allow_root: false,
+            },
+        )
+        .unwrap();
+    external
+        .replace_password(
+            entry_id,
+            Zeroizing::new("RotatedExternally!Pw#2".to_string()),
+        )
+        .unwrap();
+    let external_fp = external.save().unwrap();
+    assert_ne!(external_fp, info.fingerprint);
+
+    // 3. Worker reloads atomically with zero restart and serves both updated & new secrets.
+    let reloaded = worker.reload_if_changed(false).await.unwrap();
+    match reloaded {
+        VaultReloadOutcome::Reloaded {
+            previous_fingerprint,
+            fingerprint,
+            snapshot,
+            changed_entry_ids,
+        } => {
+            assert_eq!(previous_fingerprint, info.fingerprint);
+            assert_eq!(fingerprint, external_fp);
+            assert_eq!(snapshot.entries.len(), 2);
+            assert!(snapshot
+                .entries
+                .iter()
+                .any(|e| e.id == added_id && e.title == "External SMB Entry"));
+            assert!(
+                changed_entry_ids.contains(&entry_id),
+                "rotated entry_id must be reported in changed_entry_ids: {changed_entry_ids:?}"
+            );
+        }
+        other => panic!("expected Reloaded, got {other:?}"),
+    }
+
+    match worker
+        .secret_for_action(entry_id, SecretPurpose::Password)
+        .await
+        .unwrap()
+    {
+        SecretPayload::Password { password, .. } => {
+            assert_eq!(password.as_str(), "RotatedExternally!Pw#2");
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+    match worker
+        .secret_for_action(added_id, SecretPurpose::Password)
+        .await
+        .unwrap()
+    {
+        SecretPayload::Password { password, .. } => {
+            assert_eq!(password.as_str(), "ExternalAdded!Pw#1");
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+
+    // Immediate subsequent check sees no change.
+    assert_eq!(
+        worker.reload_if_changed(false).await.unwrap(),
+        VaultReloadOutcome::Unchanged
+    );
+
+    // 4. Simulate partial/corrupt mid-write .kdbx -> MUST preserve previous unlocked snapshot!
+    let valid_backup = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"partial-corrupt-kdbx-bytes").unwrap();
+    assert!(worker.reload_if_changed(false).await.is_err());
+
+    let (still_unlocked, _, _) = worker.ping().await.unwrap();
+    assert!(still_unlocked);
+    match worker
+        .secret_for_action(entry_id, SecretPurpose::Password)
+        .await
+        .unwrap()
+    {
+        SecretPayload::Password { password, .. } => {
+            assert_eq!(password.as_str(), "RotatedExternally!Pw#2");
+        }
+        other => panic!("unexpected payload after corrupt write: {other:?}"),
+    }
+
+    // 5. Once valid updated .kdbx appears on disk, worker cleanly reloads it!
+    std::fs::write(&path, &valid_backup).unwrap();
+    let mut external2 =
+        KdbxVault::open(&path, Zeroizing::new("reload-pw".to_string()), None, true).unwrap();
+    let recovered_id = external2
+        .create_entry(
+            work_id,
+            CreateEntryInput {
+                title: "Recovered After Partial".to_string(),
+                username: "rec".to_string(),
+                url: "https://recovered.example.com".to_string(),
+                notes: None,
+                password: Some(Zeroizing::new("Recovered!Pw#3".to_string())),
+                generate_password: false,
+                allow_root: false,
+            },
+        )
+        .unwrap();
+    let recovered_fp = external2.save().unwrap();
+    match worker.reload_if_changed(false).await.unwrap() {
+        VaultReloadOutcome::Reloaded {
+            fingerprint,
+            snapshot,
+            ..
+        } => {
+            assert_eq!(fingerprint, recovered_fp);
+            assert!(snapshot.entries.iter().any(|e| e.id == recovered_id));
+        }
+        other => panic!("expected Reloaded after recovery, got {other:?}"),
+    }
+
+    // 6. External master password change -> AuthFailed without dropping unlocked state, and cached.
+    let mut changed_pw_vault = KdbxVault::create_new(
+        "Different Password Vault",
+        KdbxVault::fast_test_config(),
+        Zeroizing::new("brand-new-master-pw".to_string()),
+        None,
+        true,
+    )
+    .unwrap();
+    changed_pw_vault.save_to_new_file(&path).unwrap();
+    assert_eq!(
+        worker.reload_if_changed(false).await.unwrap(),
+        VaultReloadOutcome::AuthFailed {
+            already_reported: false
+        }
+    );
+    assert_eq!(
+        worker.reload_if_changed(false).await.unwrap(),
+        VaultReloadOutcome::AuthFailed {
+            already_reported: true
+        }
+    );
+    // Existing in-memory snapshot & secrets remain intact!
+    assert_eq!(worker.snapshot().await.unwrap().entries.len(), 3);
+
+    // 7. Locked worker MUST reject reload (never auto-unlock).
+    worker.lock().await.unwrap();
+    assert!(worker.reload_if_changed(true).await.is_err());
+
+    worker.shutdown().await;
+
+    // 8. Read-only (`writable = false`) unlocked vault MUST reload external edits cleanly
+    //    while continuing to reject writes with `VaultError::ReadOnly`.
+    let (ro_path, ro_work_id, ro_entry_id) =
+        create_test_vault(dir.path(), "readonly-reload.kdbx", "ro-pw", true);
+    let ro_worker = VaultWorkerClient::spawn(worker_config()).await.unwrap();
+    let ro_info = ro_worker
+        .unlock(
+            &ro_path,
+            Some(Zeroizing::new("ro-pw".to_string())),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(!ro_info.writable);
+    assert!(matches!(
+        ro_worker
+            .owner_edit(VaultEditSpec::RenameGroup {
+                group_id: ro_work_id,
+                name: "Blocked".to_string(),
+            })
+            .await,
+        Err(VaultError::ReadOnly)
+    ));
+
+    let mut ro_ext =
+        KdbxVault::open(&ro_path, Zeroizing::new("ro-pw".to_string()), None, true).unwrap();
+    ro_ext
+        .replace_password(
+            ro_entry_id,
+            Zeroizing::new("ReadOnlyRotated!99".to_string()),
+        )
+        .unwrap();
+    ro_ext.save().unwrap();
+
+    match ro_worker.reload_if_changed(false).await.unwrap() {
+        VaultReloadOutcome::Reloaded {
+            changed_entry_ids, ..
+        } => {
+            assert!(changed_entry_ids.contains(&ro_entry_id));
+        }
+        other => panic!("expected Reloaded for read-only vault, got {other:?}"),
+    }
+    match ro_worker
+        .secret_for_action(ro_entry_id, SecretPurpose::Password)
+        .await
+        .unwrap()
+    {
+        SecretPayload::Password { password, .. } => {
+            assert_eq!(password.as_str(), "ReadOnlyRotated!99");
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+    assert!(matches!(
+        ro_worker
+            .owner_edit(VaultEditSpec::RenameGroup {
+                group_id: ro_work_id,
+                name: "StillBlocked".to_string(),
+            })
+            .await,
+        Err(VaultError::ReadOnly)
+    ));
+    ro_worker.shutdown().await;
 }

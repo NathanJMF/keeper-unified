@@ -198,6 +198,11 @@ pub enum AgentCommand {
         #[command(subcommand)]
         command: crate::next::RulesCommand,
     },
+    /// Manage unlocked vaults (e.g. `vault reload` after external edits).
+    Vault {
+        #[command(subcommand)]
+        command: crate::next::VaultCommand,
+    },
     /// Check local broker, vaults, OS keyring, session lock, CA bundle, and print MCP JSON configs.
     Doctor(crate::next::DoctorArgs),
 }
@@ -213,6 +218,7 @@ impl AgentCommand {
             | Self::Ref { .. }
             | Self::Consumer(_)
             | Self::Rules { .. }
+            | Self::Vault { .. }
             | Self::Doctor(_) => true,
             Self::Run(args) => args.is_next_mode(),
             _ => false,
@@ -4141,6 +4147,7 @@ fn prepare_command(
         | AgentCommand::Ref { .. }
         | AgentCommand::Consumer(_)
         | AgentCommand::Rules { .. }
+        | AgentCommand::Vault { .. }
         | AgentCommand::Doctor(_) => {
             return Err(parser_err("Keeper Next command handled directly."));
         }
@@ -4758,6 +4765,9 @@ pub async fn execute_agent_command(
         }
         AgentCommand::Rules { command: rules_cmd } => {
             return crate::next::run_rules(rules_cmd, config, transport, stdout, stderr).await;
+        }
+        AgentCommand::Vault { command: vault_cmd } => {
+            return crate::next::run_vault(vault_cmd, config, transport, stdout, stderr).await;
         }
         AgentCommand::Doctor(args) => {
             return crate::next::run_doctor(args, config, transport, stdout, stderr).await;

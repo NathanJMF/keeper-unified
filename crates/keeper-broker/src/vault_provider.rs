@@ -4,7 +4,8 @@
 use async_trait::async_trait;
 use keeper_vault::{
     EditCommitOutcome, KdbxVault, OwnerSnapshot, SecretPayload, SecretPurpose, SecretText,
-    SshCredentials, VaultCatalog, VaultEditSpec, VaultError, VaultResult, VaultWorkerClient,
+    SshCredentials, VaultCatalog, VaultEditSpec, VaultError, VaultReloadOutcome, VaultResult,
+    VaultWorkerClient,
 };
 use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet};
@@ -117,6 +118,23 @@ pub trait VaultSecretProvider: Send + Sync {
 
     /// Locks the specified vault and clears its in-memory keys/state.
     async fn lock_vault(&self, vault_id: Uuid) -> VaultResult<()>;
+
+    /// Returns `true` when `vault_id` is currently unlocked in this provider.
+    fn is_vault_unlocked(&self, vault_id: Uuid) -> bool {
+        let _ = vault_id;
+        true
+    }
+
+    /// Checks whether the backing `.kdbx` file of an ALREADY-UNLOCKED vault changed externally
+    /// on disk and atomically reloads it in memory when needed. Never unlocks a locked vault.
+    async fn reload_if_changed(
+        &self,
+        vault_id: Uuid,
+        force: bool,
+    ) -> VaultResult<VaultReloadOutcome> {
+        let _ = (vault_id, force);
+        Ok(VaultReloadOutcome::Unchanged)
+    }
 }
 
 /// Production [`VaultSecretProvider`] routing requests to per-vault [`VaultWorkerClient`] processes.
@@ -285,6 +303,20 @@ impl VaultSecretProvider for VaultWorkerProvider {
             guard.shutdown().await;
         }
         Ok(())
+    }
+
+    fn is_vault_unlocked(&self, vault_id: Uuid) -> bool {
+        self.has_vault(vault_id)
+    }
+
+    async fn reload_if_changed(
+        &self,
+        vault_id: Uuid,
+        force: bool,
+    ) -> VaultResult<VaultReloadOutcome> {
+        let worker = self.worker(vault_id)?;
+        let guard = worker.lock().await;
+        guard.reload_if_changed(force).await
     }
 }
 
@@ -599,5 +631,17 @@ impl VaultSecretProvider for InProcessKdbxProvider {
             v.lock();
         }
         Ok(())
+    }
+
+    fn is_vault_unlocked(&self, vault_id: Uuid) -> bool {
+        self.has_vault(vault_id)
+    }
+
+    async fn reload_if_changed(
+        &self,
+        vault_id: Uuid,
+        force: bool,
+    ) -> VaultResult<VaultReloadOutcome> {
+        self.with_vault_mut(vault_id, |vault| vault.check_and_reload_if_changed(force))
     }
 }

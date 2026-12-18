@@ -34,9 +34,11 @@ pub use next::{
     DEFAULT_WAIT_TIMEOUT_SECS, MAX_WAIT_TIMEOUT_SECS, NEXT_APPROVAL_TTL_SECS, NEXT_OPERATIONS,
 };
 pub use scoped::{
-    access_details, convert_owner_snapshot, BrokerRequestContext, BrokerState, CallerIdentity,
-    CommandOutcome, CommandRequest, CommandRunner, SandboxCommandRunner, ScopedBroker,
-    BROKER_RATE_LIMIT, COMMAND_SEMAPHORE_LIMIT, RATE_LIMIT_WINDOW_SECS, TOKEN_RATE_LIMIT,
+    access_details, convert_owner_snapshot, BrokerRequestContext, BrokerState,
+    BrokerVaultReloadStatus, CallerIdentity, CommandOutcome, CommandRequest, CommandRunner,
+    SandboxCommandRunner, ScopedBroker, BROKER_RATE_LIMIT, COMMAND_SEMAPHORE_LIMIT,
+    DEFAULT_OPPORTUNISTIC_RELOAD_COOLDOWN, DEFAULT_VAULT_RELOAD_POLL_INTERVAL,
+    RATE_LIMIT_WINDOW_SECS, TOKEN_RATE_LIMIT,
 };
 pub use secret_ref::{
     ConsumerRegistry, MintedSecretRef, RedeemedSecretRef, SecretRefError, SecretRefStore,

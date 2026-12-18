@@ -1046,6 +1046,7 @@ async fn shutdown_backend(app: &AppHandle) {
         let _ = tokio::task::spawn_blocking(move || runner.shutdown()).await;
     }
     if let Some(live) = state.live_service.as_ref() {
+        live.stop_vault_reload_poller();
         live.cancel_all_startup_retries();
     }
     let _ = state.service.lock_all_vaults().await;
@@ -1445,6 +1446,7 @@ fn main() {
                     *state.session_watcher.lock() = Some(watcher);
 
                     live.start_startup_auto_unlock().await;
+                    live.start_vault_reload_poller();
                     let _ = app_for_init.emit("workspace:refresh", &());
                 }
                 if let Ok(status) = state.service.get_status().await {

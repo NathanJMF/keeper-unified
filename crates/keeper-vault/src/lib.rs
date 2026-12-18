@@ -15,7 +15,8 @@ pub use kdbx::{
     ExportedEntryAttachment, ExportedEntryCustomData, ExportedEntryField, ExportedEntryPayload,
     FileStamp, GroupSnapshot, GroupTreeNode, KdbxVault, OwnerSnapshot, RecycleBinInfo,
     ScopedEntryListing, SshCredentials, StagedEdit, TotpSettings, UpdateEntryInput, VaultCatalog,
-    VaultEditSpec, MAX_FIELD_CHARS, RESPONSE_LIMIT,
+    VaultEditSpec, VaultReloadOutcome, DEFAULT_RELOAD_MAX_RETRIES, DEFAULT_RELOAD_RETRY_DELAY,
+    MAX_FIELD_CHARS, RESPONSE_LIMIT,
 };
 pub use revision::{
     bytes_fingerprint, credential_revision, credential_revision_uuids, file_fingerprint,

@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 use crate::error::{VaultError, VaultResult};
 use crate::kdbx::{
     EditCommitOutcome, ExportedEntryPayload, KdbxVault, OwnerSnapshot, SshCredentials,
-    TotpSettings, VaultCatalog, VaultEditSpec, RESPONSE_LIMIT,
+    TotpSettings, VaultCatalog, VaultEditSpec, VaultReloadOutcome, RESPONSE_LIMIT,
 };
 use crate::secret::SecretText;
 
@@ -101,6 +101,10 @@ pub enum WorkerRequest {
         purpose: SecretPurpose,
     },
     Lock,
+    Reload {
+        #[serde(default)]
+        force: bool,
+    },
     Commit,
     Abort,
 }
@@ -149,6 +153,7 @@ impl fmt::Debug for WorkerRequest {
                 .field("purpose", purpose)
                 .finish(),
             Self::Lock => f.write_str("Lock"),
+            Self::Reload { force } => f.debug_struct("Reload").field("force", force).finish(),
             Self::Commit => f.write_str("Commit"),
             Self::Abort => f.write_str("Abort"),
         }
@@ -273,6 +278,20 @@ pub enum WorkerResponse {
     Locked {
         locked: bool,
     },
+    Reloaded {
+        reloaded: bool,
+        fingerprint: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous_fingerprint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot: Option<OwnerSnapshot>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        changed_entry_ids: Vec<Uuid>,
+        #[serde(default)]
+        auth_failed: bool,
+        #[serde(default)]
+        already_reported: bool,
+    },
     Error {
         code: String,
         message: String,
@@ -336,6 +355,21 @@ impl fmt::Debug for WorkerResponse {
                 .field("payload", payload)
                 .finish(),
             Self::Locked { locked } => f.debug_struct("Locked").field("locked", locked).finish(),
+            Self::Reloaded {
+                reloaded,
+                fingerprint,
+                previous_fingerprint,
+                auth_failed,
+                already_reported,
+                ..
+            } => f
+                .debug_struct("Reloaded")
+                .field("reloaded", reloaded)
+                .field("fingerprint", fingerprint)
+                .field("previous_fingerprint", previous_fingerprint)
+                .field("auth_failed", auth_failed)
+                .field("already_reported", already_reported)
+                .finish(),
             Self::Error { code, message } => f
                 .debug_struct("Error")
                 .field("code", code)
@@ -882,6 +916,55 @@ pub fn serve_worker_io<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io
                 }
                 write_response_frame(&mut writer, &WorkerResponse::Locked { locked: true })?;
             }
+            WorkerRequest::Reload { force } => {
+                let resp = match vault.as_mut() {
+                    Some(v) => match v.check_and_reload_if_changed(force) {
+                        Ok(VaultReloadOutcome::Unchanged) => WorkerResponse::Reloaded {
+                            reloaded: false,
+                            fingerprint: v.fingerprint().to_string(),
+                            previous_fingerprint: None,
+                            snapshot: None,
+                            changed_entry_ids: Vec::new(),
+                            auth_failed: false,
+                            already_reported: false,
+                        },
+                        Ok(VaultReloadOutcome::Reloaded {
+                            previous_fingerprint,
+                            fingerprint,
+                            snapshot,
+                            changed_entry_ids,
+                        }) => WorkerResponse::Reloaded {
+                            reloaded: true,
+                            fingerprint,
+                            previous_fingerprint: Some(previous_fingerprint),
+                            snapshot: Some(snapshot),
+                            changed_entry_ids,
+                            auth_failed: false,
+                            already_reported: false,
+                        },
+                        Ok(VaultReloadOutcome::AuthFailed { already_reported }) => {
+                            WorkerResponse::Reloaded {
+                                reloaded: false,
+                                fingerprint: v.fingerprint().to_string(),
+                                previous_fingerprint: None,
+                                snapshot: None,
+                                changed_entry_ids: Vec::new(),
+                                auth_failed: true,
+                                already_reported,
+                            }
+                        }
+                        Err(err) => WorkerResponse::Error {
+                            code: err.code().to_string(),
+                            message: err.to_string(),
+                        },
+                    },
+                    None => WorkerResponse::Error {
+                        code: "unavailable".to_string(),
+                        message: "Vault is locked.".to_string(),
+                    },
+                };
+                write_response_frame(&mut writer, &resp)?;
+            }
             WorkerRequest::Commit | WorkerRequest::Abort => {
                 write_response_frame(
                     &mut writer,
@@ -990,11 +1073,8 @@ fn handle_edit_request<R: BufRead, W: Write>(
             },
         ),
         Err(err) => {
-            if matches!(err, VaultError::VaultChanged) {
-                if let Some(mut v) = vault_opt.take() {
-                    v.lock();
-                }
-            }
+            // Preserve the unlocked worker on `VaultChanged` because `StagedEdit::commit` fails
+            // closed before mutating disk or in-memory state, allowing live reload to recover.
             write_response_frame(
                 writer,
                 &WorkerResponse::Error {
@@ -1536,6 +1616,41 @@ impl VaultWorkerClient {
             WorkerResponse::Error { code, message } => Err(map_worker_error(&code, &message)),
             other => Err(VaultError::Worker(format!(
                 "Unexpected response to lock: {other:?}"
+            ))),
+        }
+    }
+
+    /// Check whether the unlocked vault's backing `.kdbx` file changed on disk and atomically
+    /// reload it inside the worker process without dropping the current snapshot on failure.
+    pub async fn reload_if_changed(&self, force: bool) -> VaultResult<VaultReloadOutcome> {
+        match self
+            .exchange(&WorkerRequest::Reload { force }, self.config.unlock_timeout)
+            .await?
+        {
+            WorkerResponse::Reloaded {
+                reloaded: true,
+                fingerprint,
+                previous_fingerprint,
+                snapshot: Some(snapshot),
+                changed_entry_ids,
+                ..
+            } => Ok(VaultReloadOutcome::Reloaded {
+                previous_fingerprint: previous_fingerprint.unwrap_or_default(),
+                fingerprint,
+                snapshot,
+                changed_entry_ids,
+            }),
+            WorkerResponse::Reloaded {
+                auth_failed: true,
+                already_reported,
+                ..
+            } => Ok(VaultReloadOutcome::AuthFailed { already_reported }),
+            WorkerResponse::Reloaded {
+                reloaded: false, ..
+            } => Ok(VaultReloadOutcome::Unchanged),
+            WorkerResponse::Error { code, message } => Err(map_worker_error(&code, &message)),
+            other => Err(VaultError::Worker(format!(
+                "Unexpected response to reload: {other:?}"
             ))),
         }
     }

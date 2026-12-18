@@ -13,7 +13,7 @@
 //!   `consumer_redeem_secret_ref` and is strictly excluded from `NEXT_OPERATIONS` and the agent IPC
 //!   pipe.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 use keeper_core::json_guard::{parse_strict_json_bytes, REQUEST_MAX_DEPTH};
@@ -31,6 +31,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
+#[cfg(test)]
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -1515,8 +1516,8 @@ impl ScopedBroker {
             ConsumerWireError::invalid_request(format!("Invalid origin '{raw_origin}': {e}"))
         })?;
 
-        // Check !paused and snapshot unlocked vaults as `vault_id -> autonomous_sandbox`.
-        let unlocked_vaults: HashMap<Uuid, bool> = {
+        // Fast-fail if agent access is paused before checking consumer credentials.
+        {
             let state = self.lock_state();
             if state.workspace.paused {
                 return Err(ConsumerWireError::unauthorized(
@@ -1524,15 +1525,7 @@ impl ScopedBroker {
                     "Agent access is paused.",
                 ));
             }
-            state
-                .workspace
-                .registry
-                .registrations()
-                .iter()
-                .filter(|r| state.workspace.owner_session(r.id).is_some())
-                .map(|r| (r.id, r.autonomous_sandbox))
-                .collect()
-        };
+        }
 
         let Some(scope) = self.consumer_store().verify_peer_consumer_with_scope(
             consumer_id,
@@ -1545,37 +1538,65 @@ impl ScopedBroker {
             ));
         };
 
+        // Acquire `BrokerState` BEFORE `secret_refs` (consistent lock ordering across broker)
+        // and enforce pause, unlock, autonomous scope, `agent:deny`, and `keeper.origins` atomically.
         let mut scope_rejected = false;
-        let redeemed = self
-            .secret_refs()
-            .redeem_verified(consumer_id, &normalized_origin, secret_ref, |vid| {
-                match unlocked_vaults.get(&vid) {
-                    Some(&vault_is_autonomous) => {
-                        if scope == ConsumerScope::AllVaults || vault_is_autonomous {
-                            true
-                        } else {
-                            scope_rejected = true;
-                            false
-                        }
+        let mut policy_denied = false;
+        let redeemed = {
+            let state = self.lock_state();
+            if state.workspace.paused {
+                return Err(ConsumerWireError::unauthorized(
+                    ErrorCode::Paused,
+                    "Agent access is paused.",
+                ));
+            }
+            self.secret_refs().redeem_checked(
+                consumer_id,
+                &normalized_origin,
+                secret_ref,
+                |vid, eid, norm_origin| {
+                    if state.workspace.owner_session(vid).is_none() {
+                        return Err(SecretRefError::VaultLocked);
                     }
-                    None => false,
-                }
-            })
-            .map_err(|err| match err {
-                SecretRefError::VaultLocked if scope_rejected => ConsumerWireError::scope_mismatch(
-                    "Autonomous-only consumer cannot redeem secretRefs from a non-autonomous vault.",
-                ),
-                SecretRefError::VaultLocked => {
-                    ConsumerWireError::unauthorized(ErrorCode::Unavailable, "Vault is locked.")
-                }
-                SecretRefError::NotFound => ConsumerWireError::not_found(err.to_string()),
-                SecretRefError::Expired => ConsumerWireError::expired("SecretRef has expired."),
-                SecretRefError::ScopeMismatch => ConsumerWireError::scope_mismatch(err.to_string()),
-                SecretRefError::Unauthorized => {
-                    ConsumerWireError::unauthorized(ErrorCode::Declined, err.to_string())
-                }
-                other => ConsumerWireError::invalid_request(other.to_string()),
-            })?;
+                    if scope != ConsumerScope::AllVaults
+                        && !state.workspace.is_vault_autonomous(vid)
+                    {
+                        scope_rejected = true;
+                        return Err(SecretRefError::VaultLocked);
+                    }
+                    if ScopedBroker::check_entry_origin_policy(
+                        &state.workspace,
+                        vid,
+                        eid,
+                        Some(norm_origin),
+                    )
+                    .is_err()
+                    {
+                        policy_denied = true;
+                        return Err(SecretRefError::ScopeMismatch);
+                    }
+                    Ok(())
+                },
+            )
+        }
+        .map_err(|err| match err {
+            SecretRefError::VaultLocked if scope_rejected => ConsumerWireError::scope_mismatch(
+                "Autonomous-only consumer cannot redeem secretRefs from a non-autonomous vault.",
+            ),
+            SecretRefError::VaultLocked => {
+                ConsumerWireError::unauthorized(ErrorCode::Unavailable, "Vault is locked.")
+            }
+            SecretRefError::ScopeMismatch if policy_denied => ConsumerWireError::scope_mismatch(
+                "Entry is no longer eligible or origin is no longer permitted by vault policy.",
+            ),
+            SecretRefError::NotFound => ConsumerWireError::not_found(err.to_string()),
+            SecretRefError::Expired => ConsumerWireError::expired("SecretRef has expired."),
+            SecretRefError::ScopeMismatch => ConsumerWireError::scope_mismatch(err.to_string()),
+            SecretRefError::Unauthorized => {
+                ConsumerWireError::unauthorized(ErrorCode::Declined, err.to_string())
+            }
+            other => ConsumerWireError::invalid_request(other.to_string()),
+        })?;
 
         if let Ok(text) = std::str::from_utf8(&redeemed.value) {
             if !text.is_empty() {

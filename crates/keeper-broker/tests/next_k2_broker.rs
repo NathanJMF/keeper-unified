@@ -3654,6 +3654,48 @@ async fn fishtank_v012_consumer_pipe_wire_ping_fields_and_exhaustive_error_codes
     assert_eq!(attr_resp["field_name"], "api_token/v1");
     assert_eq!(attr_resp["value_b64"], attr_resp["value_base64"]);
 
+    // Create an entry permitting `http://localhost:80` so redemption enforces `keeper.origins`
+    // while exercising WHATWG default-port normalization (`http://localhost:80` -> `http://localhost`).
+    let localhost_entry_id = {
+        let snap = env
+            .service
+            .scoped()
+            .vault_provider()
+            .owner_snapshot(env.vault_id)
+            .await
+            .unwrap();
+        let group_id = snap
+            .groups
+            .iter()
+            .find(|g| g.name == "Services")
+            .unwrap()
+            .id;
+        let outcome = env
+            .service
+            .scoped()
+            .vault_provider()
+            .apply_owner_edit(
+                env.vault_id,
+                &VaultEditSpec::CreateEntry {
+                    parent_id: group_id,
+                    title: "Localhost File Entry".to_owned(),
+                    username: "local".to_owned(),
+                    url: "http://localhost:80".to_owned(),
+                    notes: None,
+                    password: Some(SecretText::new("local-pw")),
+                    generate_password: false,
+                    tags: None,
+                    custom_attributes: None,
+                },
+            )
+            .await
+            .unwrap();
+        let id = outcome.id;
+        env.service
+            .scoped()
+            .sync_unlocked_vault(env.vault_id, outcome.snapshot);
+        id
+    };
     let file_ref = env
         .service
         .scoped()
@@ -3662,7 +3704,7 @@ async fn fishtank_v012_consumer_pipe_wire_ping_fields_and_exhaustive_error_codes
             "fishtank",
             "http://localhost:80/",
             env.vault_id,
-            env.api_entry_id,
+            localhost_entry_id,
             SecretField::File("client.pem".to_owned()),
             Zeroizing::new(b"PEMDATA".to_vec()),
             60,
@@ -4318,4 +4360,820 @@ async fn autonomous_tier2_auto_approves_cli_with_redaction_and_audit_while_faili
             "unsafe executable path '{bad_cmd}' MUST NOT auto-approve: {bad_resp}"
         );
     }
+}
+
+#[tokio::test]
+async fn live_reload_external_edits_partial_writes_locked_invariant_self_writes_and_concurrency() {
+    use keeper_broker::BrokerVaultReloadStatus;
+    use keeper_policy::ActivityQueryFilter;
+    use keeper_vault::CreateEntryInput;
+    use std::time::Duration;
+
+    let dir = tempdir().unwrap();
+    let cfg = dir.path().join("config");
+    std::fs::create_dir_all(&cfg).unwrap();
+
+    let mut workspace = Workspace::open(&cfg).unwrap();
+    let activity = ActivityStore::new(cfg.join("activity.sqlite"));
+    activity.recover(30).unwrap();
+
+    let unlocked_vault_id = Uuid::new_v4();
+    let locked_vault_id = Uuid::new_v4();
+    let unlocked_path = dir.path().join("agent-sandbox.kdbx");
+    let locked_path = dir.path().join("locked-vault.kdbx");
+
+    // Create two real KDBX4 files on disk.
+    let mut sandbox_db = KdbxVault::create_new(
+        "agent-sandbox",
+        KdbxVault::fast_test_config(),
+        Zeroizing::new("sandbox-pw".to_owned()),
+        None,
+        true,
+    )
+    .unwrap();
+    let apps_group = sandbox_db.create_group(None, "Apps").unwrap();
+    let existing_entry_id = sandbox_db
+        .create_entry(
+            apps_group,
+            CreateEntryInput {
+                title: "InitialSecret".to_owned(),
+                username: "svc".to_owned(),
+                url: "https://api.example.com".to_owned(),
+                notes: None,
+                password: Some(Zeroizing::new("InitialPass!V1".to_owned())),
+                generate_password: false,
+                allow_root: false,
+            },
+        )
+        .unwrap();
+    let initial_fp = sandbox_db.save_to_new_file(&unlocked_path).unwrap();
+
+    let mut locked_db = KdbxVault::create_new(
+        "locked-vault",
+        KdbxVault::fast_test_config(),
+        Zeroizing::new("locked-pw".to_owned()),
+        None,
+        true,
+    )
+    .unwrap();
+    let locked_group = locked_db.create_group(None, "Private").unwrap();
+    locked_db
+        .create_entry(
+            locked_group,
+            CreateEntryInput {
+                title: "LockedOnly".to_owned(),
+                username: "root".to_owned(),
+                url: "https://locked.example.com".to_owned(),
+                notes: None,
+                password: Some(Zeroizing::new("LockedPass!1".to_owned())),
+                generate_password: false,
+                allow_root: false,
+            },
+        )
+        .unwrap();
+    locked_db.save_to_new_file(&locked_path).unwrap();
+
+    workspace
+        .registry
+        .upsert(Registration {
+            id: unlocked_vault_id,
+            name: "sandbox".to_owned(),
+            target: VaultTarget {
+                database: unlocked_path.clone(),
+                key_file: None,
+            },
+            identity: None,
+            item: None,
+            bindings: Vec::new(),
+            fingerprint: Some(initial_fp.clone()),
+            credential_epoch: None,
+            credential_nonces: BTreeMap::new(),
+            auto_unlock_on_startup: Some(true),
+            autonomous_sandbox: true,
+        })
+        .unwrap();
+    workspace
+        .registry
+        .upsert(Registration {
+            id: locked_vault_id,
+            name: "locked".to_owned(),
+            target: VaultTarget {
+                database: locked_path.clone(),
+                key_file: None,
+            },
+            identity: None,
+            item: None,
+            bindings: Vec::new(),
+            fingerprint: None,
+            credential_epoch: None,
+            credential_nonces: BTreeMap::new(),
+            auto_unlock_on_startup: Some(false),
+            autonomous_sandbox: false,
+        })
+        .unwrap();
+
+    let grants = GrantStore::open(&cfg, &workspace, &activity).unwrap();
+    let approvals = Arc::new(ApprovalQueue::new(Duration::from_secs(10), 4));
+    let provider = Arc::new(InProcessKdbxProvider::new());
+    let opened_sandbox = KdbxVault::open(
+        &unlocked_path,
+        Zeroizing::new("sandbox-pw".to_owned()),
+        None,
+        true,
+    )
+    .unwrap();
+    let initial_snapshot = opened_sandbox.owner_snapshot();
+    provider.insert_vault(unlocked_vault_id, opened_sandbox);
+
+    let scoped = ScopedBroker::new(
+        workspace,
+        grants,
+        activity,
+        approvals,
+        provider,
+        Arc::new(DefaultTransportBackend::default()),
+        Arc::new(SandboxCommandRunner),
+    );
+    // Use short cooldown for deterministic opportunistic freshness tests.
+    scoped.set_paused(false, false).unwrap();
+    scoped.set_opportunistic_reload_cooldown(Duration::from_millis(50));
+    scoped.sync_unlocked_vault(unlocked_vault_id, initial_snapshot);
+    scoped
+        .consumers()
+        .register_consumer("live-consumer", "live-consumer-secret-123")
+        .unwrap();
+    scoped
+        .lock_rules()
+        .add_saved_rule(SavedRule {
+            id: Uuid::new_v4(),
+            vault_uuid: unlocked_vault_id,
+            entry_uuid: existing_entry_id,
+            entry_title: "InitialSecret".to_owned(),
+            tier: RuleTier::Tier1Http,
+            origins: vec!["https://api.example.com/".to_owned()],
+            executable_name: None,
+            consumer_id: None,
+            created_at: 1,
+            enabled: true,
+        })
+        .unwrap();
+
+    let svc = BrokerService::from_scoped(scoped.clone());
+    let ctx = BrokerRequestContext::default();
+
+    // 1. External edit to unlocked .kdbx (new entry + updated password) -> picked up via opportunistic pre-lookup!
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    {
+        let mut ext = KdbxVault::open(
+            &unlocked_path,
+            Zeroizing::new("sandbox-pw".to_owned()),
+            None,
+            true,
+        )
+        .unwrap();
+        ext.create_entry(
+            apps_group,
+            CreateEntryInput {
+                title: "AddedViaSmb".to_owned(),
+                username: "smb-user".to_owned(),
+                url: "https://smb-app.example.com".to_owned(),
+                notes: None,
+                password: Some(Zeroizing::new("SmbNewSecret!99".to_owned())),
+                generate_password: false,
+                allow_root: false,
+            },
+        )
+        .unwrap();
+        ext.replace_password(
+            existing_entry_id,
+            Zeroizing::new("UpdatedPass!V2".to_owned()),
+        )
+        .unwrap();
+        ext.save().unwrap();
+    }
+
+    // `next_search` immediately sees the newly added entry without restart!
+    let search_resp = svc
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "next_search",
+                "query": "AddedViaSmb"
+            }),
+            ctx.clone(),
+        )
+        .await;
+    let results = search_resp["results"].as_array().unwrap();
+    assert_eq!(
+        results.len(),
+        1,
+        "expected AddedViaSmb in search: {search_resp}"
+    );
+    assert_eq!(results[0]["title"], "AddedViaSmb");
+
+    // `next_resolve_check` resolves the newly added entry cleanly.
+    let resolve_resp = svc
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "next_resolve_check",
+                "uri": "kp://sandbox/Apps/AddedViaSmb"
+            }),
+            ctx.clone(),
+        )
+        .await;
+    assert_eq!(resolve_resp["ok"], true);
+
+    // `next_mint_secret_ref` serves the rotated password ("UpdatedPass!V2") for existing entry!
+    let mint_resp = svc
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "next_mint_secret_ref",
+                "uri": "kp://sandbox/Apps/InitialSecret#password",
+                "consumer_id": "live-consumer",
+                "origin": "https://api.example.com",
+                "wait_timeout_sec": 0
+            }),
+            ctx.clone(),
+        )
+        .await;
+    let secret_ref = mint_resp["secret_ref"].as_str().expect("minted secret_ref");
+    let redeemed = scoped
+        .redeem_secret_ref_for_consumer(
+            "live-consumer",
+            "live-consumer-secret-123",
+            "https://api.example.com",
+            secret_ref,
+        )
+        .expect("redeem");
+    assert_eq!(redeemed.value.as_slice(), b"UpdatedPass!V2");
+
+    // Verify ALL runtime state preserved + `vault.reloaded` audit logged with zero secrets!
+    {
+        let st = scoped.lock_state();
+        let reg = st.workspace.registry.get(unlocked_vault_id).unwrap();
+        assert!(st.workspace.owner_session(unlocked_vault_id).is_some());
+        assert_eq!(reg.auto_unlock_on_startup, Some(true));
+        assert!(reg.autonomous_sandbox);
+        assert!(scoped.has_registered_consumer("live-consumer"));
+        assert_eq!(scoped.lock_rules().saved_rules().len(), 1);
+
+        let audit_rows = st.activity.rows(&ActivityQueryFilter::default()).unwrap();
+        let reload_events: Vec<_> = audit_rows
+            .iter()
+            .filter(|r| r.action == "vault.reloaded")
+            .collect();
+        assert!(
+            !reload_events.is_empty(),
+            "expected vault.reloaded audit event"
+        );
+        let serialized_audit = format!("{reload_events:?}");
+        assert!(!serialized_audit.contains("UpdatedPass!V2"));
+        assert!(!serialized_audit.contains("SmbNewSecret!99"));
+        assert!(!serialized_audit.contains("sandbox-pw"));
+    }
+
+    // 2. Partial/corrupt mid-write .kdbx -> preserves previous snapshot fail-safe, then recovers!
+    let valid_bytes = std::fs::read(&unlocked_path).unwrap();
+    std::fs::write(&unlocked_path, b"corrupt-truncated-smb-write").unwrap();
+    let transient = scoped
+        .check_and_reload_vault(unlocked_vault_id, false, false)
+        .await;
+    assert!(matches!(
+        transient,
+        BrokerVaultReloadStatus::TransientError { .. }
+    ));
+    // Vault stays unlocked with previous entries intact!
+    let during_corrupt = svc
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "next_resolve_check",
+                "uri": "kp://sandbox/Apps/AddedViaSmb"
+            }),
+            ctx.clone(),
+        )
+        .await;
+    assert_eq!(during_corrupt["ok"], true);
+
+    // Restore valid file with a new entry and verify periodic background poller picks it up!
+    std::fs::write(&unlocked_path, &valid_bytes).unwrap();
+    let stop_poller = scoped.spawn_vault_reload_poller(Duration::from_millis(60));
+    {
+        let mut ext = KdbxVault::open(
+            &unlocked_path,
+            Zeroizing::new("sandbox-pw".to_owned()),
+            None,
+            true,
+        )
+        .unwrap();
+        ext.create_entry(
+            apps_group,
+            CreateEntryInput {
+                title: "PickedUpByPoller".to_owned(),
+                username: "poller".to_owned(),
+                url: "https://poller.example.com".to_owned(),
+                notes: None,
+                password: Some(Zeroizing::new("PollerSecret!3".to_owned())),
+                generate_password: false,
+                allow_root: false,
+            },
+        )
+        .unwrap();
+        ext.save().unwrap();
+    }
+
+    let mut poller_saw_entry = false;
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let st = scoped.lock_state();
+        if let Some(sess) = st.workspace.owner_session(unlocked_vault_id) {
+            if sess.entries.iter().any(|e| e.title == "PickedUpByPoller") {
+                poller_saw_entry = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        poller_saw_entry,
+        "periodic background poller should automatically pick up external edit"
+    );
+
+    // 3. STRICT SECURITY INVARIANT: externally modifying a LOCKED vault MUST keep it locked!
+    {
+        let mut ext_locked = KdbxVault::open(
+            &locked_path,
+            Zeroizing::new("locked-pw".to_owned()),
+            None,
+            true,
+        )
+        .unwrap();
+        ext_locked
+            .create_entry(
+                locked_group,
+                CreateEntryInput {
+                    title: "ShouldNeverUnlock".to_owned(),
+                    username: "nobody".to_owned(),
+                    url: String::new(),
+                    notes: None,
+                    password: Some(Zeroizing::new("StillLocked!1".to_owned())),
+                    generate_password: false,
+                    allow_root: false,
+                },
+            )
+            .unwrap();
+        ext_locked.save().unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    assert_eq!(
+        scoped
+            .check_and_reload_vault(locked_vault_id, true, false)
+            .await,
+        BrokerVaultReloadStatus::Locked
+    );
+    let cli_reload_locked = svc
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "next_vault_reload",
+                "vault": "locked"
+            }),
+            ctx.clone(),
+        )
+        .await;
+    assert_eq!(cli_reload_locked["reloaded_count"], 0);
+    assert_eq!(cli_reload_locked["vaults"][0]["status"], "locked");
+    assert!(scoped
+        .lock_state()
+        .workspace
+        .owner_session(locked_vault_id)
+        .is_none());
+
+    let _ = stop_poller.send(true);
+
+    // 4. Self-write (`next_vault_edit`) updates stamp & fingerprint atomically with zero self-reload!
+    let edit_resp = svc
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "next_vault_edit",
+                "request": {
+                    "id": Uuid::new_v4().hyphenated().to_string(),
+                    "operation": "create_entry",
+                    "vault": unlocked_vault_id.hyphenated().to_string(),
+                    "parent": apps_group.hyphenated().to_string(),
+                    "fields": {
+                        "title": "SelfWrittenEntry",
+                        "username": "agent"
+                    },
+                    "password_source": "generate"
+                },
+                "wait_timeout_sec": 0
+            }),
+            ctx.clone(),
+        )
+        .await;
+    assert_eq!(
+        edit_resp["status"], "applied",
+        "self-write failed: {edit_resp}"
+    );
+    assert_eq!(
+        scoped
+            .check_and_reload_vault(unlocked_vault_id, true, false)
+            .await,
+        BrokerVaultReloadStatus::Unchanged,
+        "self-write must update fingerprint atomically without triggering redundant reload"
+    );
+
+    // 5. Concurrent reads + reloads + lock race safety (must never panic or resurrect locked vault).
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 0..8 {
+        let svc_c = svc.clone();
+        let scoped_c = scoped.clone();
+        let ctx_c = ctx.clone();
+        tasks.spawn(async move {
+            for _ in 0..4 {
+                if i % 2 == 0 {
+                    let _ = svc_c
+                        .dispatch(
+                            json!({
+                                "version": 1,
+                                "operation": "next_search",
+                                "query": "SelfWrittenEntry"
+                            }),
+                            ctx_c.clone(),
+                        )
+                        .await;
+                } else {
+                    let _ = scoped_c
+                        .check_and_reload_vault(unlocked_vault_id, true, false)
+                        .await;
+                }
+            }
+        });
+    }
+    // Concurrently lock the vault while readers/reloaders are running!
+    scoped.lock_vault(unlocked_vault_id).await.unwrap();
+    while tasks.join_next().await.is_some() {}
+    assert!(
+        scoped
+            .lock_state()
+            .workspace
+            .owner_session(unlocked_vault_id)
+            .is_none(),
+        "concurrent reload MUST NEVER resurrect a locked vault"
+    );
+}
+
+#[tokio::test]
+async fn live_reload_purges_invalidated_secret_refs_and_enforces_post_wait_jit_policy() {
+    use keeper_broker::BrokerVaultReloadStatus;
+    use keeper_vault::CreateEntryInput;
+    use std::time::Duration;
+
+    let dir = tempdir().unwrap();
+    let cfg = dir.path().join("config");
+    std::fs::create_dir_all(&cfg).unwrap();
+
+    let mut workspace = Workspace::open(&cfg).unwrap();
+    let activity = ActivityStore::new(cfg.join("activity.sqlite"));
+    activity.recover(30).unwrap();
+
+    let auto_vault_id = Uuid::new_v4();
+    let guarded_vault_id = Uuid::new_v4();
+    let auto_path = dir.path().join("auto-sec.kdbx");
+    let guarded_path = dir.path().join("guarded-sec.kdbx");
+
+    let mut auto_db = KdbxVault::create_new(
+        "auto-sec",
+        KdbxVault::fast_test_config(),
+        Zeroizing::new("auto-pw".to_owned()),
+        None,
+        true,
+    )
+    .unwrap();
+    let auto_group = auto_db.create_group(None, "Apps").unwrap();
+    let rot_entry_id = auto_db
+        .create_entry(
+            auto_group,
+            CreateEntryInput {
+                title: "RotatedKey".to_owned(),
+                username: "svc".to_owned(),
+                url: "https://api.example.com".to_owned(),
+                notes: None,
+                password: Some(Zeroizing::new("OldSecret!1".to_owned())),
+                generate_password: false,
+                allow_root: false,
+            },
+        )
+        .unwrap();
+    let deny_entry_id = auto_db
+        .create_entry(
+            auto_group,
+            CreateEntryInput {
+                title: "SoonDenied".to_owned(),
+                username: "svc".to_owned(),
+                url: "https://api.example.com".to_owned(),
+                notes: None,
+                password: Some(Zeroizing::new("SoonDenied!1".to_owned())),
+                generate_password: false,
+                allow_root: false,
+            },
+        )
+        .unwrap();
+    let origin_entry_id = auto_db
+        .create_entry(
+            auto_group,
+            CreateEntryInput {
+                title: "OriginScoped".to_owned(),
+                username: "svc".to_owned(),
+                url: "https://api.example.com".to_owned(),
+                notes: None,
+                password: Some(Zeroizing::new("OriginSecret!1".to_owned())),
+                generate_password: false,
+                allow_root: false,
+            },
+        )
+        .unwrap();
+    auto_db
+        .set_entry_policy_hints(
+            origin_entry_id,
+            Some("https://api.example.com,https://old.example.com"),
+            None,
+            None,
+        )
+        .unwrap();
+    let auto_fp = auto_db.save_to_new_file(&auto_path).unwrap();
+
+    let mut guarded_db = KdbxVault::create_new(
+        "guarded-sec",
+        KdbxVault::fast_test_config(),
+        Zeroizing::new("guarded-pw".to_owned()),
+        None,
+        true,
+    )
+    .unwrap();
+    let guarded_group = guarded_db.create_group(None, "Prod").unwrap();
+    let jit_entry_id = guarded_db
+        .create_entry(
+            guarded_group,
+            CreateEntryInput {
+                title: "JitTarget".to_owned(),
+                username: "ops".to_owned(),
+                url: "https://prod.example.com".to_owned(),
+                notes: None,
+                password: Some(Zeroizing::new("JitSecret!1".to_owned())),
+                generate_password: false,
+                allow_root: false,
+            },
+        )
+        .unwrap();
+    let guarded_fp = guarded_db.save_to_new_file(&guarded_path).unwrap();
+
+    workspace
+        .registry
+        .upsert(Registration {
+            id: auto_vault_id,
+            name: "auto-sec".to_owned(),
+            target: VaultTarget {
+                database: auto_path.clone(),
+                key_file: None,
+            },
+            identity: None,
+            item: None,
+            bindings: Vec::new(),
+            fingerprint: Some(auto_fp),
+            credential_epoch: None,
+            credential_nonces: BTreeMap::new(),
+            auto_unlock_on_startup: Some(true),
+            autonomous_sandbox: true,
+        })
+        .unwrap();
+    workspace
+        .registry
+        .upsert(Registration {
+            id: guarded_vault_id,
+            name: "guarded-sec".to_owned(),
+            target: VaultTarget {
+                database: guarded_path.clone(),
+                key_file: None,
+            },
+            identity: None,
+            item: None,
+            bindings: Vec::new(),
+            fingerprint: Some(guarded_fp),
+            credential_epoch: None,
+            credential_nonces: BTreeMap::new(),
+            auto_unlock_on_startup: Some(false),
+            autonomous_sandbox: false,
+        })
+        .unwrap();
+
+    let grants = GrantStore::open(&cfg, &workspace, &activity).unwrap();
+    let approvals = Arc::new(ApprovalQueue::new(Duration::from_secs(10), 4));
+    let provider = Arc::new(InProcessKdbxProvider::new());
+    let opened_auto =
+        KdbxVault::open(&auto_path, Zeroizing::new("auto-pw".to_owned()), None, true).unwrap();
+    let auto_snap = opened_auto.owner_snapshot();
+    provider.insert_vault(auto_vault_id, opened_auto);
+
+    let opened_guarded = KdbxVault::open(
+        &guarded_path,
+        Zeroizing::new("guarded-pw".to_owned()),
+        None,
+        true,
+    )
+    .unwrap();
+    let guarded_snap = opened_guarded.owner_snapshot();
+    provider.insert_vault(guarded_vault_id, opened_guarded);
+
+    let scoped = ScopedBroker::new(
+        workspace,
+        grants,
+        activity,
+        approvals,
+        provider,
+        Arc::new(DefaultTransportBackend::default()),
+        Arc::new(SandboxCommandRunner),
+    );
+    scoped.set_paused(false, false).unwrap();
+    scoped.set_opportunistic_reload_cooldown(Duration::from_secs(60));
+    scoped.sync_unlocked_vault(auto_vault_id, auto_snap);
+    scoped.sync_unlocked_vault(guarded_vault_id, guarded_snap);
+    scoped
+        .consumers()
+        .register_consumer("sec-consumer", "sec-consumer-secret-123")
+        .unwrap();
+
+    let svc = BrokerService::from_scoped(scoped.clone());
+    let ctx = BrokerRequestContext::default();
+
+    // 1. Mint 3 Tier 3 secretRefs before external edits.
+    let mint_rot = svc
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "next_mint_secret_ref",
+                "uri": "kp://auto-sec/Apps/RotatedKey#password",
+                "consumer_id": "sec-consumer",
+                "origin": "https://api.example.com",
+                "wait_timeout_sec": 0
+            }),
+            ctx.clone(),
+        )
+        .await;
+    let ref_rot = mint_rot["secret_ref"].as_str().unwrap().to_owned();
+
+    let mint_deny = svc
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "next_mint_secret_ref",
+                "uri": "kp://auto-sec/Apps/SoonDenied#password",
+                "consumer_id": "sec-consumer",
+                "origin": "https://api.example.com",
+                "wait_timeout_sec": 0
+            }),
+            ctx.clone(),
+        )
+        .await;
+    let ref_deny = mint_deny["secret_ref"].as_str().unwrap().to_owned();
+
+    let mint_origin = svc
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "next_mint_secret_ref",
+                "uri": "kp://auto-sec/Apps/OriginScoped#password",
+                "consumer_id": "sec-consumer",
+                "origin": "https://old.example.com",
+                "wait_timeout_sec": 0
+            }),
+            ctx.clone(),
+        )
+        .await;
+    let ref_origin = mint_origin["secret_ref"].as_str().unwrap().to_owned();
+
+    // 2. External edit rotates `RotatedKey`, marks `SoonDenied` as `agent:deny`,
+    //    and narrows `OriginScoped` to remove `https://old.example.com`.
+    {
+        let mut ext =
+            KdbxVault::open(&auto_path, Zeroizing::new("auto-pw".to_owned()), None, true).unwrap();
+        ext.replace_password(rot_entry_id, Zeroizing::new("NewSecret!2".to_owned()))
+            .unwrap();
+        ext.set_entry_tags(deny_entry_id, vec!["agent:deny".to_owned()])
+            .unwrap();
+        ext.set_entry_policy_hints(origin_entry_id, Some("https://api.example.com"), None, None)
+            .unwrap();
+        ext.save().unwrap();
+    }
+
+    let reload_status = scoped
+        .check_and_reload_vault(auto_vault_id, false, false)
+        .await;
+    assert!(matches!(
+        reload_status,
+        BrokerVaultReloadStatus::Reloaded { .. }
+    ));
+
+    // ALL THREE pre-reload secretRefs MUST be purged & zeroized immediately on reload!
+    assert_eq!(
+        scoped
+            .redeem_secret_ref_for_consumer(
+                "sec-consumer",
+                "sec-consumer-secret-123",
+                "https://api.example.com",
+                &ref_rot,
+            )
+            .unwrap_err(),
+        SecretRefError::NotFound,
+        "rotated secretRef must be purged on live reload"
+    );
+    assert_eq!(
+        scoped
+            .redeem_secret_ref_for_consumer(
+                "sec-consumer",
+                "sec-consumer-secret-123",
+                "https://api.example.com",
+                &ref_deny,
+            )
+            .unwrap_err(),
+        SecretRefError::NotFound,
+        "agent:deny secretRef must be purged on live reload"
+    );
+    assert_eq!(
+        scoped
+            .redeem_secret_ref_for_consumer(
+                "sec-consumer",
+                "sec-consumer-secret-123",
+                "https://old.example.com",
+                &ref_origin,
+            )
+            .unwrap_err(),
+        SecretRefError::NotFound,
+        "origin-revoked secretRef must be purged on live reload"
+    );
+
+    // 3. External edit adding `agent:deny` DURING a pending JIT approval wait MUST block
+    //    post-wait execution even within the 60s opportunistic cooldown!
+    let svc_wait = svc.clone();
+    let ctx_wait = ctx.clone();
+    let waiter = tokio::spawn(async move {
+        svc_wait
+            .dispatch(
+                json!({
+                    "version": 1,
+                    "operation": "next_mint_secret_ref",
+                    "uri": "kp://guarded-sec/Prod/JitTarget#password",
+                    "consumer_id": "sec-consumer",
+                    "origin": "https://prod.example.com",
+                    "wait_timeout_sec": 5
+                }),
+                ctx_wait,
+            )
+            .await
+    });
+
+    // Wait for pending JIT card to appear.
+    let mut pending_id = None;
+    for _ in 0..40 {
+        let pending = scoped.pending_next_approvals();
+        if let Some(first) = pending.first() {
+            pending_id = Some(first.request_id);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let req_id = pending_id.expect("pending JIT approval");
+
+    // While waiting for approval, an external edit marks JitTarget as `agent:deny`!
+    {
+        let mut ext_g = KdbxVault::open(
+            &guarded_path,
+            Zeroizing::new("guarded-pw".to_owned()),
+            None,
+            true,
+        )
+        .unwrap();
+        ext_g
+            .set_entry_tags(jit_entry_id, vec!["agent:deny".to_owned()])
+            .unwrap();
+        ext_g.save().unwrap();
+    }
+
+    // Owner approves the JIT card, but post-wait cooldown-bypassing reload MUST see `agent:deny`
+    // and reject minting the secretRef!
+    scoped
+        .decide_next_approval(req_id, NextApprovalDecision::AllowOnce)
+        .unwrap();
+    let post_wait_resp = waiter.await.unwrap();
+    assert!(
+        post_wait_resp.get("secret_ref").is_none(),
+        "post-wait reload MUST block secretRef after agent:deny added during JIT wait: {post_wait_resp}"
+    );
+    assert!(
+        post_wait_resp.get("error").is_some(),
+        "expected error response after post-wait agent:deny: {post_wait_resp}"
+    );
 }

@@ -29,7 +29,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
@@ -46,6 +46,7 @@ use keeper_core::uri::{
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tempfile::{Builder as TempFileBuilder, NamedTempFile};
 use uuid::Uuid;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -138,7 +139,8 @@ impl FileStamp {
     }
 }
 
-/// Non-secret key material held only when opened with `writable = true`.
+/// Sensitive zeroized key material retained while the vault is unlocked to support
+/// atomic saves (when `writable = true`) and live reloads on external file changes.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 struct VaultKeyMaterial {
     password: Option<Zeroizing<String>>,
@@ -729,6 +731,34 @@ pub struct EditCommitOutcome {
     pub credential_rotated: bool,
 }
 
+/// Default retry count for transient/partial SMB writes during live `.kdbx` reload.
+pub const DEFAULT_RELOAD_MAX_RETRIES: usize = 2;
+
+/// Default bounded backoff between transient live-reload attempts (250ms).
+pub const DEFAULT_RELOAD_RETRY_DELAY: Duration = Duration::from_millis(250);
+
+/// Result of checking an unlocked `.kdbx` vault for external on-disk modifications.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VaultReloadOutcome {
+    /// On-disk metadata/content matches the loaded snapshot (or vault is memory-only).
+    Unchanged,
+    /// Updated `.kdbx` was atomically decrypted, validated, and swapped into memory.
+    Reloaded {
+        previous_fingerprint: String,
+        fingerprint: String,
+        snapshot: OwnerSnapshot,
+        /// Active entry UUIDs from the previous snapshot that were deleted, recycled, or
+        /// had any secret/field/tag/policy/attachment modified in the reloaded database.
+        changed_entry_ids: Vec<Uuid>,
+    },
+    /// Updated `.kdbx` could not be decrypted with the currently held master key
+    /// (e.g., master password changed externally). Previous in-memory state is preserved.
+    AuthFailed {
+        /// `true` when this exact on-disk file fingerprint already failed decryption earlier.
+        already_reported: bool,
+    },
+}
+
 /// Staged KDBX4 edit holding the encrypted candidate temp file ready for two-phase publish.
 pub struct StagedEdit {
     candidate_db: Database,
@@ -788,6 +818,8 @@ impl StagedEdit {
         vault.attachments = std::mem::take(&mut self.candidate_attachments);
         vault.fingerprint = self.new_fingerprint.clone();
         vault.stamp = Some(new_stamp);
+        vault.last_auth_failure_fingerprint = None;
+        vault.last_auth_failure_stamp = None;
 
         Ok(EditCommitOutcome {
             id: self.edited_id,
@@ -810,7 +842,10 @@ pub struct KdbxVault {
     path: Option<PathBuf>,
     stamp: Option<FileStamp>,
     fingerprint: String,
+    writable: bool,
     key: Option<VaultKeyMaterial>,
+    last_auth_failure_fingerprint: Option<String>,
+    last_auth_failure_stamp: Option<FileStamp>,
     attachments: HashMap<Uuid, Vec<EntryAttachment>>,
     entry_binary_refs: crate::kdbx_attachments::VaultBinaryRefs,
 }
@@ -896,7 +931,10 @@ impl KdbxVault {
             path: None,
             stamp: None,
             fingerprint: String::new(),
+            writable: true,
             key: Some(key_material),
+            last_auth_failure_fingerprint: None,
+            last_auth_failure_stamp: None,
             attachments: HashMap::new(),
             entry_binary_refs: crate::kdbx_attachments::VaultBinaryRefs::default(),
         })
@@ -1010,7 +1048,10 @@ impl KdbxVault {
             path: None,
             stamp: None,
             fingerprint,
-            key: if writable { Some(key_material) } else { None },
+            writable,
+            key: Some(key_material),
+            last_auth_failure_fingerprint: None,
+            last_auth_failure_stamp: None,
             attachments,
             entry_binary_refs,
         })
@@ -1033,7 +1074,8 @@ impl KdbxVault {
 
     /// Returns `true` if opened writable AND database format is KDBX 4.
     pub fn is_writable(&self) -> bool {
-        self.key.is_some()
+        self.writable
+            && self.key.is_some()
             && matches!(
                 self.database.config.version,
                 keepass::config::DatabaseVersion::KDB4(_)
@@ -1043,6 +1085,167 @@ impl KdbxVault {
     /// Path of the backed database file, if opened from or saved to disk.
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    /// Checks whether the backing `.kdbx` file on disk changed externally and atomically reloads
+    /// the decrypted database in place when needed, using bounded retries (`DEFAULT_RELOAD_MAX_RETRIES`,
+    /// `DEFAULT_RELOAD_RETRY_DELAY`) to tolerate mid-save / SMB atomic-rename windows.
+    ///
+    /// Security & fail-safe invariants:
+    /// - Strictly metadata `stat` (`FileStamp::from_path`) when `!force` and file stamp matches
+    ///   (zero SMB file reads when idle).
+    /// - Never drops, locks, or corrupts the current in-memory unlocked vault if reading, parsing,
+    ///   or decrypting the updated file fails.
+    /// - Never attempts to reload a locked vault (`self.key` is `None`).
+    pub fn check_and_reload_if_changed(&mut self, force: bool) -> VaultResult<VaultReloadOutcome> {
+        self.check_and_reload_with_retry(
+            force,
+            DEFAULT_RELOAD_MAX_RETRIES,
+            DEFAULT_RELOAD_RETRY_DELAY,
+        )
+    }
+
+    /// Configurable variant of [`Self::check_and_reload_if_changed`] allowing deterministic tests
+    /// to set custom retry counts and backoff delays.
+    pub fn check_and_reload_with_retry(
+        &mut self,
+        force: bool,
+        max_retries: usize,
+        retry_delay: Duration,
+    ) -> VaultResult<VaultReloadOutcome> {
+        let Some(path) = self.path.clone() else {
+            return Ok(VaultReloadOutcome::Unchanged);
+        };
+        let Some(key_material) = self.key.clone() else {
+            return Err(VaultError::InvalidCredentials);
+        };
+
+        if !force {
+            if let Ok(live_stamp) = FileStamp::from_path(&path) {
+                if self.stamp.as_ref() == Some(&live_stamp) {
+                    return Ok(VaultReloadOutcome::Unchanged);
+                }
+                if self.last_auth_failure_stamp.as_ref() == Some(&live_stamp) {
+                    return Ok(VaultReloadOutcome::AuthFailed {
+                        already_reported: true,
+                    });
+                }
+            }
+        }
+
+        let mut last_err: Option<VaultError> = None;
+        for attempt in 0..=max_retries {
+            if attempt > 0 && !retry_delay.is_zero() {
+                std::thread::sleep(retry_delay);
+            }
+
+            let (raw_bytes, pre_stamp) = match read_regular_file_checked(&path, "database") {
+                Ok(pair) => pair,
+                Err(err) => {
+                    last_err = Some(err);
+                    continue;
+                }
+            };
+
+            let new_fp = bytes_fingerprint(&raw_bytes);
+            if new_fp == self.fingerprint {
+                if let Ok(post_stamp) = FileStamp::from_path(&path) {
+                    if post_stamp == pre_stamp {
+                        self.stamp = Some(pre_stamp);
+                    }
+                }
+                self.last_auth_failure_fingerprint = None;
+                self.last_auth_failure_stamp = None;
+                return Ok(VaultReloadOutcome::Unchanged);
+            }
+
+            if !force && self.last_auth_failure_fingerprint.as_deref() == Some(new_fp.as_str()) {
+                if FileStamp::from_path(&path).ok().as_ref() == Some(&pre_stamp) {
+                    self.last_auth_failure_stamp = Some(pre_stamp);
+                }
+                return Ok(VaultReloadOutcome::AuthFailed {
+                    already_reported: true,
+                });
+            }
+
+            let mut candidate = match Self::open_bytes(
+                &raw_bytes,
+                key_material.password.clone(),
+                key_material.keyfile_bytes.clone(),
+                self.writable,
+            ) {
+                Ok(v) => v,
+                Err(VaultError::InvalidCredentials) => {
+                    // Confirm the file did not change mid-read before classifying as a master-key change.
+                    // Never misclassify an unstable mid-write read as AuthFailed even on the final retry.
+                    let stamp_stable = FileStamp::from_path(&path)
+                        .map(|post| post == pre_stamp)
+                        .unwrap_or(false);
+                    if !stamp_stable {
+                        last_err = Some(VaultError::VaultChanged);
+                        continue;
+                    }
+                    self.last_auth_failure_fingerprint = Some(new_fp);
+                    self.last_auth_failure_stamp = Some(pre_stamp);
+                    return Ok(VaultReloadOutcome::AuthFailed {
+                        already_reported: false,
+                    });
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    continue;
+                }
+            };
+
+            // Verify the file was not modified again while we were running KDF.
+            match FileStamp::from_path(&path) {
+                Ok(post_stamp) if post_stamp == pre_stamp => {}
+                Ok(_) => {
+                    last_err = Some(VaultError::VaultChanged);
+                    continue;
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    continue;
+                }
+            }
+
+            let snapshot = candidate.owner_snapshot();
+            let changed_entry_ids = diff_changed_or_removed_active_entries(self, &candidate);
+            // Enforce worker response size bound BEFORE swapping live state so an oversized
+            // reloaded vault never leaves worker and broker snapshots out of sync.
+            let frame_estimate = serde_json::to_vec(&snapshot)
+                .map(|b| b.len() + changed_entry_ids.len() * 40 + 256)
+                .map_err(|err| VaultError::FormatOrCrypto(err.to_string()))?;
+            if frame_estimate > RESPONSE_LIMIT {
+                return Err(VaultError::TooLarge);
+            }
+
+            // Swap old database/attachments/refs into `candidate` so `candidate`'s `Drop`
+            // (`clear_memory`) immediately scrubs the superseded secrets in memory.
+            let previous_fingerprint = std::mem::replace(
+                &mut self.fingerprint,
+                std::mem::take(&mut candidate.fingerprint),
+            );
+            std::mem::swap(&mut self.database, &mut candidate.database);
+            std::mem::swap(&mut self.attachments, &mut candidate.attachments);
+            std::mem::swap(
+                &mut self.entry_binary_refs,
+                &mut candidate.entry_binary_refs,
+            );
+            self.stamp = Some(pre_stamp);
+            self.last_auth_failure_fingerprint = None;
+            self.last_auth_failure_stamp = None;
+
+            return Ok(VaultReloadOutcome::Reloaded {
+                previous_fingerprint,
+                fingerprint: self.fingerprint.clone(),
+                snapshot,
+                changed_entry_ids,
+            });
+        }
+
+        Err(last_err.unwrap_or(VaultError::VaultChanged))
     }
 
     /// Enable or disable the Recycle Bin flag in `Meta/RecycleBinEnabled`.
@@ -1763,6 +1966,8 @@ impl KdbxVault {
         self.entry_binary_refs = pruned_refs;
         self.stamp = Some(FileStamp::from_path(&target_path)?);
         self.fingerprint = new_fingerprint.clone();
+        self.last_auth_failure_fingerprint = None;
+        self.last_auth_failure_stamp = None;
         Ok(new_fingerprint)
     }
 
@@ -1813,6 +2018,8 @@ impl KdbxVault {
         self.stamp = Some(FileStamp::from_path(&target_path)?);
         self.path = Some(target_path);
         self.fingerprint = new_fingerprint.clone();
+        self.last_auth_failure_fingerprint = None;
+        self.last_auth_failure_stamp = None;
         Ok(new_fingerprint)
     }
 
@@ -1822,7 +2029,10 @@ impl KdbxVault {
     }
 
     fn clear_memory(&mut self) {
+        self.writable = false;
         self.key = None;
+        self.last_auth_failure_fingerprint = None;
+        self.last_auth_failure_stamp = None;
         self.attachments.clear();
         self.entry_binary_refs = crate::kdbx_attachments::VaultBinaryRefs::default();
         clear_group_secrets(&mut self.database.root);
@@ -1837,7 +2047,7 @@ impl KdbxVault {
         ) {
             return Err(VaultError::UnsupportedVersion(self.version_string()));
         }
-        if self.key.is_none() {
+        if !self.writable || self.key.is_none() {
             return Err(VaultError::ReadOnly);
         }
         Ok(())
@@ -1849,6 +2059,146 @@ impl KdbxVault {
             .map(|(e, _parent, path)| (e, path))
             .ok_or_else(|| VaultError::NotFound(format!("Entry {entry_id} is unavailable.")))
     }
+}
+
+fn collect_active_entry_digests(vault: &KdbxVault) -> HashMap<Uuid, [u8; 32]> {
+    fn hash_entry(
+        entry: &Entry,
+        group_id: Uuid,
+        ancestor_denied: bool,
+        attachments: Option<&Vec<EntryAttachment>>,
+    ) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(group_id.as_bytes());
+        hasher.update([u8::from(ancestor_denied)]);
+
+        let mut tags = entry.tags.clone();
+        tags.sort();
+        hasher.update((tags.len() as u64).to_le_bytes());
+        for tag in &tags {
+            hasher.update((tag.len() as u64).to_le_bytes());
+            hasher.update(tag.as_bytes());
+        }
+
+        let mut field_keys: Vec<&String> = entry.fields.keys().collect();
+        field_keys.sort();
+        hasher.update((field_keys.len() as u64).to_le_bytes());
+        for key in field_keys {
+            hasher.update((key.len() as u64).to_le_bytes());
+            hasher.update(key.as_bytes());
+            match &entry.fields[key] {
+                Value::Unprotected(s) => {
+                    hasher.update([0u8]);
+                    hasher.update((s.len() as u64).to_le_bytes());
+                    hasher.update(s.as_bytes());
+                }
+                Value::Protected(p) => {
+                    let raw = p.unsecure();
+                    hasher.update([1u8]);
+                    hasher.update((raw.len() as u64).to_le_bytes());
+                    hasher.update(raw);
+                }
+                Value::Bytes(b) => {
+                    hasher.update([2u8]);
+                    hasher.update((b.len() as u64).to_le_bytes());
+                    hasher.update(b);
+                }
+            }
+        }
+
+        let mut cd_keys: Vec<&String> = entry.custom_data.items.keys().collect();
+        cd_keys.sort();
+        hasher.update((cd_keys.len() as u64).to_le_bytes());
+        for key in cd_keys {
+            hasher.update((key.len() as u64).to_le_bytes());
+            hasher.update(key.as_bytes());
+            if let Some(val) = entry.custom_data.items[key].value.as_ref() {
+                match val {
+                    Value::Unprotected(s) => {
+                        hasher.update([0u8]);
+                        hasher.update((s.len() as u64).to_le_bytes());
+                        hasher.update(s.as_bytes());
+                    }
+                    Value::Protected(p) => {
+                        let raw = p.unsecure();
+                        hasher.update([1u8]);
+                        hasher.update((raw.len() as u64).to_le_bytes());
+                        hasher.update(raw);
+                    }
+                    Value::Bytes(b) => {
+                        hasher.update([2u8]);
+                        hasher.update((b.len() as u64).to_le_bytes());
+                        hasher.update(b);
+                    }
+                }
+            } else {
+                hasher.update([3u8]);
+            }
+        }
+
+        if let Some(atts) = attachments {
+            let mut sorted_atts: Vec<&EntryAttachment> = atts.iter().collect();
+            sorted_atts.sort_by(|a, b| a.name.cmp(&b.name));
+            hasher.update((sorted_atts.len() as u64).to_le_bytes());
+            for att in sorted_atts {
+                hasher.update((att.name.len() as u64).to_le_bytes());
+                hasher.update(att.name.as_bytes());
+                let raw = att.data.as_slice();
+                hasher.update((raw.len() as u64).to_le_bytes());
+                hasher.update(raw);
+            }
+        } else {
+            hasher.update(0u64.to_le_bytes());
+        }
+
+        hasher.finalize().into()
+    }
+
+    fn walk(
+        group: &Group,
+        recycle_id: Option<Uuid>,
+        ancestor_denied: bool,
+        attachments: &HashMap<Uuid, Vec<EntryAttachment>>,
+        out: &mut HashMap<Uuid, [u8; 32]>,
+    ) {
+        if recycle_id == Some(group.uuid) {
+            return;
+        }
+        let denied = ancestor_denied || group_has_agent_deny(group);
+        for entry in &group.entries {
+            out.insert(
+                entry.uuid,
+                hash_entry(entry, group.uuid, denied, attachments.get(&entry.uuid)),
+            );
+        }
+        for child in &group.groups {
+            walk(child, recycle_id, denied, attachments, out);
+        }
+    }
+
+    let mut map = HashMap::new();
+    walk(
+        &vault.database.root,
+        recycle_bin_uuid(&vault.database),
+        false,
+        &vault.attachments,
+        &mut map,
+    );
+    map
+}
+
+fn diff_changed_or_removed_active_entries(old: &KdbxVault, new: &KdbxVault) -> Vec<Uuid> {
+    let old_digests = collect_active_entry_digests(old);
+    let new_digests = collect_active_entry_digests(new);
+    let mut changed = Vec::new();
+    for (entry_id, old_hash) in old_digests {
+        match new_digests.get(&entry_id) {
+            Some(new_hash) if new_hash == &old_hash => {}
+            _ => changed.push(entry_id),
+        }
+    }
+    changed.sort();
+    changed
 }
 
 fn clear_group_secrets(group: &mut Group) {
@@ -4646,7 +4996,10 @@ mod internal_tests {
             path: None,
             stamp: None,
             fingerprint: String::new(),
+            writable: false,
             key: None,
+            last_auth_failure_fingerprint: None,
+            last_auth_failure_stamp: None,
             attachments: resolved,
             entry_binary_refs: crate::kdbx_attachments::VaultBinaryRefs::default(),
         };

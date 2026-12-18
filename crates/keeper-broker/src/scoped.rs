@@ -29,12 +29,14 @@ use keeper_transports::contract::{
 };
 use keeper_vault::{
     EditCommitOutcome, OwnerSnapshot, SecretPayload, SecretPurpose, SecretText, VaultEditSpec,
+    VaultReloadOutcome,
 };
 use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
@@ -57,6 +59,54 @@ pub const TOKEN_RATE_LIMIT: usize = 48;
 pub const BROKER_RATE_LIMIT: usize = 240;
 /// Concurrent command execution slots (`BoundedSemaphore(8)`).
 pub const COMMAND_SEMAPHORE_LIMIT: usize = 8;
+/// Default interval for periodic metadata-only `stat` polling of unlocked `.kdbx` vaults.
+pub const DEFAULT_VAULT_RELOAD_POLL_INTERVAL: Duration = Duration::from_secs(5);
+/// Default per-vault rate limit for opportunistic pre-lookup freshness checks.
+pub const DEFAULT_OPPORTUNISTIC_RELOAD_COOLDOWN: Duration = Duration::from_secs(1);
+/// Bounded timeout for non-blocking filesystem responsiveness pre-probes before touching a worker.
+const VAULT_STAT_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Outcome of checking one vault for external on-disk `.kdbx` modifications.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrokerVaultReloadStatus {
+    /// Vault is locked (strictly untouched; never auto-unlocked during polling/reload).
+    Locked,
+    /// Skipped because an opportunistic freshness check ran within the cooldown window.
+    CooldownSkipped,
+    /// Checked on disk; no content change.
+    Unchanged,
+    /// Externally modified `.kdbx` reloaded atomically into worker/in-memory state and workspace.
+    Reloaded {
+        vault_id: Uuid,
+        vault_name: String,
+        previous_fingerprint: String,
+        fingerprint: String,
+    },
+    /// Updated `.kdbx` could not be decrypted with the currently held master key; previous
+    /// unlocked in-memory snapshot was preserved untouched.
+    AuthFailed {
+        vault_id: Uuid,
+        vault_name: String,
+        already_reported: bool,
+    },
+    /// Transient I/O, hung share, or mid-save parse error; previous unlocked snapshot preserved.
+    TransientError {
+        vault_id: Uuid,
+        vault_name: String,
+        detail: String,
+    },
+}
+
+struct ReloadProbeCleanupGuard {
+    map: Arc<Mutex<HashMap<Uuid, watch::Receiver<bool>>>>,
+    vault_id: Uuid,
+}
+
+impl Drop for ReloadProbeCleanupGuard {
+    fn drop(&mut self) {
+        self.map.lock().remove(&self.vault_id);
+    }
+}
 
 const RATE_LIMIT_ACTION: &str = "Broker request rate limit";
 
@@ -287,6 +337,10 @@ struct ScopedBrokerInner {
     next_approval_id: AtomicI64,
     headless_mode: AtomicBool,
     change_tx: watch::Sender<u64>,
+    vault_reload_last_checked: Mutex<HashMap<Uuid, Instant>>,
+    vault_reload_locks: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
+    in_flight_reload_probes: Arc<Mutex<HashMap<Uuid, watch::Receiver<bool>>>>,
+    opportunistic_reload_cooldown: Mutex<Duration>,
 }
 
 /// Thread-safe scoped credential broker coordinating policy, vault access, transport actions,
@@ -380,6 +434,10 @@ impl ScopedBroker {
                 next_approval_id: AtomicI64::new(1),
                 headless_mode: AtomicBool::new(false),
                 change_tx,
+                vault_reload_last_checked: Mutex::new(HashMap::new()),
+                vault_reload_locks: Mutex::new(HashMap::new()),
+                in_flight_reload_probes: Arc::new(Mutex::new(HashMap::new())),
+                opportunistic_reload_cooldown: Mutex::new(DEFAULT_OPPORTUNISTIC_RELOAD_COOLDOWN),
             }),
         }
     }
@@ -530,6 +588,8 @@ impl ScopedBroker {
     /// Broker-internal / out-of-band consumer-authenticated redemption of a single-use `secretRef`.
     ///
     /// Strictly NEVER exposed on the agent MCP or CLI wire protocol!
+    /// Enforces pause, vault unlock, `agent:deny`, and `keeper.origins` policy at redemption time
+    /// under consistent `BrokerState` -> `SecretRefStore` lock order, purging invalidated refs.
     pub fn redeem_secret_ref_for_consumer(
         &self,
         consumer_id: &str,
@@ -537,12 +597,32 @@ impl ScopedBroker {
         origin: &str,
         secret_ref: &str,
     ) -> Result<crate::secret_ref::RedeemedSecretRef, crate::secret_ref::SecretRefError> {
-        self.inner.secret_refs.redeem(
-            &self.inner.consumers,
+        if !self
+            .inner
+            .consumers
+            .verify_consumer(consumer_id, consumer_secret)
+        {
+            return Err(crate::secret_ref::SecretRefError::Unauthorized);
+        }
+        let state = self.inner.state.lock();
+        if state.workspace.paused {
+            return Err(crate::secret_ref::SecretRefError::Unauthorized);
+        }
+        self.inner.secret_refs.redeem_checked(
             consumer_id,
-            consumer_secret,
             origin,
             secret_ref,
+            |vid, eid, norm_origin| {
+                if state.workspace.owner_session(vid).is_none() {
+                    return Err(crate::secret_ref::SecretRefError::VaultLocked);
+                }
+                if Self::check_entry_origin_policy(&state.workspace, vid, eid, Some(norm_origin))
+                    .is_err()
+                {
+                    return Err(crate::secret_ref::SecretRefError::ScopeMismatch);
+                }
+                Ok(())
+            },
         )
     }
 
@@ -625,13 +705,534 @@ impl ScopedBroker {
             let mut state = self.inner.state.lock();
             state.workspace.set_unlocked_session(vault_id, converted);
         }
+        self.mark_vault_fresh(vault_id);
         self.notify_state_changed();
+    }
+
+    /// Overrides the per-vault opportunistic freshness-check cooldown (primarily for deterministic tests).
+    pub fn set_opportunistic_reload_cooldown(&self, cooldown: Duration) {
+        *self.inner.opportunistic_reload_cooldown.lock() = cooldown;
+    }
+
+    /// Records that `vault_id` was just loaded or saved by Keeper so opportunistic freshness checks
+    /// avoid redundant immediate `stat` calls within the cooldown window.
+    pub fn mark_vault_fresh(&self, vault_id: Uuid) {
+        self.inner
+            .vault_reload_last_checked
+            .lock()
+            .insert(vault_id, Instant::now());
+    }
+
+    fn vault_reload_lock(&self, vault_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self.inner.vault_reload_locks.lock();
+        Arc::clone(
+            guard
+                .entry(vault_id)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    /// Acquires the per-vault async serialization lock shared with live reloads so self-writes
+    /// (agent edits and owner UI edits) execute atomically across worker commit and
+    /// `Workspace::sessions` sync without a background reload ever overwriting a newer edit.
+    pub async fn lock_vault_sync(&self, vault_id: Uuid) -> tokio::sync::OwnedMutexGuard<()> {
+        self.vault_reload_lock(vault_id).lock_owned().await
+    }
+
+    async fn probe_path_responsive(&self, vault_id: Uuid, path: PathBuf) -> bool {
+        if path.as_os_str().is_empty() {
+            return true;
+        }
+        let mut rx = {
+            let mut map = self.inner.in_flight_reload_probes.lock();
+            if let Some(existing) = map.get(&vault_id) {
+                existing.clone()
+            } else {
+                let (tx, rx) = watch::channel(false);
+                map.insert(vault_id, rx.clone());
+                let map_ref = Arc::clone(&self.inner.in_flight_reload_probes);
+                tokio::task::spawn_blocking(move || {
+                    let _cleanup = ReloadProbeCleanupGuard {
+                        map: map_ref,
+                        vault_id,
+                    };
+                    let _ = std::fs::symlink_metadata(&path);
+                    let _ = tx.send(true);
+                });
+                rx
+            }
+        };
+
+        let responsive = matches!(
+            tokio::time::timeout(VAULT_STAT_PROBE_TIMEOUT, rx.wait_for(|done| *done)).await,
+            Ok(Ok(_))
+        );
+        responsive
+    }
+
+    /// Checks whether an ALREADY-UNLOCKED vault's `.kdbx` file changed externally on disk and
+    /// atomically reloads it into memory & [`Workspace::sessions`] without disturbing runtime
+    /// state (`unlocked`, `auto_unlock`, `autonomous_sandbox`, active grants/consumers/rules).
+    ///
+    /// Strict security invariants:
+    /// - NEVER auto-unlocks a locked vault (returns [`BrokerVaultReloadStatus::Locked`]).
+    /// - Never drops or corrupts the current unlocked snapshot on transient/partial/auth errors.
+    /// - Logs sanitized `vault.reloaded` / `vault.reload_failed` audit entries with zero secrets.
+    pub async fn check_and_reload_vault(
+        &self,
+        vault_id: Uuid,
+        force: bool,
+        respect_cooldown: bool,
+    ) -> BrokerVaultReloadStatus {
+        let Some((vault_name, db_path, is_editing)) = ({
+            let state = self.inner.state.lock();
+            if state.workspace.owner_session(vault_id).is_none()
+                || !self.inner.vault.is_vault_unlocked(vault_id)
+            {
+                None
+            } else {
+                let name = state
+                    .workspace
+                    .registry
+                    .get(vault_id)
+                    .map(|r| r.name.clone())
+                    .unwrap_or_else(|| vault_id.hyphenated().to_string());
+                let path = state
+                    .workspace
+                    .registry
+                    .get(vault_id)
+                    .map(|r| r.target.database.clone())
+                    .unwrap_or_default();
+                let editing = state.workspace.editing.contains(&vault_id);
+                Some((name, path, editing))
+            }
+        }) else {
+            return BrokerVaultReloadStatus::Locked;
+        };
+
+        if is_editing {
+            return BrokerVaultReloadStatus::Unchanged;
+        }
+
+        let cooldown = *self.inner.opportunistic_reload_cooldown.lock();
+        if respect_cooldown && !force && !cooldown.is_zero() {
+            let last = self
+                .inner
+                .vault_reload_last_checked
+                .lock()
+                .get(&vault_id)
+                .copied();
+            if last.is_some_and(|t| t.elapsed() < cooldown) {
+                return BrokerVaultReloadStatus::CooldownSkipped;
+            }
+        }
+
+        let reload_lock = self.vault_reload_lock(vault_id);
+        let _reload_guard = reload_lock.lock().await;
+
+        // Re-check cooldown & unlocked/editing state after acquiring the per-vault single-flight lock.
+        if respect_cooldown && !force && !cooldown.is_zero() {
+            let last = self
+                .inner
+                .vault_reload_last_checked
+                .lock()
+                .get(&vault_id)
+                .copied();
+            if last.is_some_and(|t| t.elapsed() < cooldown) {
+                return BrokerVaultReloadStatus::CooldownSkipped;
+            }
+        }
+        let initial_session_seq = {
+            let state = self.inner.state.lock();
+            let Some(sess) = state.workspace.owner_session(vault_id) else {
+                return BrokerVaultReloadStatus::Locked;
+            };
+            if !self.inner.vault.is_vault_unlocked(vault_id) {
+                return BrokerVaultReloadStatus::Locked;
+            }
+            if state.workspace.editing.contains(&vault_id) {
+                return BrokerVaultReloadStatus::Unchanged;
+            }
+            sess.session_seq
+        };
+
+        // Guard against hung SMB/CIFS mounts before sending IPC to `keeper-vault-worker` so a
+        // stalled network share never blocks or kills a healthy unlocked worker process.
+        if !self.probe_path_responsive(vault_id, db_path).await {
+            self.mark_vault_fresh(vault_id);
+            tracing::warn!(
+                vault_id = %vault_id,
+                vault_name = %vault_name,
+                "Vault path stat timed out during live reload check; keeping existing unlocked snapshot"
+            );
+            return BrokerVaultReloadStatus::TransientError {
+                vault_id,
+                vault_name,
+                detail: "Vault storage did not respond in time; kept existing unlocked snapshot."
+                    .to_owned(),
+            };
+        }
+
+        let outcome = self.inner.vault.reload_if_changed(vault_id, force).await;
+        self.mark_vault_fresh(vault_id);
+
+        match outcome {
+            Ok(VaultReloadOutcome::Unchanged) => BrokerVaultReloadStatus::Unchanged,
+            Ok(VaultReloadOutcome::Reloaded {
+                previous_fingerprint,
+                fingerprint,
+                snapshot,
+                changed_entry_ids,
+            }) => {
+                let converted = convert_owner_snapshot(snapshot);
+                let changed_set: HashSet<Uuid> = changed_entry_ids.into_iter().collect();
+                enum ApplyResult {
+                    Applied,
+                    Locked,
+                    Superseded,
+                }
+                let apply_result = {
+                    let mut state = self.inner.state.lock();
+                    // Strict lock-race & concurrent-write CAS guard: never resurrect a locked
+                    // vault and never overwrite a newer workspace snapshot from a concurrent edit.
+                    match state.workspace.owner_session(vault_id) {
+                        None => ApplyResult::Locked,
+                        Some(_) if !self.inner.vault.is_vault_unlocked(vault_id) => {
+                            ApplyResult::Locked
+                        }
+                        Some(sess) if sess.session_seq != initial_session_seq => {
+                            ApplyResult::Superseded
+                        }
+                        Some(_) => {
+                            state.workspace.set_unlocked_session(vault_id, converted);
+                            // Immediately purge and zeroize any live Tier 3 secretRefs for entries
+                            // that were deleted, rotated, modified, marked `agent:deny`, or whose
+                            // `keeper.origins` policy no longer permits the ref's bound origin.
+                            self.inner
+                                .secret_refs
+                                .purge_vault_where(vault_id, |eid, origin| {
+                                    changed_set.contains(&eid)
+                                        || Self::check_entry_origin_policy(
+                                            &state.workspace,
+                                            vault_id,
+                                            eid,
+                                            Some(origin),
+                                        )
+                                        .is_err()
+                                });
+                            if let Some(existing) = state.workspace.registry.get(vault_id).cloned()
+                            {
+                                if !fingerprint.is_empty()
+                                    && existing.fingerprint.as_deref() != Some(fingerprint.as_str())
+                                {
+                                    let mut updated = existing;
+                                    updated.fingerprint = Some(fingerprint.clone());
+                                    let _ = state.workspace.registry.upsert(updated);
+                                }
+                            }
+                            let vid_str = vault_id.hyphenated().to_string();
+                            if let Ok(event_id) = state.activity.begin(BeginActivity {
+                                action: "vault.reloaded",
+                                vault: Some(&vault_name),
+                                vault_id: Some(&vid_str),
+                                ..Default::default()
+                            }) {
+                                let _ = state.activity.finish(
+                                    event_id,
+                                    FinishActivity {
+                                        outcome: "Succeeded",
+                                        detail: Some(
+                                            "Reloaded unlocked vault after external file change.",
+                                        ),
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                            ApplyResult::Applied
+                        }
+                    }
+                };
+                match apply_result {
+                    ApplyResult::Locked => return BrokerVaultReloadStatus::Locked,
+                    ApplyResult::Superseded => return BrokerVaultReloadStatus::Unchanged,
+                    ApplyResult::Applied => {}
+                }
+                tracing::info!(
+                    vault_id = %vault_id,
+                    vault_name = %vault_name,
+                    "Reloaded unlocked vault after external on-disk modification"
+                );
+                self.notify_state_changed();
+                BrokerVaultReloadStatus::Reloaded {
+                    vault_id,
+                    vault_name,
+                    previous_fingerprint,
+                    fingerprint,
+                }
+            }
+            Ok(VaultReloadOutcome::AuthFailed { already_reported }) => {
+                if !already_reported {
+                    tracing::warn!(
+                        vault_id = %vault_id,
+                        vault_name = %vault_name,
+                        "External vault modification could not be decrypted with current key; preserving unlocked in-memory snapshot"
+                    );
+                    let state = self.inner.state.lock();
+                    let vid_str = vault_id.hyphenated().to_string();
+                    if let Ok(event_id) = state.activity.begin(BeginActivity {
+                        action: "vault.reload_failed",
+                        vault: Some(&vault_name),
+                        vault_id: Some(&vid_str),
+                        ..Default::default()
+                    }) {
+                        let _ = state.activity.finish(
+                            event_id,
+                            FinishActivity {
+                                outcome: "Failed",
+                                detail: Some(
+                                    "External vault change could not be decrypted with current key; kept existing unlocked snapshot.",
+                                ),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+                BrokerVaultReloadStatus::AuthFailed {
+                    vault_id,
+                    vault_name,
+                    already_reported,
+                }
+            }
+            Err(err) => {
+                let code = err.code();
+                tracing::warn!(
+                    vault_id = %vault_id,
+                    vault_name = %vault_name,
+                    code,
+                    "Transient error while reloading unlocked vault; preserving in-memory snapshot"
+                );
+                BrokerVaultReloadStatus::TransientError {
+                    vault_id,
+                    vault_name,
+                    detail: format!(
+                        "Transient reload error ({code}); kept existing unlocked snapshot."
+                    ),
+                }
+            }
+        }
+    }
+
+    /// Checks and reloads all currently unlocked vaults (or a single target unlocked vault) concurrently.
+    /// Strictly never touches or auto-unlocks locked vaults.
+    pub async fn refresh_unlocked_vaults(
+        &self,
+        target_vault: Option<Uuid>,
+        force: bool,
+        respect_cooldown: bool,
+    ) -> Vec<BrokerVaultReloadStatus> {
+        let unlocked_ids: Vec<Uuid> = {
+            let state = self.inner.state.lock();
+            match target_vault {
+                Some(vid) => {
+                    if state.workspace.owner_session(vid).is_some()
+                        && self.inner.vault.is_vault_unlocked(vid)
+                    {
+                        vec![vid]
+                    } else {
+                        Vec::new()
+                    }
+                }
+                None => state
+                    .workspace
+                    .sessions
+                    .iter()
+                    .filter(|(vid, snap)| {
+                        snap.available && self.inner.vault.is_vault_unlocked(**vid)
+                    })
+                    .map(|(vid, _)| *vid)
+                    .collect(),
+            }
+        };
+
+        if unlocked_ids.is_empty() {
+            return Vec::new();
+        }
+        if unlocked_ids.len() == 1 {
+            return vec![
+                self.check_and_reload_vault(unlocked_ids[0], force, respect_cooldown)
+                    .await,
+            ];
+        }
+
+        let mut join_set = tokio::task::JoinSet::new();
+        for vid in unlocked_ids {
+            let broker = self.clone();
+            join_set.spawn(async move {
+                broker
+                    .check_and_reload_vault(vid, force, respect_cooldown)
+                    .await
+            });
+        }
+        let mut results = Vec::new();
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(status) = res {
+                results.push(status);
+            }
+        }
+        results
+    }
+
+    /// Refreshes unlocked vaults matching an optional vault name or UUID filter.
+    pub async fn refresh_unlocked_vaults_by_filter(
+        &self,
+        vault_filter: Option<&str>,
+        force: bool,
+        respect_cooldown: bool,
+    ) -> Vec<BrokerVaultReloadStatus> {
+        let Some(vf) = vault_filter.map(str::trim).filter(|s| !s.is_empty()) else {
+            return self
+                .refresh_unlocked_vaults(None, force, respect_cooldown)
+                .await;
+        };
+        let matching_ids: Vec<Uuid> = {
+            let state = self.inner.state.lock();
+            state
+                .workspace
+                .registry
+                .registrations()
+                .iter()
+                .filter(|reg| {
+                    (reg.name.eq_ignore_ascii_case(vf)
+                        || reg.id.hyphenated().to_string().eq_ignore_ascii_case(vf))
+                        && state.workspace.owner_session(reg.id).is_some()
+                        && self.inner.vault.is_vault_unlocked(reg.id)
+                })
+                .map(|reg| reg.id)
+                .collect()
+        };
+        if matching_ids.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(matching_ids.len());
+        for vid in matching_ids {
+            out.push(
+                self.check_and_reload_vault(vid, force, respect_cooldown)
+                    .await,
+            );
+        }
+        out
+    }
+
+    /// Opportunistically refreshes any currently unlocked vault referenced by `raw_uris`
+    /// (subject to the per-vault opportunistic cooldown). Unknown or locked URIs are ignored so
+    /// downstream URI resolution emits its exact canonical error.
+    pub async fn refresh_vaults_for_uris(&self, raw_uris: &[&str]) {
+        self.refresh_vaults_for_uris_with_cooldown(raw_uris, true)
+            .await;
+    }
+
+    /// Refreshes any currently unlocked vault referenced by `raw_uris`, optionally bypassing the
+    /// opportunistic cooldown (used for post-wait JIT re-validation so external policy/secret edits
+    /// saved during an approval wait are always enforced immediately).
+    pub async fn refresh_vaults_for_uris_with_cooldown(
+        &self,
+        raw_uris: &[&str],
+        respect_cooldown: bool,
+    ) {
+        let target_ids: BTreeSet<Uuid> = {
+            let state = self.inner.state.lock();
+            let ws = &state.workspace;
+            let mut ids = BTreeSet::new();
+            for raw in raw_uris {
+                let Ok(parsed) = keeper_core::uri::SecretUri::parse(raw.trim()) else {
+                    continue;
+                };
+                match parsed {
+                    keeper_core::uri::SecretUri::Id { vault_id, .. } => {
+                        if ws.owner_session(vault_id).is_some()
+                            && self.inner.vault.is_vault_unlocked(vault_id)
+                        {
+                            ids.insert(vault_id);
+                        }
+                    }
+                    keeper_core::uri::SecretUri::Path { vault, .. } => {
+                        for reg in ws.registry.registrations() {
+                            if reg.name.eq_ignore_ascii_case(&vault)
+                                && ws.owner_session(reg.id).is_some()
+                                && self.inner.vault.is_vault_unlocked(reg.id)
+                            {
+                                ids.insert(reg.id);
+                            }
+                        }
+                    }
+                }
+            }
+            ids
+        };
+
+        if target_ids.is_empty() {
+            return;
+        }
+        if target_ids.len() == 1 {
+            let vid = *target_ids.iter().next().expect("non-empty");
+            let _ = self
+                .check_and_reload_vault(vid, false, respect_cooldown)
+                .await;
+            return;
+        }
+        let mut join_set = tokio::task::JoinSet::new();
+        for vid in target_ids {
+            let broker = self.clone();
+            join_set.spawn(async move {
+                let _ = broker
+                    .check_and_reload_vault(vid, false, respect_cooldown)
+                    .await;
+            });
+        }
+        while join_set.join_next().await.is_some() {}
+    }
+
+    /// Spawns a lightweight background task that periodically polls currently unlocked vaults
+    /// via metadata-only `stat` (`poll_interval`, default 5 seconds) and reloads externally
+    /// modified `.kdbx` files automatically. Uses a `Weak` inner handle so dropping the broker
+    /// always lets the task exit cleanly; send `true` on the returned watch channel to stop early.
+    pub fn spawn_vault_reload_poller(&self, poll_interval: Duration) -> watch::Sender<bool> {
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let weak_inner: Weak<ScopedBrokerInner> = Arc::downgrade(&self.inner);
+        let interval = poll_interval.max(Duration::from_millis(50));
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(interval) => {}
+                }
+                if *stop_rx.borrow() {
+                    break;
+                }
+                let Some(inner) = weak_inner.upgrade() else {
+                    break;
+                };
+                let broker = ScopedBroker { inner };
+                let _ = broker.refresh_unlocked_vaults(None, false, false).await;
+            }
+        });
+
+        stop_tx
     }
 
     /// Marks `vault_id` as locked in [`Workspace`] and inside the vault provider,
     /// immediately purging and zeroizing all unredeemed Tier 3 secretRefs for that vault.
     pub async fn lock_vault(&self, vault_id: Uuid) -> BrokerResult<()> {
         self.inner.secret_refs.purge_vault(vault_id);
+        self.inner
+            .vault_reload_last_checked
+            .lock()
+            .remove(&vault_id);
         self.inner.vault.lock_vault(vault_id).await?;
         {
             let mut state = self.inner.state.lock();
@@ -761,6 +1362,20 @@ impl ScopedBroker {
         request_id: Uuid,
         owner_password: Option<String>,
     ) -> BrokerResult<keeper_policy::EditResponse> {
+        let target_vault_id = {
+            let state = self.inner.state.lock();
+            let BrokerState {
+                workspace,
+                activity,
+                ..
+            } = &*state;
+            EditPolicy::preview(workspace, activity, token_id, request_id)?
+                .record
+                .request
+                .vault
+        };
+        let _sync_guard = self.lock_vault_sync(target_vault_id).await;
+
         let vault = Arc::clone(&self.inner.vault);
         let inner = Arc::clone(&self.inner);
         let handle = Handle::current();
@@ -883,10 +1498,26 @@ impl ScopedBroker {
         vault_id: Uuid,
         outcome: EditCommitOutcome,
     ) -> BrokerResult<()> {
+        let edited_id = outcome.id;
+        let credential_rotated = outcome.credential_rotated;
         let converted = convert_owner_snapshot(outcome.snapshot);
         {
             let mut state = self.inner.state.lock();
             state.workspace.set_unlocked_session(vault_id, converted);
+            // Purge and zeroize live Tier 3 secretRefs for rotated credentials or entries that
+            // were recycled/deleted/denied by this edit.
+            self.inner
+                .secret_refs
+                .purge_vault_where(vault_id, |eid, origin| {
+                    (credential_rotated && eid == edited_id)
+                        || Self::check_entry_origin_policy(
+                            &state.workspace,
+                            vault_id,
+                            eid,
+                            Some(origin),
+                        )
+                        .is_err()
+                });
             if let Some(existing) = state.workspace.registry.get(vault_id).cloned() {
                 if !outcome.fingerprint.is_empty()
                     && existing.fingerprint.as_deref() != Some(outcome.fingerprint.as_str())
@@ -897,6 +1528,7 @@ impl ScopedBroker {
                 }
             }
         }
+        self.mark_vault_fresh(vault_id);
         self.notify_state_changed();
         Ok(())
     }
@@ -1193,6 +1825,9 @@ impl ScopedBroker {
                 return Err(proto_err(ErrorCode::InvalidRequest, "Query text is too long.").into());
             }
         }
+        let _ = self
+            .refresh_unlocked_vaults(vault_filter, false, true)
+            .await;
         let state = self.inner.state.lock();
         let event_id = state.activity.begin(BeginActivity {
             uid: caller.uid,
@@ -1814,6 +2449,7 @@ impl ScopedBroker {
         let raw_json = serde_json::to_string(req_val)
             .map_err(|_| proto_err(ErrorCode::InvalidRequest, "Invalid edit request JSON."))?;
         let edit_req = EditPolicy::parse_request_json(&raw_json)?;
+        let _sync_guard = self.lock_vault_sync(edit_req.vault).await;
 
         let inner = Arc::clone(&self.inner);
         let vault = Arc::clone(&self.inner.vault);

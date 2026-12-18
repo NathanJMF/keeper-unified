@@ -1,6 +1,6 @@
 # Maintainer: Keeper Maintainers <keeper@localhost>
 pkgname=keeper
-pkgver=0.3.7
+pkgver=0.3.8
 pkgrel=1
 pkgdesc="Cross-platform KeePass credential broker, slim MCP server, and Tauri v2 vault workspace"
 arch=('x86_64')
