@@ -8,9 +8,9 @@ use keeper_core::protocol::{
     GUEST_OPERATIONS, HTTPS_UPLOAD_LIMIT, PROTOCOL_VERSION, REQUEST_LIMIT, RESPONSE_LIMIT,
     SSH_OPERATIONS, UPLOAD_LIMIT, WORKFLOW_OPERATIONS,
 };
+use keeper_platform::ipc::{LocalConnection, LocalTransportServer, PeerIdentity};
 use keeper_policy::{ActivityStore, ApprovalQueue, GrantStore, Workspace};
 use keeper_transports::contract::TransportBackend;
-use keeper_platform::ipc::{LocalConnection, LocalTransportServer, PeerIdentity};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -533,10 +533,9 @@ impl BrokerServer {
             }
 
             if !raw_line.ends_with(b"\n") {
-                let reply = ConsumerWireError::invalid_request(
-                    "Request frame must end with newline.",
-                )
-                .to_json();
+                let reply =
+                    ConsumerWireError::invalid_request("Request frame must end with newline.")
+                        .to_json();
                 let _ = write_consumer_ndjson_reply(&mut write_half, &reply).await;
                 break;
             }
@@ -553,10 +552,9 @@ impl BrokerServer {
             }) {
                 Ok(v) if v.is_object() => v,
                 Ok(_) => {
-                    let reply = ConsumerWireError::invalid_request(
-                        "Request frame must be a JSON object.",
-                    )
-                    .to_json();
+                    let reply =
+                        ConsumerWireError::invalid_request("Request frame must be a JSON object.")
+                            .to_json();
                     let _ = write_consumer_ndjson_reply(&mut write_half, &reply).await;
                     continue;
                 }

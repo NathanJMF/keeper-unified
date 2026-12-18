@@ -41,9 +41,8 @@ unsafe impl Sync for WinJobProcessGuard {}
 impl WinJobProcessGuard {
     /// Creates an unnamed Win32 Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
     pub fn new() -> Result<Self> {
-        let job_handle = unsafe { CreateJobObjectW(None, None) }.map_err(|err| {
-            SandboxError::AppContainer(format!("CreateJobObjectW failed: {err}"))
-        })?;
+        let job_handle = unsafe { CreateJobObjectW(None, None) }
+            .map_err(|err| SandboxError::AppContainer(format!("CreateJobObjectW failed: {err}")))?;
         let guard = OwnedHandle(job_handle);
 
         let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -66,10 +65,10 @@ impl WinJobProcessGuard {
 
     /// Assigns an existing Win32 process by `pid` into this Job Object.
     pub fn attach_pid(&self, pid: u32) -> Result<()> {
-        let proc_handle =
-            unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid) }.map_err(
-                |err| SandboxError::AppContainer(format!("OpenProcess(pid={pid}) failed: {err}")),
-            )?;
+        let proc_handle = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid) }
+            .map_err(|err| {
+                SandboxError::AppContainer(format!("OpenProcess(pid={pid}) failed: {err}"))
+            })?;
         let proc_guard = OwnedHandle(proc_handle);
         unsafe { AssignProcessToJobObject(self.job.0, proc_guard.0) }.map_err(|err| {
             SandboxError::AppContainer(format!("AssignProcessToJobObject(pid={pid}) failed: {err}"))

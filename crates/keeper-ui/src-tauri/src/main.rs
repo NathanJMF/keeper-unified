@@ -23,12 +23,11 @@ use keeper_ui::{
     ClipboardCopyReceipt, CreateEntryInput, CreateGroupInput, EntryDetail, EntryRow, GrantRow,
     GrantStatus, GroupNode, HeadlessDaemonOptions, LiveWorkspaceConfig, LiveWorkspaceService,
     MockWorkspaceService, MoveEntryOutcome, MoveEntryToVaultInput, NextApprovalDecisionInput,
-    NextApprovalDecisionOutcome,
-    NextPendingApprovalDto, PairConsumerResponseDto, PairedConsumerDto, PendingReviewItem,
-    ReviewDecisionInput, ReviewDecisionOutcome, RunningBrokerServer, RunningMcpRunner,
-    SavedRuleDto, SecretInput, SessionWatcherHandle, SettingsUpdateDto, TrustedUiInteractionDto,
-    UpdateApplyOutcome, UpdateCheckOutcome, UpdateEntryInput, VaultSummary, WorkspaceInstanceLock,
-    WorkspaceService,
+    NextApprovalDecisionOutcome, NextPendingApprovalDto, PairConsumerResponseDto,
+    PairedConsumerDto, PendingReviewItem, ReviewDecisionInput, ReviewDecisionOutcome,
+    RunningBrokerServer, RunningMcpRunner, SavedRuleDto, SecretInput, SessionWatcherHandle,
+    SettingsUpdateDto, TrustedUiInteractionDto, UpdateApplyOutcome, UpdateCheckOutcome,
+    UpdateEntryInput, VaultSummary, WorkspaceInstanceLock, WorkspaceService,
 };
 use parking_lot::Mutex;
 use tauri::{
@@ -296,11 +295,7 @@ async fn lock_vault(
     state: State<'_, AppState>,
     vault_id: String,
 ) -> Result<VaultSummary, String> {
-    let summary = state
-        .service
-        .lock_vault(&vault_id)
-        .await
-        .map_err(map_err)?;
+    let summary = state.service.lock_vault(&vault_id).await.map_err(map_err)?;
     if let Ok(status) = state.service.get_status().await {
         sync_tray_from_status(&app, &state, &status);
     }
@@ -1652,15 +1647,11 @@ mod tests {
                 autonomous_only: false,
             })
         );
-        assert!(parse_desktop_cli_action(&[
-            "--headless".to_owned(),
-            "--data-dir".to_owned(),
-        ])
-        .is_err());
-        assert!(parse_desktop_cli_action(&[
-            "--headless".to_owned(),
-            "--bogus".to_owned(),
-        ])
-        .is_err());
+        assert!(
+            parse_desktop_cli_action(&["--headless".to_owned(), "--data-dir".to_owned(),]).is_err()
+        );
+        assert!(
+            parse_desktop_cli_action(&["--headless".to_owned(), "--bogus".to_owned(),]).is_err()
+        );
     }
 }

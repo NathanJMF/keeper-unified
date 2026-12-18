@@ -498,7 +498,10 @@ async fn next_search_resolve_check_bounded_jit_dedup_rules_and_redaction_alert()
         )
         .await;
     assert_eq!(run_res["exit_code"], 0);
-    assert!(!run_res["stdout"].as_str().unwrap().contains("SuperSecretToken!2026"));
+    assert!(!run_res["stdout"]
+        .as_str()
+        .unwrap()
+        .contains("SuperSecretToken!2026"));
     assert!(run_res["redacted_matches"].as_u64().unwrap() >= 1);
 
     // Verify high-visibility `redaction_triggered` security alert was recorded in activity.sqlite!
@@ -1026,7 +1029,11 @@ async fn autonomous_vault_zero_popups_across_tiers_and_tags_activity_autonomous(
         let st = env.service.scoped().lock_state();
         st.activity.rows(&ActivityQueryFilter::default()).unwrap()
     };
-    for expected_action in ["next_mint_secret_ref", "next_run_command", "next_vault_edit"] {
+    for expected_action in [
+        "next_mint_secret_ref",
+        "next_run_command",
+        "next_vault_edit",
+    ] {
         assert!(
             rows.iter()
                 .any(|r| r.action == expected_action && r.outcome == "Succeeded" && r.autonomous),
@@ -1200,7 +1207,8 @@ async fn mixed_autonomous_and_guarded_vaults_fail_closed_into_full_composite_car
 }
 
 #[tokio::test]
-async fn autonomous_mode_still_blocks_interpreters_tier_hints_malformed_origins_and_agent_deny_subtrees() {
+async fn autonomous_mode_still_blocks_interpreters_tier_hints_malformed_origins_and_agent_deny_subtrees(
+) {
     let dir = tempdir().unwrap();
     let cfg = dir.path().join("config");
     std::fs::create_dir_all(&cfg).unwrap();
@@ -1366,7 +1374,11 @@ async fn autonomous_mode_still_blocks_interpreters_tier_hints_malformed_origins_
 
     // 1. Tier 2 interpreter (`powershell.exe` / `sh`) MUST NOT auto-approve even in autonomous mode!
     #[cfg(windows)]
-    let interp_cmd = vec!["powershell.exe".to_owned(), "-Command".to_owned(), "echo ok".to_owned()];
+    let interp_cmd = vec![
+        "powershell.exe".to_owned(),
+        "-Command".to_owned(),
+        "echo ok".to_owned(),
+    ];
     #[cfg(not(windows))]
     let interp_cmd = vec!["sh".to_owned(), "-c".to_owned(), "echo ok".to_owned()];
     let interp_resp = svc
@@ -1555,15 +1567,38 @@ async fn consumer_store_and_handle_consumer_request_enforce_exe_pinning_pause_lo
 
     // 1. ConsumerStore rejects blocked executables, interpreters, curl, keeper-agent, relative paths.
     for blocked in [
-        std::path::PathBuf::from(if cfg!(windows) { r"C:\Windows\System32\cmd.exe" } else { "/bin/sh" }),
-        std::path::PathBuf::from(if cfg!(windows) { r"C:\Windows\System32\curl.exe" } else { "/usr/bin/curl" }),
-        std::path::PathBuf::from(if cfg!(windows) { r"C:\Program Files\Keeper\keeper-agent.exe" } else { "/usr/bin/keeper-agent" }),
-        std::path::PathBuf::from(if cfg!(windows) { r"C:\Program Files\Keeper\keepassxc-agent.exe" } else { "/usr/bin/keepassxc-agent" }),
-        std::path::PathBuf::from(if cfg!(windows) { r"C:\Scripts\run.ps1" } else { "/opt/run.sh" }),
+        std::path::PathBuf::from(if cfg!(windows) {
+            r"C:\Windows\System32\cmd.exe"
+        } else {
+            "/bin/sh"
+        }),
+        std::path::PathBuf::from(if cfg!(windows) {
+            r"C:\Windows\System32\curl.exe"
+        } else {
+            "/usr/bin/curl"
+        }),
+        std::path::PathBuf::from(if cfg!(windows) {
+            r"C:\Program Files\Keeper\keeper-agent.exe"
+        } else {
+            "/usr/bin/keeper-agent"
+        }),
+        std::path::PathBuf::from(if cfg!(windows) {
+            r"C:\Program Files\Keeper\keepassxc-agent.exe"
+        } else {
+            "/usr/bin/keepassxc-agent"
+        }),
+        std::path::PathBuf::from(if cfg!(windows) {
+            r"C:\Scripts\run.ps1"
+        } else {
+            "/opt/run.sh"
+        }),
     ] {
         assert!(
             matches!(
-                env.service.scoped().consumer_store().pair_consumer("bad", &blocked),
+                env.service
+                    .scoped()
+                    .consumer_store()
+                    .pair_consumer("bad", &blocked),
                 Err(ConsumerStoreError::BlockedExecutable(_))
             ),
             "expected BlockedExecutable for {}",
@@ -1959,7 +1994,8 @@ async fn tier3_consumer_id_propagates_to_saved_rule_and_post_wait_revocation_fai
 }
 
 #[tokio::test]
-async fn next_ssh_sudo_entry_enforces_keeper_origins_and_legacy_local_command_blocks_interpreters_in_autonomous_mode() {
+async fn next_ssh_sudo_entry_enforces_keeper_origins_and_legacy_local_command_blocks_interpreters_in_autonomous_mode(
+) {
     use keeper_policy::ActivityQueryFilter;
 
     let dir = tempdir().unwrap();
@@ -2353,7 +2389,8 @@ async fn next_run_command_fails_closed_on_malformed_keeper_origins_even_in_auton
 }
 
 #[tokio::test]
-async fn check_entry_origin_policy_blocks_ancestor_group_agent_deny_and_malformed_origins_on_local_command() {
+async fn check_entry_origin_policy_blocks_ancestor_group_agent_deny_and_malformed_origins_on_local_command(
+) {
     use keeper_core::protocol::ErrorCode;
     use keeper_core::uri::EntryPolicyHints;
     use keeper_policy::{DiscoveryGroup, UnlockedEntrySnapshot, UnlockedVaultSnapshot};
@@ -2457,31 +2494,26 @@ async fn check_entry_origin_policy_blocks_ancestor_group_agent_deny_and_malforme
     workspace.set_unlocked_session(vid, UnlockedVaultSnapshot::new(groups, entries, None));
 
     // 1. Entry hidden by ancestor group `agent:deny` MUST be rejected with Ineligible!
-    let ancestor_err = ScopedBroker::check_entry_origin_policy(
-        &workspace,
-        vid,
-        ancestor_denied_entry_id,
-        None,
-    )
-    .expect_err("ancestor group agent:deny must reject entry");
+    let ancestor_err =
+        ScopedBroker::check_entry_origin_policy(&workspace, vid, ancestor_denied_entry_id, None)
+            .expect_err("ancestor group agent:deny must reject entry");
     let proto = ancestor_err.into_protocol_error(&[]);
     assert_eq!(proto.error, ErrorCode::Ineligible);
 
     // 2. Entry with malformed `keeper.origins` MUST fail closed (`Declined`) even when `origin`
     //    is `None` (e.g. LocalCommand / URL-less actions)!
-    let malformed_err = ScopedBroker::check_entry_origin_policy(
-        &workspace,
-        vid,
-        malformed_origins_entry_id,
-        None,
-    )
-    .expect_err("malformed keeper.origins must fail closed on URL-less/LocalCommand actions");
+    let malformed_err =
+        ScopedBroker::check_entry_origin_policy(&workspace, vid, malformed_origins_entry_id, None)
+            .expect_err(
+                "malformed keeper.origins must fail closed on URL-less/LocalCommand actions",
+            );
     let proto = malformed_err.into_protocol_error(&[]);
     assert_eq!(proto.error, ErrorCode::Declined);
 }
 
 #[tokio::test]
-async fn revoke_consumer_purges_secret_refs_disables_tier3_rules_and_quarantines_corrupt_consumers_json() {
+async fn revoke_consumer_purges_secret_refs_disables_tier3_rules_and_quarantines_corrupt_consumers_json(
+) {
     use keeper_core::uri::SecretField;
     use keeper_policy::{AccessSettings, RuleDecision, RuleEvalQuery};
 
@@ -2844,7 +2876,8 @@ fn find_pairable_test_executables(needed: usize) -> Vec<std::path::PathBuf> {
 }
 
 #[tokio::test]
-async fn next_pair_consumer_gates_autonomous_vaults_hardens_paths_rotates_and_rolls_back_on_audit_failure() {
+async fn next_pair_consumer_gates_autonomous_vaults_hardens_paths_rotates_and_rolls_back_on_audit_failure(
+) {
     use keeper_broker::{ConsumerScope, CONSUMER_REDEEM_OPERATION};
     use keeper_core::uri::SecretField;
     use keeper_platform::ipc::PeerIdentity;
@@ -3110,7 +3143,11 @@ async fn next_pair_consumer_gates_autonomous_vaults_hardens_paths_rotates_and_ro
     // SavedRule disabled because allowed_exe_path changed!
     {
         let rules = env.service.scoped().lock_rules();
-        let r = rules.saved_rules().iter().find(|r| r.id == rule_id).unwrap();
+        let r = rules
+            .saved_rules()
+            .iter()
+            .find(|r| r.id == rule_id)
+            .unwrap();
         assert!(
             !r.enabled,
             "Tier3Ref rule must be disabled when allowed_exe_path changes on re-pair"
@@ -3216,19 +3253,23 @@ async fn next_pair_consumer_gates_autonomous_vaults_hardens_paths_rotates_and_ro
         .service
         .scoped()
         .consumer_store()
-        .pair_consumer_with_scope_and_rollback(
-            "rollback-test",
-            exe1,
-            ConsumerScope::AutonomousOnly,
-        )
+        .pair_consumer_with_scope_and_rollback("rollback-test", exe1, ConsumerScope::AutonomousOnly)
         .unwrap();
-    assert!(env.service.scoped().consumer_store().has_consumer("rollback-test"));
+    assert!(env
+        .service
+        .scoped()
+        .consumer_store()
+        .has_consumer("rollback-test"));
     env.service
         .scoped()
         .consumer_store()
         .rollback_consumer(rb)
         .unwrap();
-    assert!(!env.service.scoped().consumer_store().has_consumer("rollback-test"));
+    assert!(!env
+        .service
+        .scoped()
+        .consumer_store()
+        .has_consumer("rollback-test"));
     let _ = SecretField::Password;
 }
 
@@ -3559,10 +3600,10 @@ async fn fishtank_v012_consumer_pipe_wire_ping_fields_and_exhaustive_error_codes
     assert_eq!(conflict_op["ok"], false);
     assert_eq!(conflict_op["error_code"], "invalid_request");
 
-    let bad_op_type = env.service.scoped().handle_consumer_request(
-        &valid_peer,
-        &json!({ "version": 1, "op": 123 }),
-    );
+    let bad_op_type = env
+        .service
+        .scoped()
+        .handle_consumer_request(&valid_peer, &json!({ "version": 1, "op": 123 }));
     assert_eq!(bad_op_type["ok"], false);
     assert_eq!(bad_op_type["error_code"], "invalid_request");
 

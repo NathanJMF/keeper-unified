@@ -123,10 +123,7 @@ impl StartupRegistrationBackend for LinuxXdgAutostart {
 
         let tmp = parent.join(format!(".keeper-autostart-{}.tmp", Uuid::new_v4()));
         {
-            let mut file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&tmp)?;
+            let mut file = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
             file.write_all(content.as_bytes())?;
             file.flush()?;
             file.sync_all()?;

@@ -635,7 +635,7 @@ pub fn parse_env_map(raw: &str) -> BTreeMap<String, String> {
         }
     }
     let mut out = BTreeMap::new();
-    for entry in trimmed.split(|c: char| c == ',' || c == ';' || c == '\n' || c == '\r') {
+    for entry in trimmed.split([',', ';', '\n', '\r']) {
         let item = entry.trim();
         if item.is_empty() {
             continue;
@@ -733,7 +733,8 @@ mod tests {
         );
 
         // Raw spaces and %20 decode identically.
-        let raw_space = SecretUri::parse("kp://My Vault/Infra/Web Prod/API Token#username").unwrap();
+        let raw_space =
+            SecretUri::parse("kp://My Vault/Infra/Web Prod/API Token#username").unwrap();
         let pct_space =
             SecretUri::parse("kp://My%20Vault/Infra/Web%20Prod/API%20Token#username").unwrap();
         assert_eq!(raw_space, pct_space);

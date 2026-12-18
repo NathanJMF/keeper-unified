@@ -1711,8 +1711,8 @@ mod windows_exec {
 mod tests {
     use super::*;
     use keeper_core::protocol::ErrorCode;
-    use keeper_transports::contract::SecretMaterial;
     use keeper_platform::appcontainer::IsolatedSandboxDir;
+    use keeper_transports::contract::SecretMaterial;
 
     fn sample_secret(password: &str) -> SecretMaterial {
         SecretMaterial {

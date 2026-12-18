@@ -173,38 +173,40 @@ impl LinuxKeyring {
     }
 
     async fn try_dbus_collection(&self) -> DbusCollectionAttempt {
-        let service = match tokio::time::timeout(DBUS_OPERATION_TIMEOUT, oo7::dbus::Service::new())
-            .await
-        {
-            Ok(Ok(svc)) => svc,
-            Ok(Err(_)) => return DbusCollectionAttempt::Unavailable,
-            Err(_) => {
-                return DbusCollectionAttempt::LockedOrTimedOut(
-                    "timed out connecting to Secret Service over D-Bus",
-                )
-            }
-        };
-        let collection =
-            match tokio::time::timeout(DBUS_OPERATION_TIMEOUT, service.default_collection()).await {
-                Ok(Ok(coll)) => coll,
+        let service =
+            match tokio::time::timeout(DBUS_OPERATION_TIMEOUT, oo7::dbus::Service::new()).await {
+                Ok(Ok(svc)) => svc,
                 Ok(Err(_)) => return DbusCollectionAttempt::Unavailable,
                 Err(_) => {
                     return DbusCollectionAttempt::LockedOrTimedOut(
-                        "timed out opening default Secret Service collection",
+                        "timed out connecting to Secret Service over D-Bus",
                     )
                 }
             };
-        let locked = match tokio::time::timeout(DBUS_OPERATION_TIMEOUT, collection.is_locked())
-            .await
+        let collection = match tokio::time::timeout(
+            DBUS_OPERATION_TIMEOUT,
+            service.default_collection(),
+        )
+        .await
         {
-            Ok(Ok(locked)) => locked,
+            Ok(Ok(coll)) => coll,
             Ok(Err(_)) => return DbusCollectionAttempt::Unavailable,
             Err(_) => {
                 return DbusCollectionAttempt::LockedOrTimedOut(
-                    "timed out checking Secret Service lock state",
+                    "timed out opening default Secret Service collection",
                 )
             }
         };
+        let locked =
+            match tokio::time::timeout(DBUS_OPERATION_TIMEOUT, collection.is_locked()).await {
+                Ok(Ok(locked)) => locked,
+                Ok(Err(_)) => return DbusCollectionAttempt::Unavailable,
+                Err(_) => {
+                    return DbusCollectionAttempt::LockedOrTimedOut(
+                        "timed out checking Secret Service lock state",
+                    )
+                }
+            };
         if locked {
             // Rely directly on `collection.unlock(None)`'s result instead of immediately
             // re-querying `collection.is_locked()`: `zbus` caches the D-Bus `Locked` property
@@ -279,9 +281,7 @@ impl LinuxKeyring {
                         tokio::time::timeout(DBUS_OPERATION_TIMEOUT, item.secret()).await
                     {
                         let text = std::str::from_utf8(secret.as_bytes()).map_err(|_| {
-                            SandboxError::Keyring(
-                                "stored keyring secret is not valid UTF-8".into(),
-                            )
+                            SandboxError::Keyring("stored keyring secret is not valid UTF-8".into())
                         })?;
                         return Ok(Zeroizing::new(text.to_owned()));
                     }
@@ -291,10 +291,9 @@ impl LinuxKeyring {
 
         let _file_guard = self.file_lock.lock().await;
         let file_kr = self.open_file_fallback(true).await?;
-        let items = file_kr
-            .search_items(&attrs)
-            .await
-            .map_err(|err| SandboxError::Keyring(format!("fallback keyring search failed: {err}")))?;
+        let items = file_kr.search_items(&attrs).await.map_err(|err| {
+            SandboxError::Keyring(format!("fallback keyring search failed: {err}"))
+        })?;
         let item = items.into_iter().next().ok_or_else(|| {
             SandboxError::Keyring(
                 "The saved password is unavailable. Retry or enter it manually.".into(),
@@ -333,9 +332,8 @@ impl LinuxKeyring {
                                     ));
                                 }
                                 Err(_) => {
-                                    dbus_err = Some(
-                                        "timed out deleting Secret Service item".to_owned(),
-                                    );
+                                    dbus_err =
+                                        Some("timed out deleting Secret Service item".to_owned());
                                 }
                             }
                         }
@@ -398,9 +396,8 @@ impl LinuxKeyring {
                                     ));
                                 }
                                 Err(_) => {
-                                    dbus_err = Some(
-                                        "timed out deleting Secret Service item".to_owned(),
-                                    );
+                                    dbus_err =
+                                        Some("timed out deleting Secret Service item".to_owned());
                                 }
                             }
                         }

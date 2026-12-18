@@ -1966,6 +1966,7 @@ fn build_owner_snapshot(
     let mut groups = Vec::new();
     let mut entries = Vec::new();
 
+    #[allow(clippy::too_many_arguments)]
     fn walk_groups(
         group: &Group,
         parent: Option<Uuid>,
@@ -2085,10 +2086,10 @@ fn custom_data_str(item: &CustomDataItem) -> Option<&str> {
 
 fn group_has_agent_deny(group: &Group) -> bool {
     for (k, item) in &group.custom_data.items {
-        if k.trim().eq_ignore_ascii_case(AGENT_DENY_TAG) {
-            if custom_data_str(item).is_some_and(is_truthy_flag) {
-                return true;
-            }
+        if k.trim().eq_ignore_ascii_case(AGENT_DENY_TAG)
+            && custom_data_str(item).is_some_and(is_truthy_flag)
+        {
+            return true;
         }
         if k.trim().eq_ignore_ascii_case("tags") {
             if let Some(val) = custom_data_str(item) {
@@ -2113,9 +2114,8 @@ fn entry_has_agent_deny(entry: &Entry) -> bool {
     if tags_contain_agent_deny(&entry.tags) {
         return true;
     }
-    for (k, _) in &entry.fields {
-        if k.trim().eq_ignore_ascii_case(AGENT_DENY_TAG)
-            && entry.get(k).is_some_and(is_truthy_flag)
+    for k in entry.fields.keys() {
+        if k.trim().eq_ignore_ascii_case(AGENT_DENY_TAG) && entry.get(k).is_some_and(is_truthy_flag)
         {
             return true;
         }
@@ -2130,12 +2130,12 @@ fn entry_has_agent_deny(entry: &Entry) -> bool {
     false
 }
 
-fn find_active_entry_with_deny<'a>(
-    group: &'a Group,
+fn find_active_entry_with_deny(
+    group: &Group,
     recycle_id: Option<Uuid>,
     target: Uuid,
     ancestor_denied: bool,
-) -> Option<(&'a Entry, bool)> {
+) -> Option<(&Entry, bool)> {
     if recycle_id == Some(group.uuid) {
         return None;
     }
@@ -3571,7 +3571,10 @@ fn validate_entry_policy_mutation(
         for (key, maybe_val) in attrs {
             if key.is_empty()
                 || key.len() > 64
-                || matches!(key.as_str(), "Title" | "UserName" | "Password" | "URL" | "Notes")
+                || matches!(
+                    key.as_str(),
+                    "Title" | "UserName" | "Password" | "URL" | "Notes"
+                )
             {
                 return Err(VaultError::InvalidInput(format!(
                     "Invalid custom attribute name '{key}'."
@@ -3909,7 +3912,12 @@ fn apply_edit_to_db(
                 },
                 binary_refs,
             )?;
-            apply_tags_and_custom_attrs(db, *entry_id, tags.as_deref(), custom_attributes.as_ref())?;
+            apply_tags_and_custom_attrs(
+                db,
+                *entry_id,
+                tags.as_deref(),
+                custom_attributes.as_ref(),
+            )?;
             Ok((*entry_id, rotated))
         }
         VaultEditSpec::MoveEntry {
@@ -5442,15 +5450,21 @@ mod internal_tests {
             WindowsPathRoot::Unc
         );
         assert_eq!(
-            classify_windows_path_root(Path::new(r"\\?\UNC\192.0.2.1\Share\SharedVault\vault.kdbx")),
+            classify_windows_path_root(Path::new(
+                r"\\?\UNC\192.0.2.1\Share\SharedVault\vault.kdbx"
+            )),
             WindowsPathRoot::Unc
         );
         assert_eq!(
-            classify_windows_path_root(Path::new(r"\\?\unc\192.0.2.1\Share\SharedVault\vault.kdbx")),
+            classify_windows_path_root(Path::new(
+                r"\\?\unc\192.0.2.1\Share\SharedVault\vault.kdbx"
+            )),
             WindowsPathRoot::Unc
         );
         assert_eq!(
-            classify_windows_path_root(Path::new(r"\\.\UNC\192.0.2.1\Share\SharedVault\vault.kdbx")),
+            classify_windows_path_root(Path::new(
+                r"\\.\UNC\192.0.2.1\Share\SharedVault\vault.kdbx"
+            )),
             WindowsPathRoot::Unc
         );
         assert_eq!(
@@ -5628,7 +5642,10 @@ mod internal_tests {
 
         let hints = vault.entry_policy_hints(eid).expect("entry_policy_hints");
         assert!(!hints.agent_denied);
-        assert_eq!(hints.origins, vec!["https://api.github.com:443/".to_string()]);
+        assert_eq!(
+            hints.origins,
+            vec!["https://api.github.com:443/".to_string()]
+        );
         assert_eq!(hints.tier, Some(PreferredTier::Proxy));
         assert_eq!(
             hints.env_map.get("GH_TOKEN").map(String::as_str),

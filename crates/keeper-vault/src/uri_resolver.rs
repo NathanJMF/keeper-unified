@@ -346,9 +346,7 @@ pub fn resolve_secret_value(
     })?;
 
     let value = match &resolved.field {
-        SecretField::Password => {
-            ResolvedFieldValue::Text(vault.entry_password(resolved.entry_id)?)
-        }
+        SecretField::Password => ResolvedFieldValue::Text(vault.entry_password(resolved.entry_id)?),
         SecretField::Username => {
             let snap = vault.owner_snapshot();
             let entry = snap

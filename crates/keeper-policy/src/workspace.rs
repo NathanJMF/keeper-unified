@@ -242,9 +242,7 @@ impl UnlockedVaultSnapshot {
             .entries
             .iter()
             .filter(|e| {
-                !e.agent_denied
-                    && !e.policy_hints.agent_denied
-                    && !denied_groups.contains(&e.group)
+                !e.agent_denied && !e.policy_hints.agent_denied && !denied_groups.contains(&e.group)
             })
             .map(|e| DiscoveryEntry {
                 id: e.id,
@@ -529,11 +527,7 @@ impl WorkspaceRegistry {
     }
 
     /// Updates per-vault startup auto-unlock override (`None` inherits `AccessSettings::start_unlocked`).
-    pub fn set_auto_unlock(
-        &mut self,
-        vault_id: Uuid,
-        enabled: Option<bool>,
-    ) -> PolicyResult<()> {
+    pub fn set_auto_unlock(&mut self, vault_id: Uuid, enabled: Option<bool>) -> PolicyResult<()> {
         let Some(reg) = self.registrations.iter_mut().find(|r| r.id == vault_id) else {
             return Err(PolicyError::Vault(
                 "Vault registration not found.".to_owned(),
@@ -547,11 +541,7 @@ impl WorkspaceRegistry {
     }
 
     /// Updates per-vault `autonomous_sandbox` flag and returns the previous value.
-    pub fn set_autonomous_sandbox(
-        &mut self,
-        vault_id: Uuid,
-        enabled: bool,
-    ) -> PolicyResult<bool> {
+    pub fn set_autonomous_sandbox(&mut self, vault_id: Uuid, enabled: bool) -> PolicyResult<bool> {
         let Some(reg) = self.registrations.iter_mut().find(|r| r.id == vault_id) else {
             return Err(PolicyError::Vault(
                 "Vault registration not found.".to_owned(),

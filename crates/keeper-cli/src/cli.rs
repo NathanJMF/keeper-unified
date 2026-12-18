@@ -3959,7 +3959,8 @@ fn prepare_command(
             if let Some(v) = args.vault.filter(|s| !s.is_empty()) {
                 prep.payload.insert("vault".to_owned(), Value::String(v));
             }
-            prep.payload.insert("entry".to_owned(), Value::String(entry));
+            prep.payload
+                .insert("entry".to_owned(), Value::String(entry));
             let slice = if args.command.first().map(String::as_str) == Some("--") {
                 &args.command[1..]
             } else {
@@ -6372,9 +6373,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn local_pipe_client_unix_socket_roundtrip() {
-        use keeper_platform::ipc::mock_pipe::{
-            UnixLocalTransportClient, UnixLocalTransportServer,
-        };
+        use keeper_platform::ipc::mock_pipe::{UnixLocalTransportClient, UnixLocalTransportServer};
         use keeper_platform::ipc::LocalTransportServer;
 
         let dir = private_tempdir();

@@ -134,9 +134,9 @@ impl ApprovedOrigin {
             .trim_start_matches('[')
             .trim_end_matches(']')
             .to_ascii_lowercase();
-        let port = parsed
-            .port_or_known_default()
-            .ok_or_else(|| TransportError::InvalidUsage(format!("missing port in '{raw_origin}'")))?;
+        let port = parsed.port_or_known_default().ok_or_else(|| {
+            TransportError::InvalidUsage(format!("missing port in '{raw_origin}'"))
+        })?;
 
         let methods = allowed_methods
             .into_iter()
@@ -188,7 +188,14 @@ impl ApprovedOrigin {
     }
 
     /// Returns `true` when endpoint, optional HTTP method, and optional path prefix all match.
-    pub fn matches_request(&self, scheme: &str, host: &str, port: u16, method: &str, path: &str) -> bool {
+    pub fn matches_request(
+        &self,
+        scheme: &str,
+        host: &str,
+        port: u16,
+        method: &str,
+        path: &str,
+    ) -> bool {
         if !self.matches_endpoint(scheme, host, port) {
             return false;
         }
@@ -296,9 +303,8 @@ struct EphemeralCa {
 
 impl EphemeralCa {
     fn generate() -> Result<Self, TransportError> {
-        let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(|e| {
-            TransportError::Unavailable(format!("ephemeral CA keygen failed: {e}"))
-        })?;
+        let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
+            .map_err(|e| TransportError::Unavailable(format!("ephemeral CA keygen failed: {e}")))?;
         let key_pem_zeroized = Zeroizing::new(key_pair.serialize_pem());
 
         let mut params = CertificateParams::default();
@@ -325,9 +331,8 @@ impl EphemeralCa {
     }
 
     fn issue_leaf_server_config(&self, host: &str) -> Result<Arc<ServerConfig>, TransportError> {
-        let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(|e| {
-            TransportError::Unavailable(format!("leaf cert keygen failed: {e}"))
-        })?;
+        let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
+            .map_err(|e| TransportError::Unavailable(format!("leaf cert keygen failed: {e}")))?;
 
         let mut params = CertificateParams::default();
         let mut dn = DistinguishedName::new();
@@ -484,7 +489,13 @@ impl ProxyState {
         None
     }
 
-    fn is_explicit_private_ip_allowed(&self, scheme: &str, host: &str, port: u16, ip: IpAddr) -> bool {
+    fn is_explicit_private_ip_allowed(
+        &self,
+        scheme: &str,
+        host: &str,
+        port: u16,
+        ip: IpAddr,
+    ) -> bool {
         let origins = self.all_approved_origins();
         is_private_ip_explicitly_approved(&origins, scheme, host, port, ip)
     }
@@ -542,8 +553,10 @@ impl EgressProxyServer {
 
         let proxy_pass = generate_proxy_password();
         let auth_raw = Zeroizing::new(format!("keeper:{}", proxy_pass.as_str()));
-        let expected_proxy_auth_header =
-            Zeroizing::new(format!("Basic {}", B64_STANDARD.encode(auth_raw.as_bytes())));
+        let expected_proxy_auth_header = Zeroizing::new(format!(
+            "Basic {}",
+            B64_STANDARD.encode(auth_raw.as_bytes())
+        ));
 
         let mut redactor_builder = SecretRedactor::builder();
         let mut placeholders = Vec::with_capacity(secrets.len());
@@ -798,11 +811,15 @@ async fn handle_outer_proxy_request(
         .map(|pq| pq.as_str().to_owned())
         .unwrap_or_else(|| "/".to_owned());
     let headers = req.headers().clone();
-    let body_bytes = match read_bounded_incoming(req.into_body(), MAX_PROXY_REQUEST_BODY_BYTES).await
+    let body_bytes = match read_bounded_incoming(req.into_body(), MAX_PROXY_REQUEST_BODY_BYTES)
+        .await
     {
         Ok(b) => b,
         Err(StatusCode::PAYLOAD_TOO_LARGE) => {
-            return plain_response(StatusCode::PAYLOAD_TOO_LARGE, "Request body exceeds 16 MiB limit");
+            return plain_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Request body exceeds 16 MiB limit",
+            );
         }
         Err(_) => return plain_response(StatusCode::BAD_REQUEST, "Failed reading request body"),
     };
@@ -955,11 +972,15 @@ async fn handle_decrypted_https_request(
         .map(|pq| pq.as_str().to_owned())
         .unwrap_or_else(|| "/".to_owned());
     let headers = req.headers().clone();
-    let body_bytes = match read_bounded_incoming(req.into_body(), MAX_PROXY_REQUEST_BODY_BYTES).await
+    let body_bytes = match read_bounded_incoming(req.into_body(), MAX_PROXY_REQUEST_BODY_BYTES)
+        .await
     {
         Ok(b) => b,
         Err(StatusCode::PAYLOAD_TOO_LARGE) => {
-            return plain_response(StatusCode::PAYLOAD_TOO_LARGE, "Request body exceeds 16 MiB limit");
+            return plain_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Request body exceeds 16 MiB limit",
+            );
         }
         Err(_) => return plain_response(StatusCode::BAD_REQUEST, "Failed reading request body"),
     };
@@ -1069,7 +1090,9 @@ fn inspect_and_swap_request(
                 method: method.to_owned(),
                 path: path_only.to_owned(),
                 secret_label: "unknown-placeholder".to_owned(),
-                reason: format!("Unknown KP_PH_ placeholder blocked on unapproved origin {target_origin}"),
+                reason: format!(
+                    "Unknown KP_PH_ placeholder blocked on unapproved origin {target_origin}"
+                ),
             });
             return Err(StatusCode::FORBIDDEN);
         }
@@ -1083,8 +1106,7 @@ fn inspect_and_swap_request(
     for &idx in &detected_indices {
         let ph = &state.placeholders[idx];
         if new_path_and_query.contains(&ph.placeholder) {
-            new_path_and_query =
-                new_path_and_query.replace(&ph.placeholder, ph.secret.as_str());
+            new_path_and_query = new_path_and_query.replace(&ph.placeholder, ph.secret.as_str());
         }
         if contains_subslice(new_body.as_slice(), ph.placeholder.as_bytes()) {
             let replaced = replace_bytes(
@@ -1130,10 +1152,8 @@ fn inspect_and_swap_request(
                             }
                         }
                         if changed {
-                            let re_encoded = Zeroizing::new(format!(
-                                "Basic {}",
-                                B64_STANDARD.encode(&decoded)
-                            ));
+                            let re_encoded =
+                                Zeroizing::new(format!("Basic {}", B64_STANDARD.encode(&decoded)));
                             decoded.fill(0);
                             if let Ok(hv) = HeaderValue::from_str(re_encoded.as_str()) {
                                 new_headers.append(name.clone(), hv);
@@ -1152,7 +1172,8 @@ fn inspect_and_swap_request(
             for &idx in &detected_indices {
                 let ph = &state.placeholders[idx];
                 if contains_subslice(&vbytes, ph.placeholder.as_bytes()) {
-                    vbytes = replace_bytes(&vbytes, ph.placeholder.as_bytes(), ph.secret.as_bytes());
+                    vbytes =
+                        replace_bytes(&vbytes, ph.placeholder.as_bytes(), ph.secret.as_bytes());
                     changed = true;
                 }
             }
@@ -1280,16 +1301,16 @@ async fn forward_mitm_http_request(
 
     let upstream_resp = if scheme == "https" {
         let expected_pin = state.matching_cert_pin(scheme, target_host, target_port);
-        let (client_cfg, _verifier) = match build_tls_client_config(
-            expected_pin,
-            vec![b"http/1.1".to_vec()],
-            &state.trust,
-        ) {
-            Ok(pair) => pair,
-            Err(_) => {
-                return plain_response(StatusCode::BAD_GATEWAY, "Upstream TLS configuration failed");
-            }
-        };
+        let (client_cfg, _verifier) =
+            match build_tls_client_config(expected_pin, vec![b"http/1.1".to_vec()], &state.trust) {
+                Ok(pair) => pair,
+                Err(_) => {
+                    return plain_response(
+                        StatusCode::BAD_GATEWAY,
+                        "Upstream TLS configuration failed",
+                    );
+                }
+            };
         let Ok(server_name) = ServerName::try_from(target_host.to_owned()) else {
             return plain_response(StatusCode::BAD_REQUEST, "Invalid upstream TLS SNI host");
         };
@@ -1307,7 +1328,10 @@ async fn forward_mitm_http_request(
         let (mut sender, conn) = match hyper::client::conn::http1::handshake(io).await {
             Ok(pair) => pair,
             Err(_) => {
-                return plain_response(StatusCode::BAD_GATEWAY, "Upstream HTTP/1.1 handshake failed");
+                return plain_response(
+                    StatusCode::BAD_GATEWAY,
+                    "Upstream HTTP/1.1 handshake failed",
+                );
             }
         };
         tokio::spawn(async move {
@@ -1322,7 +1346,10 @@ async fn forward_mitm_http_request(
         let (mut sender, conn) = match hyper::client::conn::http1::handshake(io).await {
             Ok(pair) => pair,
             Err(_) => {
-                return plain_response(StatusCode::BAD_GATEWAY, "Upstream HTTP/1.1 handshake failed");
+                return plain_response(
+                    StatusCode::BAD_GATEWAY,
+                    "Upstream HTTP/1.1 handshake failed",
+                );
             }
         };
         tokio::spawn(async move {
@@ -1751,10 +1778,7 @@ pub(crate) fn is_private_ip_explicitly_approved(
         if let Ok(origin_ip) = o.host.parse::<IpAddr>() {
             return origin_ip == ip;
         }
-        if o.host.eq_ignore_ascii_case("localhost") && ip.is_loopback() {
-            return true;
-        }
-        false
+        o.host.eq_ignore_ascii_case("localhost") && ip.is_loopback()
     })
 }
 
@@ -1763,9 +1787,10 @@ fn is_upgrade_request(headers: &http::HeaderMap) -> bool {
         return true;
     }
     headers.get_all(CONNECTION).iter().any(|v| {
-        v.to_str()
-            .ok()
-            .is_some_and(|s| s.split(',').any(|tok| tok.trim().eq_ignore_ascii_case("upgrade")))
+        v.to_str().ok().is_some_and(|s| {
+            s.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+        })
     })
 }
 
@@ -1902,7 +1927,10 @@ fn replace_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> 
     out
 }
 
-async fn read_bounded_incoming(mut body: Incoming, max_bytes: usize) -> Result<Vec<u8>, StatusCode> {
+async fn read_bounded_incoming(
+    mut body: Incoming,
+    max_bytes: usize,
+) -> Result<Vec<u8>, StatusCode> {
     let mut out = Vec::new();
     while let Some(frame_res) = body.frame().await {
         let frame = frame_res.map_err(|_| StatusCode::BAD_REQUEST)?;

@@ -258,9 +258,7 @@ pub fn parse_var_uri_pair(raw: &str, flag: &str) -> Result<(String, String), Cli
     if var.is_empty()
         || var.len() > 64
         || !(var.as_bytes()[0].is_ascii_alphabetic() || var.as_bytes()[0] == b'_')
-        || !var
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || !var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
     {
         return Err(CliError::Usage(format!(
             "Invalid environment variable name '{var}' in {flag}."
@@ -828,8 +826,7 @@ pub async fn run_ref(
             attach_optional_context(&mut payload, config);
             let total_timeout = (args.wait_timeout.unwrap_or(45).clamp(0, 120) as u64)
                 .saturating_add(30)
-                .max(CLIENT_TIMEOUT)
-                .min(450);
+                .clamp(CLIENT_TIMEOUT, 450);
             send_next_rpc(
                 Value::Object(payload),
                 config,
@@ -1219,8 +1216,8 @@ pub async fn collect_doctor_report(
     } else {
         detect_session_lock_state()
     };
-    let ca_bundle_path = keeper_platform::paths::discover_ca_bundle()
-        .map(|p| p.to_string_lossy().into_owned());
+    let ca_bundle_path =
+        keeper_platform::paths::discover_ca_bundle().map(|p| p.to_string_lossy().into_owned());
     let mcp_configs = build_cross_os_mcp_configs(broker_endpoint);
 
     DoctorReport {
@@ -1298,10 +1295,18 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
                 tags.push(format!("startup={status}"));
             }
         }
-        out.push_str(&format!("  - {} ({}) [{}]\n", v.name, v.id, tags.join(", ")));
+        out.push_str(&format!(
+            "  - {} ({}) [{}]\n",
+            v.name,
+            v.id,
+            tags.join(", ")
+        ));
     }
     out.push_str(&format!("OS keyring:        {}\n", report.keyring_backend));
-    out.push_str(&format!("Session lock:      {}\n", report.session_lock_state));
+    out.push_str(&format!(
+        "Session lock:      {}\n",
+        report.session_lock_state
+    ));
     out.push_str(&format!(
         "System CA bundle:  {}\n",
         report
@@ -1357,7 +1362,11 @@ pub async fn run_doctor(
     if stdout.write_all(out.as_bytes()).is_err() || stdout.flush().is_err() {
         return 1;
     }
-    if report.broker_reachable { 0 } else { 1 }
+    if report.broker_reachable {
+        0
+    } else {
+        1
+    }
 }
 
 fn detect_keyring_backend() -> String {

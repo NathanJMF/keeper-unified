@@ -227,7 +227,9 @@ impl EditPolicy {
             if keeper_core::tags_contain_agent_deny(tag_list) {
                 return Err(PolicyError::protocol(
                     ErrorCode::InvalidRequest,
-                    Some("Tag 'agent:deny' is immutable to agents (owner UI edit only).".to_owned()),
+                    Some(
+                        "Tag 'agent:deny' is immutable to agents (owner UI edit only).".to_owned(),
+                    ),
                 ));
             }
         }

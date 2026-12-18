@@ -69,7 +69,8 @@ async fn mcp_resources_list_and_read_serve_embedded_skill_md() {
         },
         RunnerAttribution::default(),
     )
-    .unwrap().with_legacy_tools(true);
+    .unwrap()
+    .with_legacy_tools(true);
 
     // initialize advertises resources capability and SERVER_INSTRUCTIONS points to keeper://skill/SKILL.md
     let init = runner
@@ -249,7 +250,8 @@ async fn validation_diagnostics_preserve_specific_fields_and_multiline_guest_com
         },
         RunnerAttribution::default(),
     )
-    .unwrap().with_legacy_tools(true);
+    .unwrap()
+    .with_legacy_tools(true);
 
     // 1. Unexpected top-level tool arguments name the exact keys (even >240 chars or non-ASCII).
     let long_key = format!("unexpected_café_{}", "x".repeat(260));
@@ -484,7 +486,8 @@ async fn use_password_rejects_input_base64_unless_networked_command() {
         },
         RunnerAttribution::default(),
     )
-    .unwrap().with_legacy_tools(true);
+    .unwrap()
+    .with_legacy_tools(true);
 
     let b64 = "aGVsbG8="; // "hello"
     let rejected_cases = [
@@ -738,7 +741,8 @@ async fn use_password_rejects_input_base64_unless_networked_command() {
         },
         RunnerAttribution::default(),
     )
-    .unwrap().with_legacy_tools(true);
+    .unwrap()
+    .with_legacy_tools(true);
     let serve_task = tokio::spawn(async move {
         let (srv_read, srv_write) = tokio::io::split(server_pipe);
         runner_for_stream
@@ -861,7 +865,8 @@ async fn use_password_rejects_input_base64_unless_networked_command() {
         },
         RunnerAttribution::default(),
     )
-    .unwrap().with_legacy_tools(true);
+    .unwrap()
+    .with_legacy_tools(true);
     let runner_e2e_task = tokio::spawn(async move {
         let (srv_read, srv_write) = tokio::io::split(runner_pipe);
         runner_e2e
@@ -915,7 +920,8 @@ async fn ssh_download_clamps_omitted_max_bytes_below_response_limit() {
         },
         RunnerAttribution::default(),
     )
-    .unwrap().with_legacy_tools(true);
+    .unwrap()
+    .with_legacy_tools(true);
 
     // 1. Omitted encoding & omitted max_bytes -> defaults to text (262_144)
     let r1 = runner

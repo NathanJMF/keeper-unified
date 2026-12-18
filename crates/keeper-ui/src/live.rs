@@ -27,19 +27,6 @@ use keeper_core::uri::{
     POLICY_ATTR_ORIGINS, POLICY_ATTR_TIER,
 };
 use keeper_core::usage::{CredentialUse, PasswordSource};
-use keeper_policy::{
-    group_location, is_blocked_tier2_interpreter, mint_session_token, now_unix_secs,
-    ActivityQueryFilter, ActivityStore, Approval, ApprovalQueue, Attribution, BeginActivity,
-    ChangeStatus, Choice, EditPolicy, EditPreview, EditRecord, FinishActivity, Grant,
-    GrantStatus as PolicyGrantStatus, GrantStore, Item, PolicyError, Registration, RuleTier,
-    SavedRule, Scope, StartupUnlockStatus, VaultTarget, Workspace, SECURITY_ALERT_EXFIL_BLOCKED,
-    SECURITY_ALERT_REDACTION_TRIGGERED,
-};
-use keeper_transports::DefaultTransportBackend;
-use keeper_vault::{
-    GroupTreeNode, KdbxVault, OwnerSnapshot, SecretPayload, SecretPurpose, SecretText,
-    TotpSettings, VaultEditSpec, VaultError, VaultWorkerClient, VaultWorkerConfig,
-};
 #[cfg(windows)]
 use keeper_platform::autostart::WindowsRegistryStartup;
 use keeper_platform::autostart::{
@@ -78,6 +65,19 @@ use keeper_platform::session::{
     MockClipboardBackend, MockSessionLockMonitor, PasswordClipboard, SessionLockMonitor,
     SessionLockState, DEFAULT_IDLE_AUTO_LOCK_TIMEOUT,
 };
+use keeper_policy::{
+    group_location, is_blocked_tier2_interpreter, mint_session_token, now_unix_secs,
+    ActivityQueryFilter, ActivityStore, Approval, ApprovalQueue, Attribution, BeginActivity,
+    ChangeStatus, Choice, EditPolicy, EditPreview, EditRecord, FinishActivity, Grant,
+    GrantStatus as PolicyGrantStatus, GrantStore, Item, PolicyError, Registration, RuleTier,
+    SavedRule, Scope, StartupUnlockStatus, VaultTarget, Workspace, SECURITY_ALERT_EXFIL_BLOCKED,
+    SECURITY_ALERT_REDACTION_TRIGGERED,
+};
+use keeper_transports::DefaultTransportBackend;
+use keeper_vault::{
+    GroupTreeNode, KdbxVault, OwnerSnapshot, SecretPayload, SecretPurpose, SecretText,
+    TotpSettings, VaultEditSpec, VaultError, VaultWorkerClient, VaultWorkerConfig,
+};
 use parking_lot::{Mutex, RwLock};
 use std::str::FromStr;
 use tokio::sync::watch;
@@ -91,11 +91,10 @@ use crate::security::{
 use crate::service::{
     current_epoch_ms, current_epoch_secs, format_lifespan, sync_option_metadata,
     validate_next_decision_interaction_with_server_elapsed, validate_trusted_ui_interaction,
-    AccessSettingsDto, ActivityFilter, ActivityRow, AgentStatusDto,
-    ClientIntegrationInstallResult, ClipboardCopyReceipt, CreateEntryInput, CreateGroupInput,
-    CredentialActionSummary, EditFieldDiffDto, EditSummaryDto, EntryDetail, EntryRow,
-    ExtensionSummaryDto, GrantRow, GrantStatus, GroupNode, MoveEntryOutcome, MoveEntryToVaultInput,
-    NextApprovalDecisionChoice,
+    AccessSettingsDto, ActivityFilter, ActivityRow, AgentStatusDto, ClientIntegrationInstallResult,
+    ClipboardCopyReceipt, CreateEntryInput, CreateGroupInput, CredentialActionSummary,
+    EditFieldDiffDto, EditSummaryDto, EntryDetail, EntryRow, ExtensionSummaryDto, GrantRow,
+    GrantStatus, GroupNode, MoveEntryOutcome, MoveEntryToVaultInput, NextApprovalDecisionChoice,
     NextApprovalDecisionInput, NextApprovalDecisionOutcome, NextPendingApprovalDto,
     PairConsumerResponseDto, PairedConsumerDto, PendingReviewItem, PermissionDiffDto,
     ReviewCandidateDto, ReviewDecisionOutcome, ReviewPermissionDetailDto, ReviewResourceDto,
@@ -163,6 +162,7 @@ struct StartupRetryHandle {
     abort_handle: tokio::task::AbortHandle,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum OpenedVaultHandle {
     InProcess {
         provider: Arc<InProcessKdbxProvider>,
@@ -837,7 +837,8 @@ impl LiveWorkspaceService {
                 }
                 #[cfg(target_os = "linux")]
                 {
-                    let mon = Arc::new(LinuxSessionLockMonitor::new(DEFAULT_IDLE_AUTO_LOCK_TIMEOUT));
+                    let mon =
+                        Arc::new(LinuxSessionLockMonitor::new(DEFAULT_IDLE_AUTO_LOCK_TIMEOUT));
                     linux_session_monitor = Some(Arc::clone(&mon));
                     mon
                 }
@@ -1100,8 +1101,12 @@ impl LiveWorkspaceService {
 
     /// Cancels all active startup auto-unlock retry tasks (called on lock-all, shutdown, and drop).
     pub fn cancel_all_startup_retries(&self) {
-        let handles: Vec<StartupRetryHandle> =
-            self.startup_retry_tasks.lock().drain().map(|(_, h)| h).collect();
+        let handles: Vec<StartupRetryHandle> = self
+            .startup_retry_tasks
+            .lock()
+            .drain()
+            .map(|(_, h)| h)
+            .collect();
         for handle in handles {
             let _ = handle.cancel_tx.send(true);
             handle.abort_handle.abort();
@@ -1111,7 +1116,10 @@ impl LiveWorkspaceService {
     fn set_startup_unlock_status(&self, vault_id: Uuid, status: StartupUnlockStatus) {
         let changed = {
             let mut state = self.broker.scoped().lock_state();
-            let prev = state.workspace.startup_unlock_status.insert(vault_id, status);
+            let prev = state
+                .workspace
+                .startup_unlock_status
+                .insert(vault_id, status);
             prev != Some(status)
         };
         if changed {
@@ -1163,7 +1171,8 @@ impl LiveWorkspaceService {
     ) {
         *self.self_weak.lock() = Arc::downgrade(self);
         let desktop_locked = self.desktop_locked.load(Ordering::SeqCst);
-        let active_retries: HashSet<Uuid> = self.startup_retry_tasks.lock().keys().copied().collect();
+        let active_retries: HashSet<Uuid> =
+            self.startup_retry_tasks.lock().keys().copied().collect();
         let candidates: Vec<(Uuid, bool, bool)> = {
             let state = self.broker.scoped().lock_state();
             state
@@ -1323,7 +1332,12 @@ impl LiveWorkspaceService {
                             let auto_enabled = state.workspace.effective_auto_unlock(vault_id);
                             let allowed_now = (!desktop_locked || reg.autonomous_sandbox)
                                 && (!service.config.autonomous_only || reg.autonomous_sandbox);
-                            Some((already_open, auto_enabled, allowed_now, reg.autonomous_sandbox))
+                            Some((
+                                already_open,
+                                auto_enabled,
+                                allowed_now,
+                                reg.autonomous_sandbox,
+                            ))
                         }
                     }
                 };
@@ -1505,11 +1519,8 @@ impl LiveWorkspaceService {
                         .workspace
                         .startup_unlock_status
                         .insert(vault_uuid, StartupUnlockStatus::Unlocked);
-                    let summary = build_vault_summary(
-                        &state.workspace,
-                        &reg,
-                        self.has_saved_password(&reg),
-                    );
+                    let summary =
+                        build_vault_summary(&state.workspace, &reg, self.has_saved_password(&reg));
                     return Ok(summary);
                 }
                 if !state.workspace.effective_auto_unlock(vault_uuid)
@@ -1864,7 +1875,8 @@ impl LiveWorkspaceService {
                         .map_err(map_policy_err)?;
                 }
                 Ok((item_id, is_new_item, guard))
-            })();
+            })(
+            );
 
             let (item_id, is_new_item, guard) = match journal_res {
                 Ok(triple) => triple,
@@ -1915,10 +1927,7 @@ impl LiveWorkspaceService {
                         handle.discard().await;
                     }
                     return Err(UnlockAttemptError::Permanent(ServiceError::Conflict(
-                        scrub_msg(
-                            &format!("Keyring task failed: {join_err}"),
-                            &[pw.as_str()],
-                        ),
+                        scrub_msg(&format!("Keyring task failed: {join_err}"), &[pw.as_str()]),
                     )));
                 }
             }
@@ -1951,8 +1960,8 @@ impl LiveWorkspaceService {
 
             if is_startup_auto {
                 let auto_enabled = state.workspace.effective_auto_unlock(vault_id);
-                let has_cred = self.has_saved_password(&updated_reg)
-                    || updated_reg.target.key_file.is_some();
+                let has_cred =
+                    self.has_saved_password(&updated_reg) || updated_reg.target.key_file.is_some();
                 if !auto_enabled || !has_cred {
                     return Err(ServiceError::Conflict(
                         "Startup auto-unlock eligibility changed before unlock completed.".into(),
@@ -2016,13 +2025,9 @@ impl LiveWorkspaceService {
         self.broker.scoped().sync_unlocked_vault(vault_id, snapshot);
 
         let state = self.broker.scoped().lock_state();
-        let reg = state
-            .workspace
-            .registry
-            .get(vault_id)
-            .ok_or_else(|| {
-                UnlockAttemptError::Permanent(ServiceError::NotFound(format!("Vault {vault_id}")))
-            })?;
+        let reg = state.workspace.registry.get(vault_id).ok_or_else(|| {
+            UnlockAttemptError::Permanent(ServiceError::NotFound(format!("Vault {vault_id}")))
+        })?;
         let summary = build_vault_summary(&state.workspace, reg, self.has_saved_password(reg));
         *self.notice.write() = None;
         Ok(summary)
@@ -3720,8 +3725,12 @@ impl WorkspaceService for LiveWorkspaceService {
             validate_trusted_ui_interaction(input.interaction.as_ref())?;
         }
 
-        let (_, source_snap) = self.ensure_unlocked_snapshot(&input.source_vault_id).await?;
-        let (_, target_snap) = self.ensure_unlocked_snapshot(&input.target_vault_id).await?;
+        let (_, source_snap) = self
+            .ensure_unlocked_snapshot(&input.source_vault_id)
+            .await?;
+        let (_, target_snap) = self
+            .ensure_unlocked_snapshot(&input.target_vault_id)
+            .await?;
 
         let source_entry = source_snap
             .entries
@@ -3745,7 +3754,11 @@ impl WorkspaceService for LiveWorkspaceService {
         let payload = match self
             .vault_driver
             .as_provider()
-            .get_owner_secret(source_vault_uuid, entry_uuid, SecretPurpose::OwnerEntryExport)
+            .get_owner_secret(
+                source_vault_uuid,
+                entry_uuid,
+                SecretPurpose::OwnerEntryExport,
+            )
             .await
             .map_err(|e| map_vault_err(&e, &[]))?
         {
@@ -4313,7 +4326,9 @@ impl WorkspaceService for LiveWorkspaceService {
         self.collect_pending_reviews_locked(&mut state)
     }
 
-    async fn list_pending_next_approvals(&self) -> Result<Vec<NextPendingApprovalDto>, ServiceError> {
+    async fn list_pending_next_approvals(
+        &self,
+    ) -> Result<Vec<NextPendingApprovalDto>, ServiceError> {
         let pending = self.broker.scoped().pending_next_approvals();
         {
             let now = Instant::now();
@@ -4324,10 +4339,8 @@ impl WorkspaceService for LiveWorkspaceService {
                 surfaced.entry(item.request_id).or_insert(now);
             }
         }
-        let mut list: Vec<NextPendingApprovalDto> = pending
-            .into_iter()
-            .map(map_next_pending_approval)
-            .collect();
+        let mut list: Vec<NextPendingApprovalDto> =
+            pending.into_iter().map(map_next_pending_approval).collect();
         list.sort_by(|a, b| {
             a.expires_at_unix
                 .cmp(&b.expires_at_unix)
@@ -4414,7 +4427,11 @@ impl WorkspaceService for LiveWorkspaceService {
     async fn list_saved_rules(&self) -> Result<Vec<SavedRuleDto>, ServiceError> {
         let rules = self.broker.scoped().lock_rules();
         let mut out: Vec<SavedRuleDto> = rules.saved_rules().iter().map(map_saved_rule).collect();
-        out.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
+        out.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         Ok(out)
     }
 
@@ -4476,7 +4493,10 @@ impl WorkspaceService for LiveWorkspaceService {
             .collect())
     }
 
-    async fn set_auto_approve_tier2(&self, enabled: bool) -> Result<AccessSettingsDto, ServiceError> {
+    async fn set_auto_approve_tier2(
+        &self,
+        enabled: bool,
+    ) -> Result<AccessSettingsDto, ServiceError> {
         self.update_settings(SettingsUpdateDto {
             auto_approve_tier2: Some(enabled),
             ..SettingsUpdateDto::default()
@@ -6564,7 +6584,9 @@ fn map_policy_activity_row(row: keeper_policy::ActivityRow, workspace: &Workspac
             .map(|r| r.name.clone())
     });
 
-    let security_alert = if row.action.eq_ignore_ascii_case(SECURITY_ALERT_EXFIL_BLOCKED)
+    let security_alert = if row
+        .action
+        .eq_ignore_ascii_case(SECURITY_ALERT_EXFIL_BLOCKED)
         || row
             .action
             .to_ascii_lowercase()
@@ -6742,13 +6764,18 @@ fn map_next_pending_approval(pending: NextPendingApproval) -> NextPendingApprova
     }
 }
 
+type OwnerPolicyEditFields = (
+    Option<Vec<String>>,
+    Option<BTreeMap<String, Option<String>>>,
+);
+
 fn build_owner_policy_edit_fields(
     existing_tags: Option<&[String]>,
     agent_denied: Option<bool>,
     keeper_origins: Option<&[String]>,
     keeper_tier: Option<&str>,
     keeper_env_map: Option<&BTreeMap<String, String>>,
-) -> Result<(Option<Vec<String>>, Option<BTreeMap<String, Option<String>>>), ServiceError> {
+) -> Result<OwnerPolicyEditFields, ServiceError> {
     let tags = agent_denied.map(|deny| {
         let mut next: Vec<String> = existing_tags
             .unwrap_or(&[])
@@ -6791,7 +6818,10 @@ fn build_owner_policy_edit_fields(
             let parsed = PreferredTier::from_str(trimmed).map_err(|e| {
                 ServiceError::Validation(format!("Invalid keeper.tier value '{trimmed}': {e}"))
             })?;
-            attrs.insert(POLICY_ATTR_TIER.to_owned(), Some(parsed.as_str().to_owned()));
+            attrs.insert(
+                POLICY_ATTR_TIER.to_owned(),
+                Some(parsed.as_str().to_owned()),
+            );
         }
     }
     if let Some(env_map) = keeper_env_map {
@@ -6802,9 +6832,7 @@ fn build_owner_policy_edit_fields(
             if key.is_empty() || val.is_empty() {
                 continue;
             }
-            if !key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            if !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                 || key.as_bytes()[0].is_ascii_digit()
             {
                 return Err(ServiceError::Validation(format!(

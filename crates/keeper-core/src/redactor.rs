@@ -317,7 +317,8 @@ impl StreamingRedactor {
 
         for mat in ac.find_iter(&self.pending) {
             output.extend_from_slice(&self.pending[cursor..mat.start()]);
-            output.extend_from_slice(self.redactor.replacements[mat.pattern().as_usize()].as_bytes());
+            output
+                .extend_from_slice(self.redactor.replacements[mat.pattern().as_usize()].as_bytes());
             cursor = mat.end();
             match_count += 1;
         }
@@ -366,7 +367,8 @@ impl StreamingRedactor {
                 break;
             }
             output.extend_from_slice(&self.pending[cursor..mat.start()]);
-            output.extend_from_slice(self.redactor.replacements[mat.pattern().as_usize()].as_bytes());
+            output
+                .extend_from_slice(self.redactor.replacements[mat.pattern().as_usize()].as_bytes());
             cursor = mat.end();
             match_count += 1;
         }
@@ -598,12 +600,21 @@ mod tests {
             ("raw", secret.to_owned()),
             ("trimmed", trimmed.to_owned()),
             ("url_quote_upper", percent_encode_utf8(trimmed, false, true)),
-            ("url_quote_lower", percent_encode_utf8(trimmed, false, false)),
+            (
+                "url_quote_lower",
+                percent_encode_utf8(trimmed, false, false),
+            ),
             ("url_plus_upper", percent_encode_utf8(trimmed, true, true)),
             ("base64_std", B64_STANDARD.encode(trimmed.as_bytes())),
-            ("base64_nopad", B64_STANDARD_NO_PAD.encode(trimmed.as_bytes())),
+            (
+                "base64_nopad",
+                B64_STANDARD_NO_PAD.encode(trimmed.as_bytes()),
+            ),
             ("base64_url", B64_URL_SAFE.encode(trimmed.as_bytes())),
-            ("base64_url_nopad", B64_URL_SAFE_NO_PAD.encode(trimmed.as_bytes())),
+            (
+                "base64_url_nopad",
+                B64_URL_SAFE_NO_PAD.encode(trimmed.as_bytes()),
+            ),
             ("json_escaped", json_escaped_inner(secret)),
             ("hex_lower", hex::encode(trimmed.as_bytes())),
             ("hex_upper", hex::encode_upper(trimmed.as_bytes())),
@@ -640,10 +651,7 @@ mod tests {
                 expected,
                 "1-byte streaming failed for variant {name}"
             );
-            assert!(
-                byte_matches >= 1,
-                "expected byte_matches >= 1 for {name}"
-            );
+            assert!(byte_matches >= 1, "expected byte_matches >= 1 for {name}");
 
             // 1-char-at-a-time UTF-8 streaming check
             let (streamed_str, str_matches) = stream_one_char_at_a_time(&redactor, &payload);

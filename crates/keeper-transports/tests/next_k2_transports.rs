@@ -236,7 +236,10 @@ async fn send_via_connect_proxy(
     let tls = connector.connect(server_name, tcp).await.unwrap();
 
     // Verify ALPN negotiated HTTP/1.1 (never h2).
-    assert_eq!(tls.get_ref().1.alpn_protocol(), Some(b"http/1.1".as_slice()));
+    assert_eq!(
+        tls.get_ref().1.alpn_protocol(),
+        Some(b"http/1.1".as_slice())
+    );
 
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
         .await
@@ -259,9 +262,7 @@ async fn send_via_connect_proxy(
     if !body.is_empty() {
         builder = builder.header(CONTENT_LENGTH, body.len().to_string());
     }
-    let req = builder
-        .body(Full::new(Bytes::from(body.to_vec())))
-        .unwrap();
+    let req = builder.body(Full::new(Bytes::from(body.to_vec()))).unwrap();
     let resp = sender.send_request(req).await.unwrap();
     let status = resp.status().as_u16();
     let mut headers = BTreeMap::new();
@@ -308,7 +309,10 @@ async fn tier1_proxy_swaps_headers_basic_body_blocks_exfil_checks_407_and_scrubs
             return Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_ENCODING, "gzip")
-                .header(LOCATION, format!("https://example.test/cb?tok={secret_for_srv}"))
+                .header(
+                    LOCATION,
+                    format!("https://example.test/cb?tok={secret_for_srv}"),
+                )
                 .header(SET_COOKIE, format!("sid={secret_for_srv}; HttpOnly"))
                 .body(Full::new(Bytes::from(gz)))
                 .unwrap();
@@ -316,7 +320,10 @@ async fn tier1_proxy_swaps_headers_basic_body_blocks_exfil_checks_407_and_scrubs
 
         Response::builder()
             .status(StatusCode::OK)
-            .header(LOCATION, format!("https://example.test/cb?tok={secret_for_srv}"))
+            .header(
+                LOCATION,
+                format!("https://example.test/cb?tok={secret_for_srv}"),
+            )
             .header(SET_COOKIE, format!("sid={secret_for_srv}; HttpOnly"))
             .body(Full::new(Bytes::from(body_json)))
             .unwrap()
@@ -418,18 +425,27 @@ async fn tier1_proxy_swaps_headers_basic_body_blocks_exfil_checks_407_and_scrubs
         let expected_real_basic =
             format!("Basic {}", B64.encode(format!("{real_user}:{real_secret}")));
         assert_eq!(
-            upstream_req.headers.get("authorization").map(String::as_str),
+            upstream_req
+                .headers
+                .get("authorization")
+                .map(String::as_str),
             Some(expected_real_basic.as_str())
         );
         let expected_real_body = format!(r#"{{"token":"{real_secret}"}}"#);
         assert_eq!(upstream_req.body, expected_real_body);
         assert_eq!(
-            upstream_req.headers.get("content-length").map(String::as_str),
+            upstream_req
+                .headers
+                .get("content-length")
+                .map(String::as_str),
             Some(expected_real_body.len().to_string().as_str()),
             "Content-Length must be recalculated accurately after body swap"
         );
         assert_eq!(
-            upstream_req.headers.get("accept-encoding").map(String::as_str),
+            upstream_req
+                .headers
+                .get("accept-encoding")
+                .map(String::as_str),
             Some("identity"),
             "proxy must force Accept-Encoding: identity upstream"
         );
@@ -562,7 +578,10 @@ async fn tier1_proxy_swaps_headers_basic_body_blocks_exfil_checks_407_and_scrubs
     let ca_file = proxy.ca_cert_path().to_path_buf();
     assert!(ca_file.exists());
     proxy.shutdown().await;
-    assert!(!ca_file.exists(), "ephemeral CA bundle must be deleted on shutdown");
+    assert!(
+        !ca_file.exists(),
+        "ephemeral CA bundle must be deleted on shutdown"
+    );
 
     // 7. Diagnostic hint detection for Windows Schannel/CryptoAPI TLS errors.
     assert!(detect_windows_tls_diagnostic_hint(
@@ -718,7 +737,11 @@ async fn tier2_run_command_env_ephemeral_file_stdin_redaction_and_guardrail() {
     assert!(check_exfil_guardrail(&["env".into()], &[], &[]).is_err());
     assert!(check_exfil_guardrail(&["set".into()], &[], &[]).is_err());
     assert!(check_exfil_guardrail(
-        &["pwsh".into(), "-Command".into(), "Get-ChildItem Env:".into()],
+        &[
+            "pwsh".into(),
+            "-Command".into(),
+            "Get-ChildItem Env:".into()
+        ],
         &[],
         &[]
     )
@@ -827,7 +850,9 @@ async fn tier2_run_command_env_ephemeral_file_stdin_redaction_and_guardrail() {
     assert!(!res.stdout.contains(stdin_secret));
     assert!(res.stdout.contains("ENV_ECHO=[REDACTED:kp://v/EnvEntry]"));
     assert!(res.stdout.contains("FILE_ECHO=[REDACTED:kp://v/FileEntry]"));
-    assert!(res.stdout.contains("STDIN_ECHO=[REDACTED:kp://v/StdinEntry]"));
+    assert!(res
+        .stdout
+        .contains("STDIN_ECHO=[REDACTED:kp://v/StdinEntry]"));
     assert!(res.redacted_matches >= 3);
 
     // Extract the ephemeral file path printed by the child and verify it is ALREADY deleted!
@@ -876,7 +901,10 @@ async fn tier1_proxy_and_http_next_reject_multi_layer_and_non_utf8_content_encod
     let mut hm_identity_plus_gzip = http::HeaderMap::new();
     hm_identity_plus_gzip.append(CONTENT_ENCODING, HeaderValue::from_static("identity"));
     hm_identity_plus_gzip.append(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-    assert_eq!(parse_single_content_encoding(&hm_identity_plus_gzip).unwrap(), "gzip");
+    assert_eq!(
+        parse_single_content_encoding(&hm_identity_plus_gzip).unwrap(),
+        "gzip"
+    );
 
     // End-to-end TLS server returning dual Content-Encoding headers (`identity` + `br`, and `gzip, deflate`).
     let srv = start_local_tls_server(|req| {
@@ -1093,7 +1121,10 @@ async fn tier1_http_next_blocks_307_and_308_redirects_carrying_secret_body() {
             .unwrap(),
         _ => Response::builder()
             .status(StatusCode::OK)
-            .body(Full::new(Bytes::from(format!("received_body={}", req.body))))
+            .body(Full::new(Bytes::from(format!(
+                "received_body={}",
+                req.body
+            ))))
             .unwrap(),
     })
     .await;
@@ -1129,7 +1160,10 @@ async fn tier1_http_next_blocks_307_and_308_redirects_carrying_secret_body() {
         trust: trust.clone(),
     })
     .await;
-    assert!(err_307.is_err(), "307 redirect with secret body must fail closed");
+    assert!(
+        err_307.is_err(),
+        "307 redirect with secret body must fail closed"
+    );
 
     // 308 with secret-templated raw body MUST fail closed!
     let err_308 = execute_next_http_request(NextHttpRequest {
@@ -1151,7 +1185,10 @@ async fn tier1_http_next_blocks_307_and_308_redirects_carrying_secret_body() {
         trust: trust.clone(),
     })
     .await;
-    assert!(err_308.is_err(), "308 redirect with secret body must fail closed");
+    assert!(
+        err_308.is_err(),
+        "308 redirect with secret body must fail closed"
+    );
 
     // 303 converts POST -> GET and clears the body, so it succeeds without forwarding the secret!
     let ok_303 = execute_next_http_request(NextHttpRequest {
@@ -1181,10 +1218,12 @@ async fn tier1_http_next_blocks_307_and_308_redirects_carrying_secret_body() {
 #[test]
 fn tier2_guardrail_blocks_env_wrappers_arbitrary_shell_flags_and_head_tail() {
     assert!(check_exfil_guardrail(&["env".into(), "printenv".into()], &[], &[]).is_err());
-    assert!(
-        check_exfil_guardrail(&["env".into(), "-u".into(), "FOO".into(), "printenv".into()], &[], &[])
-            .is_err()
-    );
+    assert!(check_exfil_guardrail(
+        &["env".into(), "-u".into(), "FOO".into(), "printenv".into()],
+        &[],
+        &[]
+    )
+    .is_err());
     assert!(
         check_exfil_guardrail(&["env".into(), "A=1".into(), "printenv".into()], &[], &[]).is_err()
     );
@@ -1223,7 +1262,12 @@ fn tier2_guardrail_blocks_env_wrappers_arbitrary_shell_flags_and_head_tail() {
     .is_err());
     // Legitimate wrapped command stays allowed.
     assert!(check_exfil_guardrail(
-        &["env".into(), "FOO=bar".into(), "curl".into(), "--version".into()],
+        &[
+            "env".into(),
+            "FOO=bar".into(),
+            "curl".into(),
+            "--version".into()
+        ],
         &[],
         &[]
     )

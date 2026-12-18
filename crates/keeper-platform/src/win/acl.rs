@@ -52,8 +52,13 @@ pub fn windows_path_supports_local_ntfs_acl(path: &Path) -> bool {
     let path_w = to_wide_null(&path_str);
     let mut vol_buf = vec![0u16; path_w.len().saturating_add(4).max(520)];
     let root = if unsafe { GetVolumePathNameW(PCWSTR(path_w.as_ptr()), &mut vol_buf) }.is_ok() {
-        let end = vol_buf.iter().position(|&c| c == 0).unwrap_or(vol_buf.len());
-        String::from_utf16(&vol_buf[..end]).ok().filter(|s| !s.is_empty())
+        let end = vol_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(vol_buf.len());
+        String::from_utf16(&vol_buf[..end])
+            .ok()
+            .filter(|s| !s.is_empty())
     } else {
         None
     };
@@ -132,10 +137,7 @@ pub fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let enforce_acl = windows_file_acl_policy(path) == FileAclPolicy::EnforceLocalOwnerOnly;
     let tmp = parent.join(format!(".keeper-{}.tmp", Uuid::new_v4()));
     {
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp)?;
+        let mut file = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
         file.write_all(bytes)?;
         file.flush()?;
         file.sync_all()?;
@@ -172,10 +174,7 @@ pub fn create_ephemeral_secret_dir() -> Result<PathBuf> {
 
 /// Writes an ephemeral secret file inside an owner-only directory and enforces owner-only DACL.
 pub fn write_ephemeral_secret_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(path)?;
+    let mut file = OpenOptions::new().create_new(true).write(true).open(path)?;
     file.write_all(bytes)?;
     file.flush()?;
     if windows_file_acl_policy(path) == FileAclPolicy::EnforceLocalOwnerOnly {

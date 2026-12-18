@@ -243,6 +243,7 @@ impl ReviewModalGuard {
 ///    - Trusted primary mouse click (`pointer_origin == true`, `pointer_type == "mouse"`, `button == 0`), OR
 ///    - Trusted keyboard confirmation (`pointer_origin == false`, `pointer_type == "keyboard"`)
 ///      submitted at least [`KEYBOARD_CONFIRM_SETTLE_DELAY_MS`] (750ms) after the modal opened.
+///
 ///    Synthetic events, `"pen"`, `"touch"`, empty provenance, non-primary buttons, and premature
 ///    keyboard submissions (<750ms) are strictly rejected.
 /// 4. `input.decision` is non-empty and parses as a valid decision variant.

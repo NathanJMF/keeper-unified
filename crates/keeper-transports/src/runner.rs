@@ -137,10 +137,7 @@ pub fn parse_env_file_template(contents: &str) -> Result<Vec<(String, String)>, 
             )));
         };
         let var = var_raw.trim();
-        let uri = uri_raw
-            .trim()
-            .trim_matches('"')
-            .trim_matches('\'');
+        let uri = uri_raw.trim().trim_matches('"').trim_matches('\'');
         validate_env_var_name(var)?;
         SecretUri::parse(uri).map_err(|e| {
             TransportError::InvalidUsage(format!(
@@ -312,7 +309,11 @@ fn arg_targets_ephemeral_file(
     ephemeral_file_vars: &[String],
     ephemeral_file_paths: &[PathBuf],
 ) -> bool {
-    let arg_lower = arg.trim().trim_matches('"').trim_matches('\'').to_ascii_lowercase();
+    let arg_lower = arg
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .to_ascii_lowercase();
     for path in ephemeral_file_paths {
         let p_str = path.to_string_lossy().to_ascii_lowercase();
         if !p_str.is_empty() && arg_lower.contains(&p_str) {
@@ -471,7 +472,8 @@ pub async fn run_tier2_command(spec: RunCommandSpec) -> Result<RunCommandResult,
         })?)
     };
 
-    let mut materialized_files: Vec<(String, PathBuf)> = Vec::with_capacity(spec.file_secrets.len());
+    let mut materialized_files: Vec<(String, PathBuf)> =
+        Vec::with_capacity(spec.file_secrets.len());
     let mut materialized_paths: Vec<PathBuf> = Vec::with_capacity(spec.file_secrets.len());
     if let Some(ref dir) = ephemeral_dir {
         for (idx, file_binding) in spec.file_secrets.iter().enumerate() {

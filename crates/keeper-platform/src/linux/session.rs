@@ -124,7 +124,10 @@ impl LinuxSessionLockMonitor {
         }
         for (bus_name, object_path) in [
             ("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver"),
-            ("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver"),
+            (
+                "org.freedesktop.ScreenSaver",
+                "/org/freedesktop/ScreenSaver",
+            ),
             ("org.xfce.ScreenSaver", "/org/xfce/ScreenSaver"),
         ] {
             if self.try_attach_screensaver(bus_name, object_path).await {
@@ -199,7 +202,10 @@ impl LinuxSessionLockMonitor {
         };
 
         // Only trust logind as a lock source for local graphical sessions with a readable LockedHint.
-        if !matches!(session_proxy.get_property::<bool>("Remote").await, Ok(false)) {
+        if !matches!(
+            session_proxy.get_property::<bool>("Remote").await,
+            Ok(false)
+        ) {
             return (Some(conn), false);
         }
         let Ok(session_type) = session_proxy.get_property::<String>("Type").await else {

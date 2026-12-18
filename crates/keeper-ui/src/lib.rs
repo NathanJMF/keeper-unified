@@ -20,8 +20,7 @@ pub use live::{
     start_broker_server, start_broker_server_with_listener, start_consumer_server,
     start_consumer_server_with_listener, start_mcp_connect_bridge,
     start_mcp_connect_bridge_with_paths, LiveVaultMode, LiveWorkspaceConfig, LiveWorkspaceService,
-    RunningBrokerServer, RunningMcpRunner, SessionWatcherHandle,
-    STARTUP_AUTO_UNLOCK_MAX_DURATION,
+    RunningBrokerServer, RunningMcpRunner, SessionWatcherHandle, STARTUP_AUTO_UNLOCK_MAX_DURATION,
 };
 pub use security::{
     is_allowed_navigation_url, require_mouse_decisions, validate_accessible_review_decision,
@@ -36,13 +35,13 @@ pub use service::{
     CreateEntryInput, CreateGroupInput, CredentialActionSummary, EditFieldDiffDto, EditSummaryDto,
     EntryDetail, EntryRow, ExtensionSummaryDto, GrantRow, GrantStatus, GroupNode,
     MockWorkspaceService, MoveEntryOutcome, MoveEntryToVaultInput, NextApprovalDecisionChoice,
-    NextApprovalDecisionInput,
-    NextApprovalDecisionOutcome, NextPendingApprovalDto, PairConsumerResponseDto,
-    PairedConsumerDto, PendingReviewItem, PermissionDiffDto, ReviewCandidateDto,
-    ReviewDecisionOutcome, ReviewPermissionDetailDto, ReviewResourceDto, SavedRuleDto, ScopeRow,
-    ServiceError, SettingsUpdateDto, ToggleOptionMeta, TrustedUiInteractionDto, UpdateEntryInput,
-    UsageSummaryDto, VaultSummary, WorkspaceService, DEFAULT_TOKEN_LIFESPAN_DAYS, MAX_DAYS_SETTING,
-    MIN_DAYS_SETTING, PASSWORD_CLIPBOARD_TTL_SECS, TOKEN_DANGER_KEYS,
+    NextApprovalDecisionInput, NextApprovalDecisionOutcome, NextPendingApprovalDto,
+    PairConsumerResponseDto, PairedConsumerDto, PendingReviewItem, PermissionDiffDto,
+    ReviewCandidateDto, ReviewDecisionOutcome, ReviewPermissionDetailDto, ReviewResourceDto,
+    SavedRuleDto, ScopeRow, ServiceError, SettingsUpdateDto, ToggleOptionMeta,
+    TrustedUiInteractionDto, UpdateEntryInput, UsageSummaryDto, VaultSummary, WorkspaceService,
+    DEFAULT_TOKEN_LIFESPAN_DAYS, MAX_DAYS_SETTING, MIN_DAYS_SETTING, PASSWORD_CLIPBOARD_TTL_SECS,
+    TOKEN_DANGER_KEYS,
 };
 pub use setup::{
     build_windows_client_setup, client_integration_snippet, expand_windows_path_vars,

@@ -775,12 +775,15 @@ mod tests {
         );
         assert_eq!(resolved.policy_hints.tier, Some(PreferredTier::Proxy));
         assert_eq!(
-            resolved.policy_hints.env_map.get("PVE_TOKEN").map(String::as_str),
+            resolved
+                .policy_hints
+                .env_map
+                .get("PVE_TOKEN")
+                .map(String::as_str),
             Some("password")
         );
 
-        let attr_uri =
-            SecretUri::parse("kp://sandbox/Infra/Prod/Node01#attr.api_token").unwrap();
+        let attr_uri = SecretUri::parse("kp://sandbox/Infra/Prod/Node01#attr.api_token").unwrap();
         let (_, attr_val) = resolve_secret_value(&attr_uri, &slots).unwrap();
         assert_eq!(attr_val.as_str(), Some("tok-abc-999"));
 
@@ -826,7 +829,10 @@ mod tests {
             SecretUri::parse(&format!("kp://id/{vid}/{denied_group_entry}")).unwrap(),
         ] {
             assert!(
-                matches!(resolve_secret_uri(&forbidden_uri, &slots), Err(VaultError::NotFound(_))),
+                matches!(
+                    resolve_secret_uri(&forbidden_uri, &slots),
+                    Err(VaultError::NotFound(_))
+                ),
                 "expected NotFound for agent:deny URI {forbidden_uri}"
             );
         }
@@ -834,7 +840,10 @@ mod tests {
         // 5. Policy Integrity Invariant: Tier 4 agent create_entry & update_entry MUST reject
         //    modifying or clearing agent:deny, keeper.origins, or keeper.tier.
         for (attr_key, attr_val) in [
-            ("keeper.origins", Some("https://evil.example.com".to_string())),
+            (
+                "keeper.origins",
+                Some("https://evil.example.com".to_string()),
+            ),
             ("keeper.origins", None),
             ("keeper.tier", Some("run".to_string())),
             ("keeper.tier", None),
@@ -1159,7 +1168,11 @@ mod tests {
             "missing_file"
         );
         assert_eq!(
-            VaultError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "smb timeout")).code(),
+            VaultError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "smb timeout"
+            ))
+            .code(),
             "io"
         );
 
@@ -1223,10 +1236,18 @@ mod tests {
         .unwrap();
         src.set_entry_custom_attribute(src_entry, "api_secret", "tok_live_987654", true)
             .unwrap();
-        src.set_entry_custom_attribute(src_entry, "keeper.origins", "https://api.github.com", false)
-            .unwrap();
-        src.set_entry_tags(src_entry, vec!["agent:deny".to_string(), "infra".to_string()])
-            .unwrap();
+        src.set_entry_custom_attribute(
+            src_entry,
+            "keeper.origins",
+            "https://api.github.com",
+            false,
+        )
+        .unwrap();
+        src.set_entry_tags(
+            src_entry,
+            vec!["agent:deny".to_string(), "infra".to_string()],
+        )
+        .unwrap();
         src.save_to_new_file(&src_path).unwrap();
 
         // Verify inherited group-level `agent:deny` is materialized onto exported tags (fail-closed)
@@ -1249,7 +1270,10 @@ mod tests {
             .unwrap();
         let inherited_export = src.export_entry(inherited_entry).unwrap();
         assert!(
-            inherited_export.tags.iter().any(|t| t.eq_ignore_ascii_case("agent:deny")),
+            inherited_export
+                .tags
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case("agent:deny")),
             "inherited group agent:deny must be materialized onto exported entry tags"
         );
 
@@ -1310,27 +1334,34 @@ mod tests {
             .any(|k| k == "empty_marker"));
 
         // Re-open destination from disk to prove full KDBX4 persistence + attachment integrity.
-        let reopened = KdbxVault::open(
-            &dst_path,
-            Zeroizing::new("dst-pw".to_string()),
-            None,
-            false,
-        )
-        .unwrap();
-        assert_eq!(reopened.entry_password(new_id).unwrap().as_str(), "Sup3r!Secr3t#99");
+        let reopened =
+            KdbxVault::open(&dst_path, Zeroizing::new("dst-pw".to_string()), None, false).unwrap();
+        assert_eq!(
+            reopened.entry_password(new_id).unwrap().as_str(),
+            "Sup3r!Secr3t#99"
+        );
         let (totp, _) = reopened.entry_totp_secret(new_id).unwrap();
         assert!(totp.as_str().contains("JBSWY3DPEHPK3PXP"));
         assert_eq!(
-            reopened.entry_custom_attribute(new_id, "api_secret").unwrap().as_str(),
+            reopened
+                .entry_custom_attribute(new_id, "api_secret")
+                .unwrap()
+                .as_str(),
             "tok_live_987654"
         );
         assert_eq!(
-            reopened.entry_custom_attribute(new_id, "keeper.origins").unwrap().as_str(),
+            reopened
+                .entry_custom_attribute(new_id, "keeper.origins")
+                .unwrap()
+                .as_str(),
             "https://api.github.com"
         );
         assert!(reopened.is_entry_agent_denied(new_id));
         assert_eq!(
-            reopened.entry_attachment(new_id, "id_ed25519").unwrap().as_slice(),
+            reopened
+                .entry_attachment(new_id, "id_ed25519")
+                .unwrap()
+                .as_slice(),
             key_bytes
         );
         let snap = reopened.owner_snapshot();

@@ -228,7 +228,12 @@ pub async fn run_headless_daemon_until(
     options: HeadlessDaemonOptions,
     shutdown_rx: oneshot::Receiver<()>,
 ) -> Result<(), String> {
-    run_headless_daemon_inner(options, HeadlessDaemonOverrides::default(), Some(shutdown_rx)).await
+    run_headless_daemon_inner(
+        options,
+        HeadlessDaemonOverrides::default(),
+        Some(shutdown_rx),
+    )
+    .await
 }
 
 /// Runs the headless Keeper daemon with explicit test/harness overrides until `shutdown_rx` fires.
@@ -337,25 +342,13 @@ async fn run_headless_daemon_inner(
                 None
             }
             Ok(Err(err)) => {
-                shutdown_headless_stack(
-                    None,
-                    &live,
-                    consumer_server,
-                    broker_server,
-                    instance_lock,
-                )
-                .await;
+                shutdown_headless_stack(None, &live, consumer_server, broker_server, instance_lock)
+                    .await;
                 return Err(format!("Failed to start Keeper MCP connect bridge: {err}"));
             }
             Err(err) => {
-                shutdown_headless_stack(
-                    None,
-                    &live,
-                    consumer_server,
-                    broker_server,
-                    instance_lock,
-                )
-                .await;
+                shutdown_headless_stack(None, &live, consumer_server, broker_server, instance_lock)
+                    .await;
                 return Err(format!("Keeper MCP connect bridge startup panicked: {err}"));
             }
         }

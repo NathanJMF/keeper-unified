@@ -928,7 +928,8 @@ pub mod windows_pipe {
                     }
                     let canonical = std::fs::canonicalize(&raw).ok()?;
                     let canonical_str = canonical.to_str()?;
-                    let stripped = crate::paths::strip_extended_length_prefix(canonical_str).ok()?;
+                    let stripped =
+                        crate::paths::strip_extended_length_prefix(canonical_str).ok()?;
                     return Some(std::path::PathBuf::from(stripped));
                 }
                 Err(err) if WIN32_ERROR::from_error(&err) == Some(ERROR_INSUFFICIENT_BUFFER) => {

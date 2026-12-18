@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use keeper_broker::scoped::{BrokerRequestContext, CallerIdentity};
 use keeper_core::totp::compute_totp;
+use keeper_platform::session::{MockSessionLockMonitor, SessionLockState};
 use keeper_policy::{ActivityStore, Approval, ApprovalOutcome, Attribution};
 use keeper_ui::{
     is_allowed_navigation_url, AccessSettingsDto, ActivityFilter, AgentStatusDto, GrantStatus,
@@ -11,7 +12,6 @@ use keeper_ui::{
     WorkspaceService, DEFAULT_UPSTREAM_REPO, KEYBOARD_CONFIRM_SETTLE_DELAY_MS,
 };
 use keeper_vault::{CreateEntryInput, KdbxVault};
-use keeper_platform::session::{MockSessionLockMonitor, SessionLockState};
 use serde_json::json;
 use tempfile::tempdir;
 use uuid::Uuid;
@@ -20,11 +20,11 @@ use zeroize::Zeroizing;
 #[cfg(not(windows))]
 use keeper_core::protocol::{encode_ndjson_frame, REQUEST_LIMIT};
 #[cfg(not(windows))]
-use keeper_ui::start_broker_server;
-#[cfg(not(windows))]
 use keeper_platform::ipc::mock_pipe::UnixLocalTransportClient;
 #[cfg(not(windows))]
 use keeper_platform::ipc::LocalTransportClient;
+#[cfg(not(windows))]
+use keeper_ui::start_broker_server;
 #[cfg(not(windows))]
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -2446,11 +2446,12 @@ async fn live_next_jit_approvals_saved_rules_security_alerts_and_tier2_setting()
         .expect("resume rule");
     assert!(resumed_rule.enabled);
 
+    assert!(svc.revoke_saved_rule(&rule_id).await.expect("revoke rule"));
     assert!(svc
-        .revoke_saved_rule(&rule_id)
+        .list_saved_rules()
         .await
-        .expect("revoke rule"));
-    assert!(svc.list_saved_rules().await.expect("empty rules").is_empty());
+        .expect("empty rules")
+        .is_empty());
 
     // 3. Record Security Alerts (`exfil_blocked` & `redaction_triggered`) and verify listing + status count.
     {
@@ -2500,10 +2501,9 @@ async fn live_next_jit_approvals_saved_rules_security_alerts_and_tier2_setting()
         .await
         .expect("list security alerts");
     assert_eq!(alerts.len(), 2);
-    assert!(alerts
-        .iter()
-        .any(|a| a.security_alert.as_deref() == Some(SECURITY_ALERT_EXFIL_BLOCKED)
-            && a.outcome_tone == "failure"));
+    assert!(alerts.iter().any(|a| a.security_alert.as_deref()
+        == Some(SECURITY_ALERT_EXFIL_BLOCKED)
+        && a.outcome_tone == "failure"));
     assert!(alerts.iter().any(|a| {
         a.security_alert.as_deref() == Some(SECURITY_ALERT_REDACTION_TRIGGERED)
             && a.outcome_tone == "warning"
@@ -2668,7 +2668,10 @@ async fn live_entry_agent_policy_fields_and_session_lock_unavailable_status() {
     assert_eq!(created.keeper_origins, vec!["https://api.github.com:443/"]);
     assert_eq!(created.keeper_tier.as_deref(), Some("proxy"));
     assert_eq!(
-        created.keeper_env_map.get("GITHUB_TOKEN").map(String::as_str),
+        created
+            .keeper_env_map
+            .get("GITHUB_TOKEN")
+            .map(String::as_str),
         Some("password")
     );
 
@@ -3325,7 +3328,10 @@ async fn live_ui_consumer_pairing_list_revoke_and_consumer_pipe_redeem_e2e() {
     w.flush().await.expect("flush redeem");
 
     let mut line = String::new();
-    reader.read_line(&mut line).await.expect("read redeem reply");
+    reader
+        .read_line(&mut line)
+        .await
+        .expect("read redeem reply");
     let reply: serde_json::Value = serde_json::from_str(&line).expect("parse redeem reply");
     assert_eq!(reply["consumer_id"], "fishtank-app");
     assert!(
@@ -3339,7 +3345,10 @@ async fn live_ui_consumer_pairing_list_revoke_and_consumer_pipe_redeem_e2e() {
     w.write_all(&redeem_frame).await.expect("write replay");
     w.flush().await.expect("flush replay");
     line.clear();
-    reader.read_line(&mut line).await.expect("read replay reply");
+    reader
+        .read_line(&mut line)
+        .await
+        .expect("read replay reply");
     let replay: serde_json::Value = serde_json::from_str(&line).expect("parse replay reply");
     assert!(
         replay.get("error").is_some(),
@@ -3352,7 +3361,11 @@ async fn live_ui_consumer_pairing_list_revoke_and_consumer_pipe_redeem_e2e() {
         .await
         .expect("revoke consumer");
     assert!(revoked);
-    assert!(svc.list_consumers().await.expect("list after revoke").is_empty());
+    assert!(svc
+        .list_consumers()
+        .await
+        .expect("list after revoke")
+        .is_empty());
 
     let activity = svc
         .list_activity(&ActivityFilter::default())
@@ -3531,7 +3544,8 @@ async fn live_rdp_desktop_lock_partitions_autonomous_vs_guarded_vaults_and_purge
 }
 
 #[tokio::test]
-async fn live_startup_auto_unlock_bounded_retry_recovers_missing_file_cancels_and_fails_fast_on_wrong_pw() {
+async fn live_startup_auto_unlock_bounded_retry_recovers_missing_file_cancels_and_fails_fast_on_wrong_pw(
+) {
     let fixture = create_temp_kdbx4_fixture();
     let keyring: Arc<dyn keeper_platform::keyring::KeyringBackend> =
         Arc::new(keeper_platform::keyring::InMemoryKeyring::new());
@@ -3618,7 +3632,10 @@ async fn live_startup_auto_unlock_bounded_retry_recovers_missing_file_cancels_an
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        assert!(unlocked_ok, "retry task must unlock vault once file appears");
+        assert!(
+            unlocked_ok,
+            "retry task must unlock vault once file appears"
+        );
 
         let doctor_unlocked = svc
             .broker_service()
@@ -3703,7 +3720,10 @@ async fn live_startup_auto_unlock_bounded_retry_recovers_missing_file_cancels_an
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(failed_ok, "exhausted retry budget must transition to failed");
+        assert!(
+            failed_ok,
+            "exhausted retry budget must transition to failed"
+        );
     }
 
     // 5. Wrong password fail-fast test: NEVER retries, immediately transitions to "failed"!
@@ -3871,7 +3891,8 @@ async fn live_startup_auto_unlock_bounded_retry_recovers_missing_file_cancels_an
 }
 
 #[tokio::test]
-async fn desktop_lock_unlock_respects_unlock_on_desktop_unlock_false_while_resuming_paused_retries() {
+async fn desktop_lock_unlock_respects_unlock_on_desktop_unlock_false_while_resuming_paused_retries()
+{
     let fixture = create_temp_kdbx4_fixture();
     let keyring: Arc<dyn keeper_platform::keyring::KeyringBackend> =
         Arc::new(keeper_platform::keyring::InMemoryKeyring::new());
@@ -3879,7 +3900,9 @@ async fn desktop_lock_unlock_respects_unlock_on_desktop_unlock_false_while_resum
 
     // Create a second guarded vault whose file will be taken offline during startup.
     let offline_path = fixture.vault_path.with_file_name("offline-guarded.kdbx");
-    let offline_displaced = fixture.vault_path.with_file_name("offline-guarded.kdbx.offline");
+    let offline_displaced = fixture
+        .vault_path
+        .with_file_name("offline-guarded.kdbx.offline");
     let mut offline_vault = KdbxVault::create_new(
         "Offline Guarded",
         KdbxVault::fast_test_config(),
@@ -3974,13 +3997,8 @@ async fn desktop_lock_unlock_respects_unlock_on_desktop_unlock_false_while_resum
     // 4. Workstation unlock with unlock_on_desktop_unlock == false:
     //    - online guarded vault MUST STAY LOCKED (no security bypass!)
     //    - offline vault whose retry was paused by desktop lock MUST RESUME "retrying"
-    svc.set_desktop_locked(false)
-        .await
-        .expect("unlock desktop");
-    let unlocked_vaults = svc
-        .list_vaults()
-        .await
-        .expect("list after desktop unlock");
+    svc.set_desktop_locked(false).await.expect("unlock desktop");
+    let unlocked_vaults = svc.list_vaults().await.expect("list after desktop unlock");
     let v_online = unlocked_vaults.iter().find(|v| v.id == vid_online).unwrap();
     let v_offline = unlocked_vaults
         .iter()
@@ -4001,7 +4019,8 @@ async fn desktop_lock_unlock_respects_unlock_on_desktop_unlock_false_while_resum
 }
 
 #[tokio::test]
-async fn live_desktop_lock_during_in_flight_unlock_and_locked_list_consumers_and_retry_status_reset() {
+async fn live_desktop_lock_during_in_flight_unlock_and_locked_list_consumers_and_retry_status_reset(
+) {
     // 1. Create a production-strength Argon2id KDBX4 vault so `unlock_vault` spends real time
     //    inside `spawn_blocking` while a concurrent `set_desktop_locked(true)` fires.
     let dir = tempdir().expect("tempdir");
@@ -4434,10 +4453,7 @@ async fn live_unlock_vault_with_slow_keyring_does_not_block_broker_state() {
             self.inner.remember(item_id, password)
         }
 
-        fn retrieve(
-            &self,
-            item_id: &str,
-        ) -> keeper_platform::Result<zeroize::Zeroizing<String>> {
+        fn retrieve(&self, item_id: &str) -> keeper_platform::Result<zeroize::Zeroizing<String>> {
             self.inner.retrieve(item_id)
         }
 
@@ -4553,7 +4569,12 @@ async fn cross_vault_move_and_copy_preserve_secrets_enforce_autonomous_gate_and_
         )
         .expect("set otp");
     src_vault
-        .set_entry_custom_attribute(entry_id, "keeper.origins", "https://git.internal.example", false)
+        .set_entry_custom_attribute(
+            entry_id,
+            "keeper.origins",
+            "https://git.internal.example",
+            false,
+        )
         .expect("set origins");
     src_vault
         .set_entry_tags(entry_id, vec!["agent:deny".to_owned()])
@@ -4586,9 +4607,8 @@ async fn cross_vault_move_and_copy_preserve_secrets_enforce_autonomous_gate_and_
     dst_vault.save_to_new_file(&dst_path).expect("save dst");
 
     let cfg = LiveWorkspaceConfig::for_data_dir(&data_dir);
-    let svc = Arc::new(
-        LiveWorkspaceService::open_for_testing(cfg, None).expect("open live workspace"),
-    );
+    let svc =
+        Arc::new(LiveWorkspaceService::open_for_testing(cfg, None).expect("open live workspace"));
     let personal = svc
         .add_vault(
             Some("Personal".to_owned()),
@@ -4753,11 +4773,7 @@ async fn cross_vault_move_and_copy_preserve_secrets_enforce_autonomous_gate_and_
     assert!(moved_to_personal.source_deleted);
 
     // Moving `dst_entry_id` out of Autonomous Sandbox MUST have purged its live secretRef immediately!
-    let redeem_after_move = svc
-        .broker_service()
-        .scoped()
-        .secret_refs()
-        .redeem_verified(
+    let redeem_after_move = svc.broker_service().scoped().secret_refs().redeem_verified(
         "fishtank-test",
         "https://rev.internal.example",
         &minted_ref.secret_ref,
@@ -4779,28 +4795,23 @@ async fn cross_vault_move_and_copy_preserve_secrets_enforce_autonomous_gate_and_
         .is_err());
 
     // Re-open both .kdbx files directly from disk to verify secrets persisted with zero loss.
-    let disk_sandbox = KdbxVault::open(
-        &dst_path,
-        Zeroizing::new(MASTER_PW.to_owned()),
-        None,
-        false,
-    )
-    .expect("reopen sandbox");
+    let disk_sandbox =
+        KdbxVault::open(&dst_path, Zeroizing::new(MASTER_PW.to_owned()), None, false)
+            .expect("reopen sandbox");
     let moved_sandbox_uuid = uuid::Uuid::parse_str(&moved_to_sandbox.entry.id).unwrap();
     assert_eq!(
-        disk_sandbox.entry_password(moved_sandbox_uuid).unwrap().as_str(),
+        disk_sandbox
+            .entry_password(moved_sandbox_uuid)
+            .unwrap()
+            .as_str(),
         "CrossVault!Secret#42"
     );
     let (disk_totp, _) = disk_sandbox.entry_totp_secret(moved_sandbox_uuid).unwrap();
     assert!(disk_totp.as_str().contains("JBSWY3DPEHPK3PXP"));
 
-    let disk_personal = KdbxVault::open(
-        &src_path,
-        Zeroizing::new(MASTER_PW.to_owned()),
-        None,
-        false,
-    )
-    .expect("reopen personal");
+    let disk_personal =
+        KdbxVault::open(&src_path, Zeroizing::new(MASTER_PW.to_owned()), None, false)
+            .expect("reopen personal");
     let moved_personal_uuid = uuid::Uuid::parse_str(&moved_to_personal.entry.id).unwrap();
     assert_eq!(
         disk_personal

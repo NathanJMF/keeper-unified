@@ -573,14 +573,18 @@ impl McpRunner {
                     true,
                 );
             }
-            return tool_result(&format!("Invalid Keeper tool or arguments. Unknown Keeper tool '{tool_name}'."), true);
+            return tool_result(
+                &format!("Invalid Keeper tool or arguments. Unknown Keeper tool '{tool_name}'."),
+                true,
+            );
         }
 
         let use_next_invocation =
             is_next_tool(tool_name) && (!self.legacy_tools || tool_name != "ssh_exec");
         let is_zero_token_next = use_next_invocation;
 
-        let (profile_dir_opt, resolved_chat_id) = match self.resolve_profile(params_obj, &arguments) {
+        let (profile_dir_opt, resolved_chat_id) = match self.resolve_profile(params_obj, &arguments)
+        {
             Ok((dir, cid)) => (Some(dir), cid),
             Err(err_result) => {
                 if is_zero_token_next {
@@ -1213,12 +1217,18 @@ fn build_next_invocation(
         .filter(|key| !args.contains_key(*key))
         .collect();
     if !missing.is_empty() {
-        return Err(format!("Missing required argument(s): {}.", missing.join(", ")));
+        return Err(format!(
+            "Missing required argument(s): {}.",
+            missing.join(", ")
+        ));
     }
     let allowed: Vec<&str> = schema_props.keys().map(String::as_str).collect();
     let unexpected = find_unexpected_keys(args, &allowed);
     if !unexpected.is_empty() {
-        return Err(format!("Unexpected argument(s): {}.", unexpected.join(", ")));
+        return Err(format!(
+            "Unexpected argument(s): {}.",
+            unexpected.join(", ")
+        ));
     }
 
     match name {
@@ -1241,10 +1251,13 @@ fn build_next_invocation(
                     }
                     if args.contains_key("content_base64") && args.contains_key("input_base64") {
                         return Err(
-                            "Provide either content_base64 or input_base64, not both.".to_owned(),
+                            "Provide either content_base64 or input_base64, not both.".to_owned()
                         );
                     }
-                    payload.insert("operation".to_owned(), Value::String("next_ssh_upload".to_owned()));
+                    payload.insert(
+                        "operation".to_owned(),
+                        Value::String("next_ssh_upload".to_owned()),
+                    );
                     for (k, v) in args {
                         match k.as_str() {
                             "mode" | "note" | "profile" => continue,
@@ -1323,7 +1336,11 @@ fn build_next_invocation(
                 .get("timeout")
                 .and_then(Value::as_u64)
                 .unwrap_or(30)
-                .saturating_add(args.get("wait_timeout_sec").and_then(Value::as_u64).unwrap_or(45))
+                .saturating_add(
+                    args.get("wait_timeout_sec")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(45),
+                )
                 .saturating_add(15);
 
             Ok(BuiltInvocation {
@@ -1447,7 +1464,11 @@ fn build_next_invocation(
                 .or_else(|| args.get("timeout"))
                 .and_then(Value::as_u64)
                 .unwrap_or(CLIENT_TIMEOUT)
-                .saturating_add(args.get("wait_timeout_sec").and_then(Value::as_u64).unwrap_or(45))
+                .saturating_add(
+                    args.get("wait_timeout_sec")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(45),
+                )
                 .saturating_add(15);
 
             Ok(BuiltInvocation {
@@ -2004,8 +2025,7 @@ fn build_invocation(
                 payload.insert("action".to_owned(), Value::String(action.to_owned()));
                 if let Some(cmd_val) = args.get("command") {
                     let cmd_vec = parse_string_array(cmd_val, "Invalid command array.")?;
-                    let validated =
-                        validate_command_path(&cmd_vec).map_err(|e| e.to_string())?;
+                    let validated = validate_command_path(&cmd_vec).map_err(|e| e.to_string())?;
                     payload.insert(
                         "command".to_owned(),
                         Value::Array(validated.into_iter().map(Value::String).collect()),

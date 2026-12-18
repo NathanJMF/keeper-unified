@@ -1714,11 +1714,8 @@ mod tests {
         let manifest_dir = dir.path().join("data");
         let linux_install = PathBuf::from("/usr/bin");
 
-        let bundle = build_windows_client_setup(
-            Some(&linux_install),
-            Some(&home),
-            Some(&xdg_config),
-        );
+        let bundle =
+            build_windows_client_setup(Some(&linux_install), Some(&home), Some(&xdg_config));
         assert_eq!(bundle.paths.keeper_connect_exe, "/usr/bin/keeper-connect");
         assert_eq!(bundle.paths.keeper_agent_exe, "/usr/bin/keeper-agent");
         assert!(bundle.mcp_json_snippet.contains("/usr/bin/keeper-connect"));

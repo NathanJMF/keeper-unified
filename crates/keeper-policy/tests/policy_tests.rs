@@ -1847,13 +1847,19 @@ fn autonomous_vault_helpers_fail_closed_on_empty_paused_and_mixed_sets() {
 
     // effective_auto_unlock respects per-vault override vs global settings.start_unlocked.
     assert!(ws.effective_auto_unlock(v_auto));
-    assert_eq!(ws.effective_auto_unlock(v_guarded), ws.settings.start_unlocked);
+    assert_eq!(
+        ws.effective_auto_unlock(v_guarded),
+        ws.settings.start_unlocked
+    );
     ws.set_vault_auto_unlock(v_guarded, Some(false)).unwrap();
     assert!(!ws.effective_auto_unlock(v_guarded));
     ws.set_vault_auto_unlock(v_guarded, Some(true)).unwrap();
     assert!(ws.effective_auto_unlock(v_guarded));
     ws.set_vault_auto_unlock(v_guarded, None).unwrap();
-    assert_eq!(ws.effective_auto_unlock(v_guarded), ws.settings.start_unlocked);
+    assert_eq!(
+        ws.effective_auto_unlock(v_guarded),
+        ws.settings.start_unlocked
+    );
 
     // Paused workspace forces is_vault_autonomous & all_vaults_autonomous to false.
     ws.pause(true, false).unwrap();
@@ -1872,7 +1878,11 @@ fn autonomous_vault_helpers_fail_closed_on_empty_paused_and_mixed_sets() {
     let reopened = Workspace::open(dir.path()).unwrap();
     assert!(!reopened.has_any_autonomous_vault());
     assert_eq!(
-        reopened.registry.get(v_auto).unwrap().auto_unlock_on_startup,
+        reopened
+            .registry
+            .get(v_auto)
+            .unwrap()
+            .auto_unlock_on_startup,
         Some(true)
     );
 }
@@ -2094,7 +2104,9 @@ fn autonomous_grants_mixed_vault_fail_closed_and_disable_on_off() {
     assert!(auto_grant.autonomous);
 
     let act_rows = activity.rows(&ActivityQueryFilter::default()).unwrap();
-    assert!(act_rows.iter().any(|r| r.autonomous && r.action == "Approve token"));
+    assert!(act_rows
+        .iter()
+        .any(|r| r.autonomous && r.action == "Approve token"));
 
     // 3. Release entry then restore via mode: add in autonomous vault -> auto-approved!
     grants
@@ -2196,7 +2208,15 @@ fn autonomous_grants_mixed_vault_fail_closed_and_disable_on_off() {
 
     let new_rev = "f".repeat(64);
     let refreshed = grants
-        .refresh_rotated_credential(&ws, &activity, auto_grant.id, v_auto, e_auto, &new_rev, now + 6.0)
+        .refresh_rotated_credential(
+            &ws,
+            &activity,
+            auto_grant.id,
+            v_auto,
+            e_auto,
+            &new_rev,
+            now + 6.0,
+        )
         .unwrap();
     assert!(refreshed.is_some());
 
@@ -2206,7 +2226,10 @@ fn autonomous_grants_mixed_vault_fail_closed_and_disable_on_off() {
         .disable_autonomous_grants_for_vault(&ws, &activity, v_auto, now + 7.0)
         .unwrap();
     assert_eq!(disabled_count, 1);
-    assert_eq!(grants.get(auto_grant.id).unwrap().status, GrantStatus::Disabled);
+    assert_eq!(
+        grants.get(auto_grant.id).unwrap().status,
+        GrantStatus::Disabled
+    );
 }
 
 #[test]
@@ -2244,12 +2267,16 @@ fn grant_choices_and_edit_preview_enforce_agent_deny_and_keeper_origins_fail_clo
         })
         .unwrap();
 
-    let mut restricted_hints = keeper_core::uri::EntryPolicyHints::default();
-    restricted_hints.origins_configured = true;
-    restricted_hints.origins = vec!["https://allowed.example:443/".to_owned()];
+    let restricted_hints = keeper_core::uri::EntryPolicyHints {
+        origins_configured: true,
+        origins: vec!["https://allowed.example:443/".to_owned()],
+        ..Default::default()
+    };
 
-    let mut broken_hints = keeper_core::uri::EntryPolicyHints::default();
-    broken_hints.origins_configured = true;
+    let broken_hints = keeper_core::uri::EntryPolicyHints {
+        origins_configured: true,
+        ..Default::default()
+    };
     // All tokens failed validation -> origins empty but origins_configured == true!
 
     ws.set_unlocked_session(
@@ -2571,7 +2598,9 @@ fn grant_choices_and_edit_preview_enforce_agent_deny_and_keeper_origins_fail_clo
 
     for req in blocked_requests {
         let req_id = req.id;
-        EditPolicy::submit::<fn(&keeper_policy::EditPreview) -> keeper_policy::PolicyResult<Option<String>>>(
+        EditPolicy::submit::<
+            fn(&keeper_policy::EditPreview) -> keeper_policy::PolicyResult<Option<String>>,
+        >(
             &ws,
             &mut grants,
             &activity,
@@ -2637,14 +2666,39 @@ fn rule_store_quarantines_legacy_tier3_rules_and_blocks_expanded_tier2_executabl
             }
         ]
     });
-    std::fs::write(&rules_path, serde_json::to_vec_pretty(&legacy_json).unwrap()).unwrap();
+    std::fs::write(
+        &rules_path,
+        serde_json::to_vec_pretty(&legacy_json).unwrap(),
+    )
+    .unwrap();
 
     // RuleStore::open succeeds and quarantines both legacy Tier3Ref rules (enabled = false).
     let mut store = keeper_policy::RuleStore::open(&rules_path).unwrap();
     assert_eq!(store.saved_rules().len(), 3);
-    assert!(!store.saved_rules().iter().find(|r| r.id == legacy_no_origins).unwrap().enabled);
-    assert!(!store.saved_rules().iter().find(|r| r.id == legacy_no_consumer).unwrap().enabled);
-    assert!(store.saved_rules().iter().find(|r| r.id == valid_tier3).unwrap().enabled);
+    assert!(
+        !store
+            .saved_rules()
+            .iter()
+            .find(|r| r.id == legacy_no_origins)
+            .unwrap()
+            .enabled
+    );
+    assert!(
+        !store
+            .saved_rules()
+            .iter()
+            .find(|r| r.id == legacy_no_consumer)
+            .unwrap()
+            .enabled
+    );
+    assert!(
+        store
+            .saved_rules()
+            .iter()
+            .find(|r| r.id == valid_tier3)
+            .unwrap()
+            .enabled
+    );
 
     // Quarantined legacy rules cannot be re-enabled!
     assert!(store.set_rule_enabled(legacy_no_origins, true).is_err());

@@ -117,11 +117,9 @@ impl LocalPipeClient {
     #[cfg(windows)]
     pub fn windows_pipe(expected_server_sids: Vec<String>) -> Self {
         Self {
-            inner: Arc::new(
-                keeper_platform::ipc::windows_pipe::WindowsNamedPipeClient {
-                    expected_server_sids: expected_server_sids.clone(),
-                },
-            ),
+            inner: Arc::new(keeper_platform::ipc::windows_pipe::WindowsNamedPipeClient {
+                expected_server_sids: expected_server_sids.clone(),
+            }),
             endpoint_kind: EndpointKind::NamedPipe,
             expected_server_sids,
         }

@@ -76,10 +76,7 @@ pub fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         ensure_private_dir(parent)?;
         let tmp = parent.join(format!(".keeper-{}.tmp", Uuid::new_v4()));
         {
-            let mut file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&tmp)?;
+            let mut file = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
             file.write_all(bytes)?;
             file.sync_all()?;
         }
@@ -246,7 +243,10 @@ mod tests {
     #[test]
     fn ephemeral_filename_rejects_traversal_and_separators() {
         for bad in ["", ".", "..", "a/b", r"a\b", "foo:bar", "bad\0name"] {
-            assert!(validate_ephemeral_filename(bad).is_err(), "expected err for {bad:?}");
+            assert!(
+                validate_ephemeral_filename(bad).is_err(),
+                "expected err for {bad:?}"
+            );
         }
         assert!(validate_ephemeral_filename("secret.key").is_ok());
     }

@@ -928,7 +928,9 @@ pub trait WorkspaceService: Send + Sync {
         filter: &ActivityFilter,
     ) -> Result<Vec<ActivityRow>, ServiceError>;
     async fn list_pending_reviews(&self) -> Result<Vec<PendingReviewItem>, ServiceError>;
-    async fn list_pending_next_approvals(&self) -> Result<Vec<NextPendingApprovalDto>, ServiceError>;
+    async fn list_pending_next_approvals(
+        &self,
+    ) -> Result<Vec<NextPendingApprovalDto>, ServiceError>;
     async fn decide_next_approval(
         &self,
         input: NextApprovalDecisionInput,
@@ -940,9 +942,14 @@ pub trait WorkspaceService: Send + Sync {
         enabled: bool,
     ) -> Result<SavedRuleDto, ServiceError>;
     async fn revoke_saved_rule(&self, rule_id: &str) -> Result<bool, ServiceError>;
-    async fn list_security_alerts(&self, limit: Option<usize>)
-        -> Result<Vec<ActivityRow>, ServiceError>;
-    async fn set_auto_approve_tier2(&self, enabled: bool) -> Result<AccessSettingsDto, ServiceError>;
+    async fn list_security_alerts(
+        &self,
+        limit: Option<usize>,
+    ) -> Result<Vec<ActivityRow>, ServiceError>;
+    async fn set_auto_approve_tier2(
+        &self,
+        enabled: bool,
+    ) -> Result<AccessSettingsDto, ServiceError>;
     async fn open_review_modal(&self, request_id: &str) -> Result<PendingReviewItem, ServiceError>;
     async fn submit_review_decision(
         &self,
@@ -1631,9 +1638,10 @@ impl WorkspaceService for MockWorkspaceService {
                 "Secret cannot be empty.".to_string(),
             ));
         }
-        guard
-            .clipboard
-            .set(Zeroizing::new(secret.as_str().to_owned()), current_epoch_secs());
+        guard.clipboard.set(
+            Zeroizing::new(secret.as_str().to_owned()),
+            current_epoch_secs(),
+        );
         drop(secret);
         guard.notice = Some(
             "Secret copied to secure clipboard (excluded from Windows Clipboard History)."
@@ -1838,7 +1846,9 @@ impl WorkspaceService for MockWorkspaceService {
         }
         validate_trusted_ui_interaction(interaction.as_ref())?;
         let before = guard.consumers.len();
-        guard.consumers.retain(|c| c.consumer_id != consumer_id.trim());
+        guard
+            .consumers
+            .retain(|c| c.consumer_id != consumer_id.trim());
         Ok(guard.consumers.len() != before)
     }
 
@@ -2250,7 +2260,9 @@ impl WorkspaceService for MockWorkspaceService {
         Ok(guard.pending_reviews.clone())
     }
 
-    async fn list_pending_next_approvals(&self) -> Result<Vec<NextPendingApprovalDto>, ServiceError> {
+    async fn list_pending_next_approvals(
+        &self,
+    ) -> Result<Vec<NextPendingApprovalDto>, ServiceError> {
         Ok(self.state.read().next_pending_approvals.clone())
     }
 
@@ -2372,7 +2384,10 @@ impl WorkspaceService for MockWorkspaceService {
         Ok(rows)
     }
 
-    async fn set_auto_approve_tier2(&self, enabled: bool) -> Result<AccessSettingsDto, ServiceError> {
+    async fn set_auto_approve_tier2(
+        &self,
+        enabled: bool,
+    ) -> Result<AccessSettingsDto, ServiceError> {
         self.update_settings(SettingsUpdateDto {
             auto_approve_tier2: Some(enabled),
             ..SettingsUpdateDto::default()
@@ -2979,10 +2994,9 @@ impl WorkspaceService for MockWorkspaceService {
             return Err(ServiceError::Locked("Desktop session is locked.".into()));
         }
         let (source_name, source_locked, source_autonomous) = {
-            let src = guard
-                .vaults
-                .get(&input.source_vault_id)
-                .ok_or_else(|| ServiceError::NotFound(format!("Vault {}", input.source_vault_id)))?;
+            let src = guard.vaults.get(&input.source_vault_id).ok_or_else(|| {
+                ServiceError::NotFound(format!("Vault {}", input.source_vault_id))
+            })?;
             (
                 src.summary.name.clone(),
                 src.summary.locked,
@@ -2993,10 +3007,9 @@ impl WorkspaceService for MockWorkspaceService {
             return Err(ServiceError::Locked(source_name));
         }
         let (target_name, target_locked, target_autonomous) = {
-            let dst = guard
-                .vaults
-                .get(&input.target_vault_id)
-                .ok_or_else(|| ServiceError::NotFound(format!("Vault {}", input.target_vault_id)))?;
+            let dst = guard.vaults.get(&input.target_vault_id).ok_or_else(|| {
+                ServiceError::NotFound(format!("Vault {}", input.target_vault_id))
+            })?;
             (
                 dst.summary.name.clone(),
                 dst.summary.locked,
@@ -3011,10 +3024,9 @@ impl WorkspaceService for MockWorkspaceService {
         }
 
         let (target_group_id, target_group_path) = {
-            let dst = guard
-                .vaults
-                .get(&input.target_vault_id)
-                .ok_or_else(|| ServiceError::NotFound(format!("Vault {}", input.target_vault_id)))?;
+            let dst = guard.vaults.get(&input.target_vault_id).ok_or_else(|| {
+                ServiceError::NotFound(format!("Vault {}", input.target_vault_id))
+            })?;
             if let Some(ref gid) = input.target_group_id {
                 if gid.trim().is_empty() {
                     (String::new(), Vec::new())
@@ -3032,10 +3044,9 @@ impl WorkspaceService for MockWorkspaceService {
         };
 
         let cloned_entry = {
-            let src = guard
-                .vaults
-                .get(&input.source_vault_id)
-                .ok_or_else(|| ServiceError::NotFound(format!("Vault {}", input.source_vault_id)))?;
+            let src = guard.vaults.get(&input.source_vault_id).ok_or_else(|| {
+                ServiceError::NotFound(format!("Vault {}", input.source_vault_id))
+            })?;
             src.entries
                 .iter()
                 .find(|e| e.detail.id == input.entry_id)

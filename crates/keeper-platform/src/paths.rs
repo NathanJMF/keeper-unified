@@ -138,9 +138,7 @@ pub fn strip_extended_length_prefix(path: &str) -> Result<&str> {
         return Ok(local);
     }
     let bytes = path.as_bytes();
-    if (bytes.len() >= 2
-        && matches!(bytes[0], b'\\' | b'/')
-        && matches!(bytes[1], b'\\' | b'/'))
+    if (bytes.len() >= 2 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/'))
         || path.starts_with(r"\??\")
         || path.starts_with("/??/")
         || path.starts_with(r"\?/")
@@ -989,11 +987,12 @@ pub fn discover_helper_binary(name: &str) -> Option<PathBuf> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let candidates: Vec<String> = if cfg!(windows) && !name.to_ascii_lowercase().ends_with(".exe") {
-            vec![format!("{name}.exe"), name.to_owned()]
-        } else {
-            vec![name.to_owned()]
-        };
+        let candidates: Vec<String> =
+            if cfg!(windows) && !name.to_ascii_lowercase().ends_with(".exe") {
+                vec![format!("{name}.exe"), name.to_owned()]
+            } else {
+                vec![name.to_owned()]
+            };
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
                 for cand in &candidates {

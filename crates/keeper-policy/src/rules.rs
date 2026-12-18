@@ -150,7 +150,25 @@ pub fn is_blocked_tier2_interpreter(executable: &str) -> bool {
     {
         return true;
     }
-    if matches!(stem, "dash" | "ash" | "ksh" | "csh" | "tcsh" | "gawk" | "mawk" | "nawk" | "gsed" | "pythonw" | "python2" | "nodejs" | "cscript" | "wscript" | "mshta" | "wsl") {
+    if matches!(
+        stem,
+        "dash"
+            | "ash"
+            | "ksh"
+            | "csh"
+            | "tcsh"
+            | "gawk"
+            | "mawk"
+            | "nawk"
+            | "gsed"
+            | "pythonw"
+            | "python2"
+            | "nodejs"
+            | "cscript"
+            | "wscript"
+            | "mshta"
+            | "wsl"
+    ) {
         return true;
     }
     for prefix in BLOCKED_VERSIONED_PREFIXES {
@@ -756,20 +774,14 @@ fn scope_matches(
             return false;
         }
     }
-    if rule_tier == RuleTier::Tier3Ref {
-        if rule_consumer.is_none() || rule_consumer != req_consumer {
-            return false;
-        }
-    }
-    true
+    rule_tier != RuleTier::Tier3Ref || (rule_consumer.is_some() && rule_consumer == req_consumer)
 }
 
 fn normalize_rule_origins(origins: &[String], tier: RuleTier) -> PolicyResult<Vec<String>> {
     let mut set = BTreeSet::new();
     for raw in origins {
-        let norm = validate_policy_origin(raw).map_err(|err| {
-            PolicyError::Validation(format!("Invalid origin in rule: {err}"))
-        })?;
+        let norm = validate_policy_origin(raw)
+            .map_err(|err| PolicyError::Validation(format!("Invalid origin in rule: {err}")))?;
         set.insert(norm);
     }
     if tier.requires_origins() && set.is_empty() {
@@ -1178,17 +1190,21 @@ mod tests {
         );
 
         // 2. Enabling auto_approve_tier2 allows the pinned non-interpreter Tier2Run saved rule.
-        let mut tier2_enabled = AccessSettings::default();
-        tier2_enabled.auto_approve_tier2 = true;
+        let tier2_enabled = AccessSettings {
+            auto_approve_tier2: true,
+            ..AccessSettings::default()
+        };
         assert_eq!(
             store.evaluate(&tier2_query, &tier2_enabled, 1050),
             RuleDecision::AllowedBySavedRule(tier2_rule.id)
         );
 
         // 3. Enabling review_usage suppresses ALL pre-approved rules (SavedRule AND SessionGrant, Tier 1 AND Tier 2).
-        let mut review_all = AccessSettings::default();
-        review_all.auto_approve_tier2 = true;
-        review_all.review_usage = true;
+        let review_all = AccessSettings {
+            auto_approve_tier2: true,
+            review_usage: true,
+            ..AccessSettings::default()
+        };
         assert_eq!(
             store.evaluate(&tier1_saved_query, &review_all, 1050),
             RuleDecision::RequiresApproval

@@ -42,6 +42,7 @@ pub struct KeeperAgentArgs {
 
 /// Subcommands accepted by `keeper-agent`.
 #[derive(Debug, Clone, Subcommand)]
+#[allow(clippy::large_enum_variant)]
 pub enum KeeperAgentCommand {
     /// Initialize a fresh isolated task profile and registration metadata.
     Begin(BeginArgs),
@@ -938,8 +939,7 @@ mod win_security {
                     }
                     let sid_str = sid_to_string(psid)?;
                     if !sid_str.eq_ignore_ascii_case(&owner_sid)
-                        && !sid_str
-                            .eq_ignore_ascii_case(keeper_platform::paths::LOCAL_SYSTEM_SID)
+                        && !sid_str.eq_ignore_ascii_case(keeper_platform::paths::LOCAL_SYSTEM_SID)
                     {
                         return Err(format!("untrusted SID {sid_str} has access"));
                     }

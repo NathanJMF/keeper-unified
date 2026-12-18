@@ -5,6 +5,8 @@ use keeper_broker::{
     InProcessKdbxProvider, PeerCallerMapping, ScopedBroker, BROKER_RATE_LIMIT, TOKEN_RATE_LIMIT,
 };
 use keeper_core::protocol::PROTOCOL_VERSION;
+use keeper_platform::ipc::mock_pipe::MockPipeServer;
+use keeper_platform::ipc::{LocalTransportClient, PipeServerConfig};
 use keeper_policy::{
     ActionType, ActivityQueryFilter, ActivityStore, ApprovalQueue, Binding, GrantStore,
     Registration, SavedAction, VaultTarget, Workspace,
@@ -17,8 +19,6 @@ use keeper_transports::contract::{
     SshUploadRequest, TransportBackend, TransportError,
 };
 use keeper_vault::{CreateEntryInput, KdbxVault};
-use keeper_platform::ipc::mock_pipe::MockPipeServer;
-use keeper_platform::ipc::{LocalTransportClient, PipeServerConfig};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -961,7 +961,9 @@ async fn bounded_semaphore_8_rejects_ninth_concurrent_command_with_busy() {
         let svc = h.service.clone();
         let req_clone = req.clone();
         let ctx = h.ctx();
-        handles.push(tokio::spawn(async move { svc.dispatch(req_clone, ctx).await }));
+        handles.push(tokio::spawn(
+            async move { svc.dispatch(req_clone, ctx).await },
+        ));
     }
 
     while *runner.entered.lock() < limit {

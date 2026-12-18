@@ -1146,10 +1146,10 @@ mod tests {
             validate_trusted_update_url("http://github.com/NathanJMF/keeper-unified/a.msi")
                 .is_err()
         );
-        assert!(
-            validate_trusted_update_url("https://github.com:8443/NathanJMF/keeper-unified/a.msi")
-                .is_err()
-        );
+        assert!(validate_trusted_update_url(
+            "https://github.com:8443/NathanJMF/keeper-unified/a.msi"
+        )
+        .is_err());
         assert!(validate_trusted_update_url("https://evil.example/Keeper.msi").is_err());
         assert!(validate_trusted_update_url("https://github.com/other/repo/a.msi").is_err());
         assert!(validate_trusted_update_url(

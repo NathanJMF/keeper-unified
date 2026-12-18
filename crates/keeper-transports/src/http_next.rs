@@ -225,11 +225,8 @@ pub async fn execute_next_http_request(
 
     let mut hops: u8 = 0;
     loop {
-        let (scheme, host, port, path_and_query) = parse_and_validate_target(
-            &current_url,
-            method.as_str(),
-            &req.approved_origins,
-        )?;
+        let (scheme, host, port, path_and_query) =
+            parse_and_validate_target(&current_url, method.as_str(), &req.approved_origins)?;
 
         let origin_refs: Vec<&ApprovedOrigin> = req.approved_origins.iter().collect();
         let validated_addr = resolve_and_validate_socket_addr(&host, port, timeout_dur, |ip| {
@@ -253,13 +250,12 @@ pub async fn execute_next_http_request(
             HeaderValue::from_str(&authority_host)
                 .map_err(|_| TransportError::InvalidUsage("invalid Host header".to_owned()))?,
         );
-        if !body_bytes.is_empty()
-            || matches!(method, Method::POST | Method::PUT | Method::PATCH)
-        {
+        if !body_bytes.is_empty() || matches!(method, Method::POST | Method::PUT | Method::PATCH) {
             req_headers.insert(
                 CONTENT_LENGTH,
-                HeaderValue::from_str(&body_bytes.len().to_string())
-                    .map_err(|_| TransportError::InvalidUsage("invalid Content-Length".to_owned()))?,
+                HeaderValue::from_str(&body_bytes.len().to_string()).map_err(|_| {
+                    TransportError::InvalidUsage("invalid Content-Length".to_owned())
+                })?,
             );
         }
 
@@ -281,9 +277,8 @@ pub async fn execute_next_http_request(
         let upstream_resp = if scheme == "https" {
             let (client_cfg, verifier) =
                 build_tls_client_config(hop_pin, vec![b"http/1.1".to_vec()], &req.trust)?;
-            let server_name = rustls::pki_types::ServerName::try_from(host.clone()).map_err(|_| {
-                TransportError::InvalidUsage(format!("invalid TLS host '{host}'"))
-            })?;
+            let server_name = rustls::pki_types::ServerName::try_from(host.clone())
+                .map_err(|_| TransportError::InvalidUsage(format!("invalid TLS host '{host}'")))?;
             let connector = TlsConnector::from(client_cfg);
             let tls = timeout(timeout_dur, connector.connect(server_name, tcp))
                 .await
@@ -303,9 +298,12 @@ pub async fn execute_next_http_request(
                 })?;
 
             let io = TokioIo::new(tls);
-            let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-                .await
-                .map_err(|e| TransportError::Unavailable(format!("HTTP/1.1 handshake failed: {e}")))?;
+            let (mut sender, conn) =
+                hyper::client::conn::http1::handshake(io)
+                    .await
+                    .map_err(|e| {
+                        TransportError::Unavailable(format!("HTTP/1.1 handshake failed: {e}"))
+                    })?;
             tokio::spawn(async move {
                 let _ = conn.await;
             });
@@ -315,9 +313,12 @@ pub async fn execute_next_http_request(
                 .map_err(|e| TransportError::Unavailable(format!("HTTPS request failed: {e}")))?
         } else {
             let io = TokioIo::new(tcp);
-            let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-                .await
-                .map_err(|e| TransportError::Unavailable(format!("HTTP/1.1 handshake failed: {e}")))?;
+            let (mut sender, conn) =
+                hyper::client::conn::http1::handshake(io)
+                    .await
+                    .map_err(|e| {
+                        TransportError::Unavailable(format!("HTTP/1.1 handshake failed: {e}"))
+                    })?;
             tokio::spawn(async move {
                 let _ = conn.await;
             });
@@ -342,7 +343,9 @@ pub async fn execute_next_http_request(
                     TransportError::InvalidUsage("invalid redirect Location header".to_owned())
                 })?;
                 current_url = current_url.join(loc_str).map_err(|e| {
-                    TransportError::InvalidUsage(format!("invalid redirect Location '{loc_str}': {e}"))
+                    TransportError::InvalidUsage(format!(
+                        "invalid redirect Location '{loc_str}': {e}"
+                    ))
                 })?;
                 // Strip ALL injected auth, cookie, and secret-bearing headers on redirect!
                 headers.remove(AUTHORIZATION);
@@ -464,7 +467,11 @@ fn parse_and_validate_target(
     let port = url
         .port_or_known_default()
         .ok_or_else(|| TransportError::InvalidUsage("URL is missing port".to_owned()))?;
-    let path = if url.path().is_empty() { "/" } else { url.path() };
+    let path = if url.path().is_empty() {
+        "/"
+    } else {
+        url.path()
+    };
     let path_and_query = match url.query() {
         Some(q) => format!("{path}?{q}"),
         None => path.to_owned(),

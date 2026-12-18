@@ -101,10 +101,7 @@ async fn default_mcp_exposes_exact_11_next_tools_and_blocks_legacy_v1_tools() {
         .unwrap();
     let tools = list["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 11);
-    let names: Vec<&str> = tools
-        .iter()
-        .map(|t| t["name"].as_str().unwrap())
-        .collect();
+    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(names, NEXT_TOOL_NAMES);
 
     // 2b. Verify strict JSON schema for `pair_consumer`.
@@ -134,7 +131,10 @@ async fn default_mcp_exposes_exact_11_next_tools_and_blocks_legacy_v1_tools() {
         let res = runner
             .call_tool(&json!({"name": legacy, "arguments": {}}))
             .await;
-        assert_eq!(res["isError"], true, "expected legacy tool {legacy} to be gated");
+        assert_eq!(
+            res["isError"], true,
+            "expected legacy tool {legacy} to be gated"
+        );
         let txt = res["content"][0]["text"].as_str().unwrap();
         assert!(txt.contains("--legacy-tools"));
     }
@@ -457,11 +457,7 @@ async fn slim_mcp_ssh_exec_ssh_transfer_and_vault_edit_work_zero_token_and_proje
             &'life0 self,
             _: ConsoleOpenRequest,
         ) -> Pin<
-            Box<
-                dyn Future<Output = Result<ConsoleResponse, TransportError>>
-                    + Send
-                    + 'async_trait,
-            >,
+            Box<dyn Future<Output = Result<ConsoleResponse, TransportError>> + Send + 'async_trait>,
         >
         where
             'life0: 'async_trait,
@@ -474,11 +470,7 @@ async fn slim_mcp_ssh_exec_ssh_transfer_and_vault_edit_work_zero_token_and_proje
             &'life0 self,
             _: ConsoleViewRequest,
         ) -> Pin<
-            Box<
-                dyn Future<Output = Result<ConsoleResponse, TransportError>>
-                    + Send
-                    + 'async_trait,
-            >,
+            Box<dyn Future<Output = Result<ConsoleResponse, TransportError>> + Send + 'async_trait>,
         >
         where
             'life0: 'async_trait,
@@ -491,11 +483,7 @@ async fn slim_mcp_ssh_exec_ssh_transfer_and_vault_edit_work_zero_token_and_proje
             &'life0 self,
             _: ConsoleInputRequest,
         ) -> Pin<
-            Box<
-                dyn Future<Output = Result<ConsoleResponse, TransportError>>
-                    + Send
-                    + 'async_trait,
-            >,
+            Box<dyn Future<Output = Result<ConsoleResponse, TransportError>> + Send + 'async_trait>,
         >
         where
             'life0: 'async_trait,
@@ -508,11 +496,7 @@ async fn slim_mcp_ssh_exec_ssh_transfer_and_vault_edit_work_zero_token_and_proje
             &'life0 self,
             _: ConsoleWaitRequest,
         ) -> Pin<
-            Box<
-                dyn Future<Output = Result<ConsoleResponse, TransportError>>
-                    + Send
-                    + 'async_trait,
-            >,
+            Box<dyn Future<Output = Result<ConsoleResponse, TransportError>> + Send + 'async_trait>,
         >
         where
             'life0: 'async_trait,
@@ -525,11 +509,7 @@ async fn slim_mcp_ssh_exec_ssh_transfer_and_vault_edit_work_zero_token_and_proje
             &'life0 self,
             _: ConsoleCloseRequest,
         ) -> Pin<
-            Box<
-                dyn Future<Output = Result<ConsoleResponse, TransportError>>
-                    + Send
-                    + 'async_trait,
-            >,
+            Box<dyn Future<Output = Result<ConsoleResponse, TransportError>> + Send + 'async_trait>,
         >
         where
             'life0: 'async_trait,
@@ -707,7 +687,10 @@ async fn slim_mcp_ssh_exec_ssh_transfer_and_vault_edit_work_zero_token_and_proje
             }
         }))
         .await;
-    assert_eq!(ssh_pending_tool["isError"], false, "ssh pending failed: {ssh_pending_tool}");
+    assert_eq!(
+        ssh_pending_tool["isError"], false,
+        "ssh pending failed: {ssh_pending_tool}"
+    );
     let ssh_pending: Value =
         serde_json::from_str(ssh_pending_tool["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(ssh_pending["status"], "pending_approval");
@@ -730,11 +713,17 @@ async fn slim_mcp_ssh_exec_ssh_transfer_and_vault_edit_work_zero_token_and_proje
             }
         }))
         .await;
-    assert_eq!(ssh_ok_tool["isError"], false, "ssh_exec failed: {ssh_ok_tool}");
+    assert_eq!(
+        ssh_ok_tool["isError"], false,
+        "ssh_exec failed: {ssh_ok_tool}"
+    );
     let ssh_ok: Value =
         serde_json::from_str(ssh_ok_tool["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(ssh_ok["outcome"], "succeeded");
-    assert!(!ssh_ok["stdout"].as_str().unwrap().contains("SshSecretPassword!99"));
+    assert!(!ssh_ok["stdout"]
+        .as_str()
+        .unwrap()
+        .contains("SshSecretPassword!99"));
 
     // 3. Zero-token slim MCP `ssh_transfer`:
     //    - mode="download" rejects `mode_octal` cleanly!
@@ -769,7 +758,10 @@ async fn slim_mcp_ssh_exec_ssh_transfer_and_vault_edit_work_zero_token_and_proje
             }
         }))
         .await;
-    assert_eq!(up_pending_tool["isError"], false, "upload pending failed: {up_pending_tool}");
+    assert_eq!(
+        up_pending_tool["isError"], false,
+        "upload pending failed: {up_pending_tool}"
+    );
     let up_pending: Value =
         serde_json::from_str(up_pending_tool["content"][0]["text"].as_str().unwrap()).unwrap();
     let up_rid = Uuid::parse_str(up_pending["request_id"].as_str().unwrap()).unwrap();
@@ -835,7 +827,10 @@ async fn slim_mcp_ssh_exec_ssh_transfer_and_vault_edit_work_zero_token_and_proje
             }
         }))
         .await;
-    assert_eq!(edit_pending_tool["isError"], false, "vault_edit pending failed: {edit_pending_tool}");
+    assert_eq!(
+        edit_pending_tool["isError"], false,
+        "vault_edit pending failed: {edit_pending_tool}"
+    );
     let edit_pending: Value =
         serde_json::from_str(edit_pending_tool["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(edit_pending["status"], "pending_approval");
@@ -867,7 +862,10 @@ async fn slim_mcp_ssh_exec_ssh_transfer_and_vault_edit_work_zero_token_and_proje
             }
         }))
         .await;
-    assert_eq!(edit_applied_tool["isError"], false, "vault_edit apply failed: {edit_applied_tool}");
+    assert_eq!(
+        edit_applied_tool["isError"], false,
+        "vault_edit apply failed: {edit_applied_tool}"
+    );
     let edit_applied: Value =
         serde_json::from_str(edit_applied_tool["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(edit_applied["status"], "applied");

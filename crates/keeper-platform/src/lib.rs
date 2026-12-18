@@ -28,7 +28,10 @@ pub mod linux;
 #[cfg(windows)]
 pub mod win;
 
-pub use acl::{ensure_private_dir, file_acl_policy, write_private_file_atomic, EphemeralSecretDir, FileAclPolicy};
+pub use acl::{
+    ensure_private_dir, file_acl_policy, write_private_file_atomic, EphemeralSecretDir,
+    FileAclPolicy,
+};
 pub use appcontainer::AppContainerLoopbackExemption;
 pub use ipc::OsPrincipal;
 pub use keeper_core::WIRE_PROTOCOL_VERSION;

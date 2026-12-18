@@ -675,13 +675,14 @@ impl Default for UnixTrustedRoots {
 }
 
 /// OS-aware command path validation policy.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum CommandPathPolicy {
     /// Strict Windows trusted-root validation (`System32`, `SysWOW64`, `Program Files`, `Program Files (x86)`).
     WindowsTrusted(WindowsTrustedRoots),
     /// Strict Unix trusted-root validation (`/usr/bin`, `/bin`, `/usr/local/bin`, etc.).
     UnixTrusted(UnixTrustedRoots),
     /// Strict trusted-root validation for the current host OS (Windows roots on Windows, Unix roots on Unix).
+    #[default]
     HostTrusted,
     /// Strict trusted-root validation accepting Windows trusted roots on Windows, and either
     /// Unix trusted roots or Windows trusted roots on non-Windows hosts for wire compatibility.
@@ -689,12 +690,6 @@ pub enum CommandPathPolicy {
     /// Tier 2 ergonomic command runner policy: permits normal user executables resolved via `PATH`
     /// or explicit absolute paths while still validating argv bounds, printable characters, and wire limits.
     UserExecutable,
-}
-
-impl Default for CommandPathPolicy {
-    fn default() -> Self {
-        Self::HostTrusted
-    }
 }
 
 impl CommandPathPolicy {
@@ -711,7 +706,10 @@ impl CommandPathPolicy {
     }
 
     /// Validates a command argv list according to this policy.
-    pub fn validate_command<S: AsRef<str>>(&self, command: &[S]) -> Result<Vec<String>, UsageError> {
+    pub fn validate_command<S: AsRef<str>>(
+        &self,
+        command: &[S],
+    ) -> Result<Vec<String>, UsageError> {
         let out = validate_command_argv_common(command)?;
         let exe = &out[0];
         match self {
@@ -752,7 +750,9 @@ impl CommandPathPolicy {
             }
             Self::UserExecutable => {
                 if exe.trim().is_empty() {
-                    return Err(UsageError::InvalidCommand("executable name cannot be empty"));
+                    return Err(UsageError::InvalidCommand(
+                        "executable name cannot be empty",
+                    ));
                 }
                 if exe.starts_with(r"\\") || exe.starts_with("//") {
                     return Err(UsageError::InvalidCommand(

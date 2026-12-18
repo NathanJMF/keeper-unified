@@ -534,7 +534,8 @@ async fn full_stack_mcp_runner_to_real_broker_service_covers_all_p0_tools() {
         },
         RunnerAttribution::default(),
     )
-    .unwrap().with_legacy_tools(true);
+    .unwrap()
+    .with_legacy_tools(true);
 
     let started = Instant::now();
 

@@ -28,8 +28,7 @@ use keeper_transports::http_next::{
     NEXT_HTTP_MAX_RESPONSE_BYTES,
 };
 use keeper_transports::proxy::{
-    run_proxy_command, ApprovedOrigin, ProxyRunSpec, ProxySecretMapping,
-    DEFAULT_PROXY_TIMEOUT_SECS,
+    run_proxy_command, ApprovedOrigin, ProxyRunSpec, ProxySecretMapping, DEFAULT_PROXY_TIMEOUT_SECS,
 };
 use keeper_transports::runner::{
     check_exfil_guardrail, run_tier2_command, validate_env_var_name, RunCommandSpec,
@@ -302,7 +301,8 @@ impl NextApprovalQueue {
                         NextApprovalStatus::Denied => return NextWaitOutcome::Denied,
                         NextApprovalStatus::Expired => return NextWaitOutcome::Expired,
                         NextApprovalStatus::Pending => {
-                            let mut notified = Box::pin(Arc::clone(&existing.notify).notified_owned());
+                            let mut notified =
+                                Box::pin(Arc::clone(&existing.notify).notified_owned());
                             notified.as_mut().enable();
                             (req_id, notified)
                         }
@@ -431,11 +431,7 @@ impl NextApprovalQueue {
     }
 
     /// Resolves a pending JIT approval ticket on behalf of the vault owner.
-    pub(crate) fn decide(
-        &self,
-        request_id: Uuid,
-        approved: bool,
-    ) -> Option<NextPendingApproval> {
+    pub(crate) fn decide(&self, request_id: Uuid, approved: bool) -> Option<NextPendingApproval> {
         let now = Instant::now();
         let mut guard = self.entries.lock();
         Self::prune_locked(&mut guard, now);
@@ -494,8 +490,13 @@ pub(crate) struct ResolvedBrokerEntry {
 
 #[derive(Debug, Clone)]
 enum ResolveUriError {
-    VaultLocked { vault_name: String },
-    AmbiguousUri { uri: String, candidates: Vec<String> },
+    VaultLocked {
+        vault_name: String,
+    },
+    AmbiguousUri {
+        uri: String,
+        candidates: Vec<String>,
+    },
     NotFound(String),
     InvalidUri(String),
 }
@@ -663,9 +664,7 @@ impl ScopedBroker {
                 self.handle_next_ssh(op, obj, attribution, ctx, secrets_out)
                     .await
             }
-            "next_vault_edit" => {
-                self.handle_next_vault_edit(obj, attribution, ctx).await
-            }
+            "next_vault_edit" => self.handle_next_vault_edit(obj, attribution, ctx).await,
             "next_approval_status" => self.handle_next_approval_status(obj).await,
             "next_rules_list" => self.handle_next_rules_list(obj).await,
             "next_rules_revoke" => self.handle_next_rules_revoke(obj).await,
@@ -690,9 +689,12 @@ impl ScopedBroker {
         Ok(())
     }
 
-    fn resolve_uri_in_workspace(&self, raw_uri: &str) -> Result<ResolvedBrokerEntry, ResolveUriError> {
-        let parsed =
-            SecretUri::parse(raw_uri.trim()).map_err(|e| ResolveUriError::InvalidUri(e.to_string()))?;
+    fn resolve_uri_in_workspace(
+        &self,
+        raw_uri: &str,
+    ) -> Result<ResolvedBrokerEntry, ResolveUriError> {
+        let parsed = SecretUri::parse(raw_uri.trim())
+            .map_err(|e| ResolveUriError::InvalidUri(e.to_string()))?;
         let uri_str = parsed.to_uri_string();
         let state = self.lock_state();
         let ws = &state.workspace;
@@ -703,10 +705,9 @@ impl ScopedBroker {
                 entry_id,
                 field,
             } => {
-                let reg = ws
-                    .registry
-                    .get(vault_id)
-                    .ok_or_else(|| ResolveUriError::NotFound(format!("Vault {vault_id} not found.")))?;
+                let reg = ws.registry.get(vault_id).ok_or_else(|| {
+                    ResolveUriError::NotFound(format!("Vault {vault_id} not found."))
+                })?;
                 let Some(snap) = ws.sessions.get(&vault_id) else {
                     return Err(ResolveUriError::VaultLocked {
                         vault_name: reg.name.clone(),
@@ -809,7 +810,11 @@ impl ScopedBroker {
         let bytes = match &resolved.field {
             SecretField::Password => {
                 let payload = provider
-                    .get_secret(resolved.vault_id, resolved.entry_id, SecretPurpose::Password)
+                    .get_secret(
+                        resolved.vault_id,
+                        resolved.entry_id,
+                        SecretPurpose::Password,
+                    )
                     .await?;
                 match payload {
                     SecretPayload::Password { password, .. } => {
@@ -826,9 +831,7 @@ impl ScopedBroker {
                     }
                 }
             }
-            SecretField::Username => {
-                Zeroizing::new(resolved.username.as_bytes().to_vec())
-            }
+            SecretField::Username => Zeroizing::new(resolved.username.as_bytes().to_vec()),
             SecretField::Url => Zeroizing::new(resolved.url.as_bytes().to_vec()),
             SecretField::Totp => {
                 let payload = provider
@@ -1021,17 +1024,15 @@ impl ScopedBroker {
     ) -> BrokerResult<NextAuthOutcome> {
         // Deduplicate `(vault_id, entry_id, sorted_origins, executable_name, consumer_id, scope_qualifier)`
         // targets so multi-field bindings on the same entry (e.g. DB_USER + DB_PASS) share ONE authorization.
-        let mut dedup_map: BTreeMap<
-            (
-                Uuid,
-                Uuid,
-                Vec<String>,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-            ),
-            AuthTargetSpec,
-        > = BTreeMap::new();
+        type AuthDedupKey = (
+            Uuid,
+            Uuid,
+            Vec<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let mut dedup_map: BTreeMap<AuthDedupKey, AuthTargetSpec> = BTreeMap::new();
         for mut t in raw_targets {
             let mut origins_set = BTreeSet::new();
             for o in t.origins.drain(..) {
@@ -1245,8 +1246,7 @@ impl ScopedBroker {
             let Some(snap) = state.workspace.sessions.get(&reg.id) else {
                 continue;
             };
-            let visible_ids: BTreeSet<Uuid> =
-                snap.discovery_entries.iter().map(|e| e.id).collect();
+            let visible_ids: BTreeSet<Uuid> = snap.discovery_entries.iter().map(|e| e.id).collect();
             for entry in &snap.entries {
                 if entry.agent_denied || !visible_ids.contains(&entry.id) {
                     continue;
@@ -1258,8 +1258,7 @@ impl ScopedBroker {
                     SecretField::Password,
                 )
                 .to_uri_string();
-                let id_uri =
-                    SecretUri::id(reg.id, entry.id, SecretField::Password).to_uri_string();
+                let id_uri = SecretUri::id(reg.id, entry.id, SecretField::Password).to_uri_string();
 
                 if let Some(ref q) = query {
                     let hay_title = entry.title.to_lowercase();
@@ -1292,7 +1291,9 @@ impl ScopedBroker {
             }
         }
 
-        let _ = state.activity.authorize(event_id, "Zero-approval discovery");
+        let _ = state
+            .activity
+            .authorize(event_id, "Zero-approval discovery");
         let _ = state.activity.finish(
             event_id,
             FinishActivity {
@@ -1476,7 +1477,9 @@ impl ScopedBroker {
         let raw_uri = req_nonempty_str(obj, "uri")?;
         let method = req_nonempty_str(obj, "method")?.to_ascii_uppercase();
         let raw_url = req_nonempty_str(obj, "url")?;
-        let auth_mode = opt_string_field(obj, "auth")?.unwrap_or("bearer").to_ascii_lowercase();
+        let auth_mode = opt_string_field(obj, "auth")?
+            .unwrap_or("bearer")
+            .to_ascii_lowercase();
         let allow_redirects = opt_bool_field(obj, "allow_redirects", false)?;
         let cert_sha256 = opt_string_field(obj, "certificate_sha256")?.map(ToOwned::to_owned);
         let timeout_secs = opt_i64_field(obj, "timeout_secs")?
@@ -1597,14 +1600,13 @@ impl ScopedBroker {
         };
 
         let secret_bytes = self.fetch_resolved_secret(&resolved, secrets_out).await?;
-        let secret_str = Zeroizing::new(
-            String::from_utf8(secret_bytes.to_vec()).map_err(|_| {
+        let secret_str =
+            Zeroizing::new(String::from_utf8(secret_bytes.to_vec()).map_err(|_| {
                 proto_err(
                     ErrorCode::InvalidRequest,
                     "HTTP auth secret must be valid UTF-8.",
                 )
-            })?,
-        );
+            })?);
 
         let auth = match auth_mode.as_str() {
             "bearer" => NextHttpAuth::Bearer {
@@ -1640,12 +1642,8 @@ impl ScopedBroker {
             }
         };
 
-        let approved_origin = ApprovedOrigin::parse(
-            &target_origin,
-            Vec::new(),
-            None,
-            cert_sha256.clone(),
-        )?;
+        let approved_origin =
+            ApprovedOrigin::parse(&target_origin, Vec::new(), None, cert_sha256.clone())?;
 
         let resp = match execute_next_http_request(NextHttpRequest {
             method,
@@ -1768,9 +1766,11 @@ impl ScopedBroker {
                 )
             })?;
         if secrets_arr.is_empty() {
-            return Err(
-                proto_err(ErrorCode::InvalidRequest, "secrets array must not be empty.").into(),
-            );
+            return Err(proto_err(
+                ErrorCode::InvalidRequest,
+                "secrets array must not be empty.",
+            )
+            .into());
         }
 
         struct PendingProxyBinding {
@@ -1786,7 +1786,10 @@ impl ScopedBroker {
 
         for item in secrets_arr {
             let item_obj = item.as_object().ok_or_else(|| {
-                proto_err(ErrorCode::InvalidRequest, "Each secrets item must be an object.")
+                proto_err(
+                    ErrorCode::InvalidRequest,
+                    "Each secrets item must be an object.",
+                )
             })?;
             let env_var = req_nonempty_str(item_obj, "env_var")?;
             validate_env_var_name(env_var)?;
@@ -1829,14 +1832,15 @@ impl ScopedBroker {
             let mut canonical = Vec::with_capacity(raw_origins.len());
             for o in &raw_origins {
                 let norm = validate_policy_origin(o).map_err(|e| {
-                    proto_err(ErrorCode::InvalidRequest, format!("Invalid origin '{o}': {e}"))
+                    proto_err(
+                        ErrorCode::InvalidRequest,
+                        format!("Invalid origin '{o}': {e}"),
+                    )
                 })?;
                 if !resolved.policy_hints.allows_origin(&norm) {
                     return Err(proto_err(
                         ErrorCode::Declined,
-                        format!(
-                            "Origin {norm} is not permitted by entry's keeper.origins policy."
-                        ),
+                        format!("Origin {norm} is not permitted by entry's keeper.origins policy."),
                     )
                     .into());
                 }
@@ -1913,9 +1917,7 @@ impl ScopedBroker {
                 if !refreshed.policy_hints.allows_origin(norm) {
                     return Err(proto_err(
                         ErrorCode::Declined,
-                        format!(
-                            "Origin {norm} is not permitted by entry's keeper.origins policy."
-                        ),
+                        format!("Origin {norm} is not permitted by entry's keeper.origins policy."),
                     )
                     .into());
                 }
@@ -1955,14 +1957,13 @@ impl ScopedBroker {
         let mut mappings = Vec::with_capacity(bindings.len());
         for b in &bindings {
             let secret_bytes = self.fetch_resolved_secret(&b.resolved, secrets_out).await?;
-            let secret_str = Zeroizing::new(
-                String::from_utf8(secret_bytes.to_vec()).map_err(|_| {
+            let secret_str =
+                Zeroizing::new(String::from_utf8(secret_bytes.to_vec()).map_err(|_| {
                     proto_err(
                         ErrorCode::InvalidRequest,
                         "Proxy secret value must be valid UTF-8.",
                     )
-                })?,
-            );
+                })?);
             mappings.push(ProxySecretMapping {
                 env_var: b.env_var.clone(),
                 label: b.resolved.uri.clone(),
@@ -2339,7 +2340,9 @@ impl ScopedBroker {
         let mut file_bindings = Vec::with_capacity(resolved_files.len());
         for (idx, (var, filename, _, r)) in resolved_files.iter().enumerate() {
             let raw = self.fetch_resolved_secret(r, secrets_out).await?;
-            let fname = filename.clone().unwrap_or_else(|| format!("secret-{idx}.dat"));
+            let fname = filename
+                .clone()
+                .unwrap_or_else(|| format!("secret-{idx}.dat"));
             file_bindings.push(SecretFileBinding {
                 var_name: var.clone(),
                 filename: fname,
@@ -2672,7 +2675,9 @@ impl ScopedBroker {
             event_id,
             FinishActivity {
                 outcome: "Succeeded",
-                detail: Some(&format!("Minted single-use secretRef for consumer '{consumer_id}'")),
+                detail: Some(&format!(
+                    "Minted single-use secretRef for consumer '{consumer_id}'"
+                )),
                 ..Default::default()
             },
         );
@@ -2814,9 +2819,8 @@ impl ScopedBroker {
                     ],
                 )?;
                 let remote_path = req_nonempty_str(obj, "remote_path")?.to_owned();
-                let mode = Some(
-                    parse_next_octal_mode(opt_string_field(obj, "mode")?)?.unwrap_or(0o600),
-                );
+                let mode =
+                    Some(parse_next_octal_mode(opt_string_field(obj, "mode")?)?.unwrap_or(0o600));
                 let content_b64 = opt_string_field(obj, "content_base64")?;
                 if content_b64.is_some() && ctx.upload.is_some() {
                     return Err(proto_err(
@@ -2918,9 +2922,7 @@ impl ScopedBroker {
         if !resolved.policy_hints.allows_origin(&origin_url) {
             return Err(proto_err(
                 ErrorCode::Declined,
-                format!(
-                    "Origin {origin_url} is not permitted by entry's keeper.origins policy."
-                ),
+                format!("Origin {origin_url} is not permitted by entry's keeper.origins policy."),
             )
             .into());
         }
@@ -3007,9 +3009,7 @@ impl ScopedBroker {
         if !resolved.policy_hints.allows_origin(&origin_url) {
             return Err(proto_err(
                 ErrorCode::Declined,
-                format!(
-                    "Origin {origin_url} is not permitted by entry's keeper.origins policy."
-                ),
+                format!("Origin {origin_url} is not permitted by entry's keeper.origins policy."),
             )
             .into());
         }
@@ -3283,9 +3283,7 @@ impl ScopedBroker {
             if v.contains('\n') || v.contains('\r') {
                 for line in v.lines() {
                     let t = line.trim();
-                    if t.len() >= 4
-                        && !t.starts_with("-----BEGIN ")
-                        && !t.starts_with("-----END ")
+                    if t.len() >= 4 && !t.starts_with("-----BEGIN ") && !t.starts_with("-----END ")
                     {
                         out.push(Zeroizing::new(t.to_owned()));
                     }
@@ -3405,7 +3403,10 @@ impl ScopedBroker {
             let Some(snap) = state.workspace.sessions.get(&edit_req.vault) else {
                 return Err(proto_err(
                     ErrorCode::Unavailable,
-                    format!("Vault '{}' is locked. Unlock it in Keeper and retry.", reg.name),
+                    format!(
+                        "Vault '{}' is locked. Unlock it in Keeper and retry.",
+                        reg.name
+                    ),
                 )
                 .into());
             };
@@ -3446,11 +3447,9 @@ impl ScopedBroker {
                     .into());
                 }
                 let Some(group) = snap.groups.iter().find(|g| g.id == gid) else {
-                    return Err(proto_err(
-                        ErrorCode::InvalidRequest,
-                        "Target group not found.",
-                    )
-                    .into());
+                    return Err(
+                        proto_err(ErrorCode::InvalidRequest, "Target group not found.").into(),
+                    );
                 };
                 if group.parent.is_none() {
                     return Err(proto_err(
@@ -3626,7 +3625,10 @@ impl ScopedBroker {
     }
 
     async fn handle_next_approval_status(&self, obj: &Map<String, Value>) -> BrokerResult<Value> {
-        reject_unknown_keys(obj, &["version", "operation", "request_id", "context", "token"])?;
+        reject_unknown_keys(
+            obj,
+            &["version", "operation", "request_id", "context", "token"],
+        )?;
         self.check_not_paused()?;
         let request_id = opt_uuid_field(obj, "request_id")?.ok_or_else(|| {
             proto_err(
@@ -3682,7 +3684,10 @@ impl ScopedBroker {
     }
 
     async fn handle_next_rules_revoke(&self, obj: &Map<String, Value>) -> BrokerResult<Value> {
-        reject_unknown_keys(obj, &["version", "operation", "rule_id", "context", "token"])?;
+        reject_unknown_keys(
+            obj,
+            &["version", "operation", "rule_id", "context", "token"],
+        )?;
         self.check_not_paused()?;
         let rule_id = opt_uuid_field(obj, "rule_id")?.ok_or_else(|| {
             proto_err(
@@ -3882,11 +3887,9 @@ impl ScopedBroker {
                 agent: Some(consumer_id),
                 ..Default::default()
             })?;
-            state.activity.authorize_autonomous(
-                id,
-                "Autonomous sandbox consumer pairing",
-                true,
-            )?;
+            state
+                .activity
+                .authorize_autonomous(id, "Autonomous sandbox consumer pairing", true)?;
             id
         };
 
@@ -4083,8 +4086,7 @@ fn group_subtree_has_denied(
         }
     }
     for entry in &snap.entries {
-        if visited.contains(&entry.group)
-            && (entry.agent_denied || entry.policy_hints.agent_denied)
+        if visited.contains(&entry.group) && (entry.agent_denied || entry.policy_hints.agent_denied)
         {
             return Ok(true);
         }
@@ -4201,13 +4203,20 @@ pub(crate) fn is_tier2_autonomous_executable_allowed(raw_executable: &str) -> bo
             "/usr/local/sbin/",
             "/opt/",
         ];
-        if !UNIX_TRUSTED_ROOTS.iter().any(|root| canon_str.starts_with(root)) {
+        if !UNIX_TRUSTED_ROOTS
+            .iter()
+            .any(|root| canon_str.starts_with(root))
+        {
             return false;
         }
         let Ok(meta) = std::fs::metadata(&canonical) else {
             return false;
         };
-        if !meta.is_file() || meta.uid() != 0 || (meta.mode() & 0o022) != 0 || (meta.mode() & 0o111) == 0 {
+        if !meta.is_file()
+            || meta.uid() != 0
+            || (meta.mode() & 0o022) != 0
+            || (meta.mode() & 0o111) == 0
+        {
             return false;
         }
         let mut checked_ancestor = false;
@@ -4309,7 +4318,9 @@ fn build_resolved_entry(
     }
 }
 
-fn available_fields_for_snapshot_entry(entry: &keeper_policy::UnlockedEntrySnapshot) -> Vec<String> {
+fn available_fields_for_snapshot_entry(
+    entry: &keeper_policy::UnlockedEntrySnapshot,
+) -> Vec<String> {
     let mut fields = vec!["password".to_owned()];
     if !entry.username.is_empty() {
         fields.push("username".to_owned());
@@ -4415,9 +4426,7 @@ fn parse_var_uri_list(val: Option<&Value>, field: &str) -> BrokerResult<Vec<(Str
     .into())
 }
 
-fn parse_file_uri_list(
-    val: Option<&Value>,
-) -> BrokerResult<Vec<(String, Option<String>, String)>> {
+fn parse_file_uri_list(val: Option<&Value>) -> BrokerResult<Vec<(String, Option<String>, String)>> {
     let Some(v) = val else {
         return Ok(Vec::new());
     };

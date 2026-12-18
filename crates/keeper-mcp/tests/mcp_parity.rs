@@ -162,7 +162,8 @@ async fn initialize_ping_tools_list_and_strict_framing() {
         },
         RunnerAttribution::default(),
     )
-    .unwrap().with_legacy_tools(true);
+    .unwrap()
+    .with_legacy_tools(true);
 
     for ver in MCP_PROTOCOLS {
         let resp = runner
@@ -285,7 +286,8 @@ async fn four_level_profile_resolution_isolation_and_ephemeral_blocking() {
         },
         RunnerAttribution::default(),
     )
-    .unwrap().with_legacy_tools(true);
+    .unwrap()
+    .with_legacy_tools(true);
 
     // Level 3 notification sent before initialize/tools/call.
     let notif_none = runner
@@ -306,7 +308,8 @@ async fn four_level_profile_resolution_isolation_and_ephemeral_blocking() {
         },
         RunnerAttribution::default(),
     )
-    .unwrap().with_legacy_tools(true);
+    .unwrap()
+    .with_legacy_tools(true);
 
     // Ephemeral profile allows discover (no token) and access_status (uninitialized),
     // but blocks request_access and workflow_request with registration.
@@ -511,7 +514,8 @@ async fn four_level_profile_resolution_isolation_and_ephemeral_blocking() {
         },
         RunnerAttribution::default(),
     )
-    .unwrap().with_legacy_tools(true);
+    .unwrap()
+    .with_legacy_tools(true);
     let missing_meta = strict_runner
         .dispatch_message(json!({
             "jsonrpc": "2.0",
@@ -571,7 +575,8 @@ async fn console_view_image_content_block_and_status_mode() {
         },
         RunnerAttribution::default(),
     )
-    .unwrap().with_legacy_tools(true);
+    .unwrap()
+    .with_legacy_tools(true);
 
     // image=true pops png_base64 and appends MCP image block.
     let res_img = runner
@@ -665,7 +670,8 @@ async fn guest_wait_exponential_backoff_strict_match_and_console_wait() {
         },
         RunnerAttribution::default(),
     )
-    .unwrap().with_legacy_tools(true)
+    .unwrap()
+    .with_legacy_tools(true)
     .with_backoff(WaitBackoff {
         initial: Duration::from_millis(15),
         max: Duration::from_millis(75),
@@ -725,7 +731,8 @@ async fn guest_wait_exponential_backoff_strict_match_and_console_wait() {
         },
         RunnerAttribution::default(),
     )
-    .unwrap().with_legacy_tools(true)
+    .unwrap()
+    .with_legacy_tools(true)
     .with_backoff(WaitBackoff {
         initial: Duration::from_millis(40),
         max: Duration::from_millis(40),
@@ -1036,7 +1043,8 @@ async fn end_to_end_connect_proxy_runner_and_local_pipe_broker_with_upload() {
         },
         RunnerAttribution::default(),
     )
-    .unwrap().with_legacy_tools(true);
+    .unwrap()
+    .with_legacy_tools(true);
 
     let connect_cfg = PipeServerConfig::new(
         connect_pipe_path(TEST_OWNER_SID).unwrap(),
@@ -1174,7 +1182,8 @@ async fn runner_validates_ssh_use_password_and_provision_account_rules() {
         },
         RunnerAttribution::default(),
     )
-    .unwrap().with_legacy_tools(true);
+    .unwrap()
+    .with_legacy_tools(true);
 
     // Reject cross-OS / disallowed command paths and accept platform-valid system curl path.
     #[cfg(windows)]
@@ -1348,7 +1357,8 @@ async fn remaining_tools_dispatch_and_error_formatting_and_proxy_line_limit() {
         },
         RunnerAttribution::default(),
     )
-    .unwrap().with_legacy_tools(true);
+    .unwrap()
+    .with_legacy_tools(true);
 
     let tool_calls = vec![
         json!({"name": "extend_access", "arguments": {"days": 7, "extension_id": uuid_v4_str(1)}}),
@@ -1446,7 +1456,8 @@ async fn remaining_tools_dispatch_and_error_formatting_and_proxy_line_limit() {
         },
         RunnerAttribution::default(),
     )
-    .unwrap().with_legacy_tools(true);
+    .unwrap()
+    .with_legacy_tools(true);
     let declined = err_runner
         .call_tool(&json!({"name": "list_vaults", "arguments": {}}))
         .await;
@@ -1648,7 +1659,8 @@ async fn connect_proxy_and_runner_exit_cleanly_on_stdin_eof_without_half_close()
         },
         RunnerAttribution::default(),
     )
-    .unwrap().with_legacy_tools(true);
+    .unwrap()
+    .with_legacy_tools(true);
 
     let (client_end, server_end) = tokio::io::duplex(64 * 1024);
     let runner_handle = tokio::spawn(async move {

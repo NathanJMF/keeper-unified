@@ -37,9 +37,7 @@ use zeroize::Zeroizing;
 use crate::error::BrokerError;
 use crate::scoped::ScopedBroker;
 use crate::secret_ref::SecretRefError;
-use crate::util::{
-    encode_base64, reject_unknown_keys, req_nonempty_str, scrub_detail, uuid_str,
-};
+use crate::util::{encode_base64, reject_unknown_keys, req_nonempty_str, scrub_detail, uuid_str};
 
 /// Filename for persisted paired consumers inside `<data_dir>`.
 pub const CONSUMERS_FILE_NAME: &str = "consumers.json";
@@ -404,16 +402,14 @@ impl ConsumerStore {
         rand::rngs::OsRng.fill_bytes(&mut raw);
         let secret = Zeroizing::new(hex::encode(raw));
         raw.fill(0);
-        let (summary, rollback) = self.register_consumer_inner(
-            consumer_id,
-            secret.as_str(),
-            allowed_exe_path,
-            scope,
-            false,
-        ).map_err(|e| match e {
-            AutonomousPairError::Store(err) => err,
-            AutonomousPairError::ScopeConflict(msg) => ConsumerStoreError::InvalidConsumerId(msg),
-        })?;
+        let (summary, rollback) = self
+            .register_consumer_inner(consumer_id, secret.as_str(), allowed_exe_path, scope, false)
+            .map_err(|e| match e {
+                AutonomousPairError::Store(err) => err,
+                AutonomousPairError::ScopeConflict(msg) => {
+                    ConsumerStoreError::InvalidConsumerId(msg)
+                }
+            })?;
         Ok((summary, secret, rollback))
     }
 
@@ -501,8 +497,8 @@ impl ConsumerStore {
                 ),
             ));
         }
-        let canonical_exe =
-            validate_and_canonicalize_exe_path(allowed_exe_path).map_err(AutonomousPairError::Store)?;
+        let canonical_exe = validate_and_canonicalize_exe_path(allowed_exe_path)
+            .map_err(AutonomousPairError::Store)?;
         let digest: [u8; 32] = Sha256::digest(consumer_secret.as_bytes()).into();
         let created_at = now_unix_secs() as i64;
 
@@ -658,8 +654,7 @@ impl ConsumerStore {
             version: 1,
             consumers,
         };
-        write_private_json(path, &payload)
-            .map_err(|e| ConsumerStoreError::Storage(e.to_string()))
+        write_private_json(path, &payload).map_err(|e| ConsumerStoreError::Storage(e.to_string()))
     }
 }
 
@@ -814,7 +809,8 @@ fn validate_pairable_autonomous_exe_windows(stripped: &str) -> Result<String, Co
     let bytes = normalized_slashes.as_bytes();
     if bytes.len() < 4 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
         return Err(ConsumerStoreError::InvalidExePath(
-            "allowed_exe_path must be an absolute local Windows drive path (e.g. C:\\...)".to_owned(),
+            "allowed_exe_path must be an absolute local Windows drive path (e.g. C:\\...)"
+                .to_owned(),
         ));
     }
 
@@ -990,8 +986,7 @@ fn validate_pairable_autonomous_exe_windows(stripped: &str) -> Result<String, Co
             format!(r"{}\Programs", local_app_data.trim_end_matches(['\\', '/'])),
         );
         local_roots.iter().any(|programs_root| {
-            windows_relative_under(canon_str, programs_root)
-                .is_some_and(|rel| rel.contains('\\'))
+            windows_relative_under(canon_str, programs_root).is_some_and(|rel| rel.contains('\\'))
         })
     } else {
         false
@@ -1340,7 +1335,9 @@ pub fn format_whatwg_origin(origin: &str) -> String {
     trimmed.to_owned()
 }
 
-fn extract_consumer_operation<'a>(obj: &'a Map<String, Value>) -> Result<&'a str, ConsumerWireError> {
+fn extract_consumer_operation<'a>(
+    obj: &'a Map<String, Value>,
+) -> Result<&'a str, ConsumerWireError> {
     let parse_field = |key: &str| -> Result<Option<&'a str>, ConsumerWireError> {
         let Some(val) = obj.get(key) else {
             return Ok(None);
@@ -1504,8 +1501,7 @@ impl ScopedBroker {
 
         let raw_origin = req_nonempty_str(obj, "origin").map_err(|e| {
             ConsumerWireError::invalid_request(
-                e.detail
-                    .unwrap_or_else(|| "origin is required.".to_owned()),
+                e.detail.unwrap_or_else(|| "origin is required.".to_owned()),
             )
         })?;
         let secret_ref = req_nonempty_str(obj, "secret_ref").map_err(|e| {
@@ -1619,9 +1615,7 @@ impl ScopedBroker {
                 entry_title: entry_title.as_deref(),
                 ..Default::default()
             })?;
-            state
-                .activity
-                .authorize(event_id, "Paired consumer pipe")?;
+            state.activity.authorize(event_id, "Paired consumer pipe")?;
             let detail = format!(
                 "Redeemed single-use secretRef for paired consumer '{}' (pid={})",
                 redeemed.consumer_id, peer.pid
@@ -1702,10 +1696,7 @@ mod tests {
             format_whatwg_origin("https://api.example.com:8443/"),
             "https://api.example.com:8443"
         );
-        assert_eq!(
-            format_whatwg_origin("https://[::1]:443/"),
-            "https://[::1]"
-        );
+        assert_eq!(format_whatwg_origin("https://[::1]:443/"), "https://[::1]");
         assert_eq!(
             format_whatwg_origin("https://[2001:db8::443]/"),
             "https://[2001:db8::443]"
@@ -1726,10 +1717,7 @@ mod tests {
             format_whatwg_origin("http://127.0.0.1:80"),
             "http://127.0.0.1"
         );
-        assert_eq!(
-            format_whatwg_origin("http://[::1]:80/"),
-            "http://[::1]"
-        );
+        assert_eq!(format_whatwg_origin("http://[::1]:80/"), "http://[::1]");
         assert_eq!(
             format_whatwg_origin("http://localhost:3000/"),
             "http://localhost:3000"
@@ -1889,10 +1877,9 @@ mod tests {
             )
             .is_err());
             // System32 binary rejected even if non-blocked.
-            assert!(validate_pairable_autonomous_exe_path(
-                r"C:\Windows\System32\where.exe"
-            )
-            .is_err());
+            assert!(
+                validate_pairable_autonomous_exe_path(r"C:\Windows\System32\where.exe").is_err()
+            );
             // Blocked LOLBin under Program Files rejected with BlockedExecutable.
             if Path::new(r"C:\Program Files\dotnet\dotnet.exe").is_file() {
                 assert!(matches!(

@@ -349,9 +349,7 @@ impl DiscoveryCatalog {
                 let denied = denied_group_ids(&snapshot_data.groups);
                 if !denied.is_empty() {
                     snapshot_data.groups.retain(|g| !denied.contains(&g.id));
-                    snapshot_data
-                        .entries
-                        .retain(|e| !denied.contains(&e.group));
+                    snapshot_data.entries.retain(|e| !denied.contains(&e.group));
                 }
             }
 

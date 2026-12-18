@@ -126,9 +126,7 @@ pub fn create_ephemeral_secret_dir() -> Result<PathBuf> {
     } else {
         let shm = Path::new("/dev/shm");
         let shm_meta = fs::symlink_metadata(shm).map_err(|err| {
-            SandboxError::InvalidPath(format!(
-                "RAM-backed fallback /dev/shm unavailable: {err}"
-            ))
+            SandboxError::InvalidPath(format!("RAM-backed fallback /dev/shm unavailable: {err}"))
         })?;
         if shm_meta.file_type().is_symlink() || !shm_meta.is_dir() || !is_tmpfs(shm) {
             return Err(SandboxError::InvalidPath(

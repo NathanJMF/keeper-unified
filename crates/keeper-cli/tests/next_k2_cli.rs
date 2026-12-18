@@ -46,10 +46,18 @@ impl CliTransport for MockNextTransport {
                         ]
                     }),
                     "next_resolve_check" => json!({"ok": true, "uri": req["uri"]}),
-                    "next_http_request" => json!({"status": 200, "headers": {}, "body": "ok", "redacted_matches": 0}),
-                    "next_proxy_run" => json!({"exit_code": 0, "stdout": "ok", "stderr": "", "redacted_matches": 0, "exfil_blocked_count": 0, "exfil_events": [], "timed_out": false}),
-                    "next_run_command" => json!({"exit_code": 0, "stdout": "ok", "stderr": "", "redacted_matches": 0, "timed_out": false}),
-                    "next_mint_secret_ref" => json!({"secret_ref": "kpref_deadbeef", "consumer_id": req["consumer_id"], "origin": req["origin"], "ttl_secs": 300}),
+                    "next_http_request" => {
+                        json!({"status": 200, "headers": {}, "body": "ok", "redacted_matches": 0})
+                    }
+                    "next_proxy_run" => {
+                        json!({"exit_code": 0, "stdout": "ok", "stderr": "", "redacted_matches": 0, "exfil_blocked_count": 0, "exfil_events": [], "timed_out": false})
+                    }
+                    "next_run_command" => {
+                        json!({"exit_code": 0, "stdout": "ok", "stderr": "", "redacted_matches": 0, "timed_out": false})
+                    }
+                    "next_mint_secret_ref" => {
+                        json!({"secret_ref": "kpref_deadbeef", "consumer_id": req["consumer_id"], "origin": req["origin"], "ttl_secs": 300})
+                    }
                     "next_pair_consumer" => json!({
                         "consumer_id": req["consumer_id"],
                         "consumer_secret": "kpc_cli_secret_value_1234567890",
@@ -369,9 +377,9 @@ impl CliTransport for MockDoctorStatusTransport {
                 let op = req["operation"].as_str().unwrap_or("");
                 let resp = match op {
                     "next_doctor_status" => doctor_resp,
-                    "next_search" => fallback_resp.unwrap_or_else(|| {
-                        json!({"error": "invalid_request", "detail": "unexpected fallback"})
-                    }),
+                    "next_search" => fallback_resp.unwrap_or_else(
+                        || json!({"error": "invalid_request", "detail": "unexpected fallback"}),
+                    ),
                     _ => json!({"error": "invalid_request", "detail": "unexpected op"}),
                 };
                 let mut bytes = serde_json::to_vec(&resp).unwrap();
@@ -517,9 +525,7 @@ async fn doctor_parses_next_doctor_status_unpaused_with_autonomous_and_startup_t
     assert!(text.contains(
         "- smb-sandbox (22222222-2222-4222-8222-222222222222) [locked, auto-unlock, AUTONOMOUS, startup=retrying]"
     ));
-    assert!(text.contains(
-        "- personal (33333333-3333-4333-8333-333333333333) [locked, manual]"
-    ));
+    assert!(text.contains("- personal (33333333-3333-4333-8333-333333333333) [locked, manual]"));
     assert!(text.contains(
         "- broken-vault (44444444-4444-4444-8444-444444444444) [locked, auto-unlock, startup=failed]"
     ));
@@ -648,7 +654,8 @@ async fn doctor_surfaces_headless_mode_and_unlocked_session_state() {
     assert_eq!(code2, 0);
     let text = String::from_utf8(stdout_txt).unwrap();
     assert!(text.contains("Broker mode:       headless daemon"));
-    assert!(text.contains("Session lock:      Unlocked (headless daemon; desktop session lock disabled)"));
+    assert!(text
+        .contains("Session lock:      Unlocked (headless daemon; desktop session lock disabled)"));
     assert!(!text.contains("15m idle auto-lock enforced"));
 }
 

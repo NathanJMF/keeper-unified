@@ -15,6 +15,7 @@ use keeper_core::usage::{
     CredentialUse, EditOperation, EditRequest, HttpMethod, HttpsAuth, PasswordSource,
     UsageDescriptor,
 };
+use keeper_platform::appcontainer::{CommandSandboxSpec, NetworkTransportSpec};
 use keeper_policy::{
     now_unix_secs, ActionType, ActivityStore, Approval, ApprovalOutcome, ApprovalQueue,
     Attribution, AutoApprovalTarget, BeginActivity, ChangeMode, Choice, ClaimOutcome, EditPolicy,
@@ -29,7 +30,6 @@ use keeper_transports::contract::{
 use keeper_vault::{
     EditCommitOutcome, OwnerSnapshot, SecretPayload, SecretPurpose, SecretText, VaultEditSpec,
 };
-use keeper_platform::appcontainer::{CommandSandboxSpec, NetworkTransportSpec};
 use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -309,9 +309,15 @@ impl ScopedBroker {
     ) -> Self {
         let (change_tx, _) = watch::channel(0u64);
         let rules_path = workspace.directory.join("rules.json");
-        let rules = keeper_policy::RuleStore::open(&rules_path)
-            .unwrap_or_else(|_| keeper_policy::RuleStore::open(std::env::temp_dir().join(format!("keeper-rules-{}.json", Uuid::new_v4()))).expect("fallback rule store"));
-        let consumers_path = workspace.directory.join(crate::consumers::CONSUMERS_FILE_NAME);
+        let rules = keeper_policy::RuleStore::open(&rules_path).unwrap_or_else(|_| {
+            keeper_policy::RuleStore::open(
+                std::env::temp_dir().join(format!("keeper-rules-{}.json", Uuid::new_v4())),
+            )
+            .expect("fallback rule store")
+        });
+        let consumers_path = workspace
+            .directory
+            .join(crate::consumers::CONSUMERS_FILE_NAME);
         let consumer_store = match crate::consumers::ConsumerStore::open(&consumers_path) {
             Ok(store) => store,
             Err(err) => {
@@ -448,22 +454,18 @@ impl ScopedBroker {
         let removed_store = self.inner.consumer_store.revoke_consumer(trimmed)?;
         let removed_mem = self.inner.consumers.remove_consumer(trimmed);
         let purged_refs = self.inner.secret_refs.purge_consumer(trimmed);
-        let (disabled_rules, removed_grants) = match self
-            .inner
-            .rules
-            .lock()
-            .revoke_consumer_rules(trimmed)
-        {
-            Ok(counts) => counts,
-            Err(err) => {
-                tracing::warn!(
-                    consumer_id = trimmed,
-                    error = %err,
-                    "Failed persisting disabled Tier3Ref rules during consumer revocation"
-                );
-                (0, 0)
-            }
-        };
+        let (disabled_rules, removed_grants) =
+            match self.inner.rules.lock().revoke_consumer_rules(trimmed) {
+                Ok(counts) => counts,
+                Err(err) => {
+                    tracing::warn!(
+                        consumer_id = trimmed,
+                        error = %err,
+                        "Failed persisting disabled Tier3Ref rules during consumer revocation"
+                    );
+                    (0, 0)
+                }
+            };
         let removed = removed_store || removed_mem;
         if removed || purged_refs > 0 || disabled_rules > 0 || removed_grants > 0 {
             self.notify_state_changed();
@@ -484,21 +486,17 @@ impl ScopedBroker {
             return Err(proto_err(ErrorCode::Unavailable, "Vault is locked.").into());
         };
         let Some(entry) = session.entries.iter().find(|e| e.id == entry_id) else {
-            return Err(proto_err(
-                ErrorCode::Ineligible,
-                "Entry is unavailable in this vault.",
-            )
-            .into());
+            return Err(
+                proto_err(ErrorCode::Ineligible, "Entry is unavailable in this vault.").into(),
+            );
         };
         if entry.agent_denied
             || entry.policy_hints.agent_denied
             || !session.discovery_entries.iter().any(|d| d.id == entry_id)
         {
-            return Err(proto_err(
-                ErrorCode::Ineligible,
-                "Entry is denied for agent access.",
-            )
-            .into());
+            return Err(
+                proto_err(ErrorCode::Ineligible, "Entry is denied for agent access.").into(),
+            );
         }
         if entry.policy_hints.has_malformed_origins() {
             return Err(proto_err(
@@ -520,9 +518,7 @@ impl ScopedBroker {
                 if !entry.policy_hints.allows_origin(&norm) {
                     return Err(proto_err(
                         ErrorCode::Declined,
-                        format!(
-                            "Origin {norm} is not permitted by entry's keeper.origins policy."
-                        ),
+                        format!("Origin {norm} is not permitted by entry's keeper.origins policy."),
                     )
                     .into());
                 }
@@ -2166,7 +2162,7 @@ impl ScopedBroker {
                                 &[Scheme::Https, Scheme::Tcp],
                             )
                             .map(|d| d.url())
-                            .map_err(|e| BrokerError::Origin(e))
+                            .map_err(BrokerError::Origin)
                         })
                         .unwrap_or_else(|_| binding.action.url.clone()),
                 )
@@ -2955,7 +2951,10 @@ impl ScopedBroker {
                         } else {
                             false
                         };
-                        (base_review || (is_write_results && !auto_approved_write), false)
+                        (
+                            base_review || (is_write_results && !auto_approved_write),
+                            false,
+                        )
                     }
                 }
             };
