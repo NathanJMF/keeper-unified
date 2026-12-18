@@ -1,0 +1,147 @@
+# Maintainer: Keeper Maintainers <keeper@localhost>
+pkgname=keeper
+pkgver=0.3.6
+pkgrel=1
+pkgdesc="Cross-platform KeePass credential broker, slim MCP server, and Tauri v2 vault workspace"
+arch=('x86_64')
+url="https://github.com/NathanJMF/keeper-unified"
+license=('MIT')
+depends=(
+  'webkit2gtk-4.1'
+  'gtk3'
+  'librsvg'
+  'libayatana-appindicator'
+  'acl'
+  'systemd-libs'
+)
+optdepends=(
+  'gnome-keyring: Secret Service keyring'
+  'kwallet: KDE Secret Service keyring'
+  'oo7-daemon: pure-Rust Secret Service'
+  'bubblewrap: optional command sandbox'
+  'xdg-desktop-portal: native file picker'
+  'xdg-desktop-portal-gtk: GTK native file picker backend'
+  'zenity: fallback file picker dialog'
+)
+makedepends=(
+  'rust'
+  'cargo'
+  'nodejs'
+  'npm'
+  'pkgconf'
+)
+install=keeper.install
+options=('!lto' '!debug')
+
+if [[ -n "${KEEPER_LOCAL_SRC:-}" ]]; then
+  KEEPER_LOCAL_SRC="$(cd "${KEEPER_LOCAL_SRC}" && pwd)"
+  source=()
+  sha256sums=()
+else
+  source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/v${pkgver}.tar.gz")
+  sha256sums=('SKIP')
+fi
+
+_keeper_src_dir() {
+  if [[ -n "${KEEPER_LOCAL_SRC:-}" ]]; then
+    printf '%s\n' "${KEEPER_LOCAL_SRC}"
+  elif [[ -d "${srcdir}/${pkgname}-${pkgver}" ]]; then
+    printf '%s\n' "${srcdir}/${pkgname}-${pkgver}"
+  else
+    printf '%s\n' "${srcdir}/${pkgname}"
+  fi
+}
+
+build() {
+  local src_dir
+  src_dir="$(_keeper_src_dir)"
+
+  if [[ "${KEEPER_SKIP_UI:-0}" != "1" ]]; then
+    pushd "${src_dir}/crates/keeper-ui/ui" >/dev/null
+    npm ci
+    npm run build
+    popd >/dev/null
+  fi
+
+  if [[ ! -f "${src_dir}/crates/keeper-ui/ui/dist/index.html" ]]; then
+    echo "Error: UI dist/index.html missing under ${src_dir}/crates/keeper-ui/ui/dist" >&2
+    return 1
+  fi
+
+  # Build the 8 Linux workspace binaries into srcdir target to keep local checkouts clean
+  pushd "${src_dir}" >/dev/null
+  CARGO_TARGET_DIR="${srcdir}/target" cargo build --locked --release \
+    -p keeper-mcp --bin keeper-connect --bin keeper-runner \
+    -p keeper-cli --bin keeper-agent --bin keepassxc-agent \
+    -p keeper-vault --bin keeper-vault-worker \
+    -p keeper-transports --bin keeper-html-worker \
+    -p keeper-platform --bin keeper-prompt \
+    -p keeper-ui --bin keeper-daemon
+  popd >/dev/null
+
+  # Build Tauri v2 desktop binary
+  pushd "${src_dir}/crates/keeper-ui/src-tauri" >/dev/null
+  if cargo tauri --version >/dev/null 2>&1; then
+    CARGO_TARGET_DIR="${srcdir}/tauri-target" cargo tauri build --no-bundle --config '{"build":{"beforeBuildCommand":""}}' -- --locked
+  else
+    CARGO_TARGET_DIR="${srcdir}/tauri-target" cargo build --locked --release --features custom-protocol
+  fi
+  popd >/dev/null
+}
+
+package() {
+  local src_dir desktop_bin
+  src_dir="$(_keeper_src_dir)"
+
+  desktop_bin=""
+  for candidate in \
+    "${srcdir}/tauri-target/release/keeper" \
+    "${srcdir}/tauri-target/release/keeper-desktop" \
+    "${srcdir}/tauri-target/release/Keeper"; do
+    if [[ -x "${candidate}" ]]; then
+      desktop_bin="${candidate}"
+      break
+    fi
+  done
+
+  if [[ -z "${desktop_bin}" ]]; then
+    echo "Error: Tauri desktop binary not found under ${srcdir}/tauri-target/release" >&2
+    return 1
+  fi
+
+  # User-facing binaries in /usr/bin
+  install -Dm755 "${desktop_bin}" "${pkgdir}/usr/bin/keeper"
+  install -Dm755 "${srcdir}/target/release/keeper-daemon" "${pkgdir}/usr/bin/keeper-daemon"
+  install -Dm755 "${srcdir}/target/release/keeper-connect" "${pkgdir}/usr/bin/keeper-connect"
+  install -Dm755 "${srcdir}/target/release/keeper-agent" "${pkgdir}/usr/bin/keeper-agent"
+  install -Dm755 "${srcdir}/target/release/keepassxc-agent" "${pkgdir}/usr/bin/keepassxc-agent"
+
+  # Helper/worker binaries in /usr/lib/keeper (Arch FHS convention)
+  install -Dm755 "${srcdir}/target/release/keeper-vault-worker" "${pkgdir}/usr/lib/keeper/keeper-vault-worker"
+  install -Dm755 "${srcdir}/target/release/keeper-html-worker" "${pkgdir}/usr/lib/keeper/keeper-html-worker"
+  install -Dm755 "${srcdir}/target/release/keeper-prompt" "${pkgdir}/usr/lib/keeper/keeper-prompt"
+  install -Dm755 "${srcdir}/target/release/keeper-runner" "${pkgdir}/usr/lib/keeper/keeper-runner"
+
+  # Agent skill, desktop entry, systemd user units, and icons
+  install -Dm644 "${src_dir}/skills/keeper/SKILL.md" \
+    "${pkgdir}/usr/share/keeper/skills/SKILL.md"
+  install -Dm644 "${src_dir}/packaging/deb/io.github.keepassxcagentaccess.Keeper.desktop" \
+    "${pkgdir}/usr/share/applications/io.github.keepassxcagentaccess.Keeper.desktop"
+  install -Dm644 "${src_dir}/packaging/deb/keeper.service" \
+    "${pkgdir}/usr/lib/systemd/user/keeper.service"
+  install -Dm644 "${src_dir}/packaging/deb/keeper-daemon.service" \
+    "${pkgdir}/usr/lib/systemd/user/keeper-daemon.service"
+
+  if [[ -f "${src_dir}/crates/keeper-ui/src-tauri/icons/128x128.png" ]]; then
+    install -Dm644 "${src_dir}/crates/keeper-ui/src-tauri/icons/128x128.png" \
+      "${pkgdir}/usr/share/icons/hicolor/128x128/apps/io.github.keepassxcagentaccess.Keeper.png"
+  fi
+  if [[ -f "${src_dir}/crates/keeper-ui/src-tauri/icons/32x32.png" ]]; then
+    install -Dm644 "${src_dir}/crates/keeper-ui/src-tauri/icons/32x32.png" \
+      "${pkgdir}/usr/share/icons/hicolor/32x32/apps/io.github.keepassxcagentaccess.Keeper.png"
+  fi
+  if [[ -f "${src_dir}/crates/keeper-ui/src-tauri/icons/icon.png" ]]; then
+    install -Dm644 "${src_dir}/crates/keeper-ui/src-tauri/icons/icon.png" \
+      "${pkgdir}/usr/share/icons/hicolor/256x256/apps/io.github.keepassxcagentaccess.Keeper.png"
+  fi
+}

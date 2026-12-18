@@ -1,0 +1,16 @@
+[Unit]
+Description=Keeper Headless Credential Broker Daemon
+Documentation=https://github.com/NathanJMF/keeper-unified
+After=dbus.service gnome-keyring-daemon.service
+Conflicts=keeper.service
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/keeper-daemon
+KillMode=mixed
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

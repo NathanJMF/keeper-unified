@@ -1,0 +1,93 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/keeper-core",
+    "crates/keeper-vault",
+    "crates/keeper-policy",
+    "crates/keeper-transports",
+    "crates/keeper-platform",
+    "crates/keeper-broker",
+    "crates/keeper-mcp",
+    "crates/keeper-cli",
+    "crates/keeper-ui",
+]
+exclude = [
+    "crates/keeper-ui/src-tauri",
+]
+
+[workspace.package]
+version = "0.3.6"
+edition = "2021"
+repository = "https://github.com/NathanJMF/keeper-unified"
+
+[workspace.lints.rust]
+unused_extern_crates = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+# Internal workspace crates
+keeper-core = { path = "crates/keeper-core" }
+keeper-vault = { path = "crates/keeper-vault" }
+keeper-policy = { path = "crates/keeper-policy" }
+keeper-transports = { path = "crates/keeper-transports" }
+keeper-platform = { path = "crates/keeper-platform" }
+keeper-broker = { path = "crates/keeper-broker" }
+
+# Async & concurrency
+tokio = { version = "1", features = ["full"] }
+async-trait = "0.1"
+parking_lot = "0.12"
+
+# Serialization & error handling
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+
+# Security, crypto & vault
+zeroize = { version = "1", features = ["derive"] }
+subtle = "2"
+sha2 = "0.10"
+sha1 = "0.10"
+hmac = "0.12"
+argon2 = "0.5"
+rand = "0.8"
+keepass = "0.8"
+
+# Identifiers, encoding & parsing
+uuid = { version = "1", features = ["v4", "v5", "serde"] }
+hex = "0.4"
+base64 = "0.22"
+data-encoding = "2"
+regex = "1"
+aho-corasick = "1"
+url = "2"
+chrono = { version = "0.4", features = ["serde"] }
+
+# Storage, CLI & diagnostics
+rusqlite = { version = "0.32", features = ["bundled"] }
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tempfile = "3"
+
+# Transports (pure-Rust / ring TLS, HTTP/2, SSH/SFTP, VNC/RFB, HTML5 DOM)
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pki-types = "1"
+rustls-native-certs = "0.8"
+webpki-roots = "0.26"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "http2", "tokio"] }
+http = "1"
+http-body-util = "0.1"
+flate2 = "1"
+russh = { version = "0.49", default-features = false, features = ["flate2"] }
+russh-sftp = "2"
+ssh-key = { version = "0.6", features = ["ed25519", "rsa", "ecdsa", "encryption", "rand_core"] }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake"] }
+des = "0.8"
+png = "0.17"
+scraper = "0.22"
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }

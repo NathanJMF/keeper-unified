@@ -1,0 +1,136 @@
+name: Keeper CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-linux:
+    name: Rust Workspace & Packaging Lint (Ubuntu 26.04)
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout repository
+        uses: https://code.forgejo.org/actions/checkout@v4
+
+      - name: Verify zero aws-lc crates in Cargo.lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -Eq 'name = "aws-lc(-rs|-sys|-fips-sys)?"' Cargo.lock; then
+            echo "ERROR: aws-lc crate detected in Cargo.lock! Keeper pins TLS to ring only." >&2
+            grep -nE 'name = "aws-lc' Cargo.lock >&2
+            exit 1
+          fi
+          echo "OK: Cargo.lock contains zero aws-lc crates."
+
+      - name: Check Rust workspace (all targets)
+        shell: bash
+        run: cargo check --workspace --all-targets --locked
+
+      - name: Run Rust workspace tests
+        shell: bash
+        run: cargo test --workspace --locked
+
+      - name: Validate Linux packaging scripts and LF line endings
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n scripts/build-linux-deb.sh
+          bash -n scripts/build-arch-pkg.sh
+          bash -n packaging/arch/PKGBUILD
+          bash -n packaging/arch/keeper.install
+          for f in \
+            scripts/build-linux-deb.sh \
+            scripts/build-arch-pkg.sh \
+            packaging/deb/keeper.service \
+            packaging/deb/keeper-daemon.service \
+            packaging/deb/io.github.keepassxcagentaccess.Keeper.desktop \
+            packaging/arch/PKGBUILD \
+            packaging/arch/keeper.install; do
+            if grep -q $'\r' "$f"; then
+              echo "ERROR: CRLF detected in $f (must be LF)" >&2
+              exit 1
+            fi
+          done
+          if find packaging scripts -name 'bwrap' -o -path '*/apparmor.d/*' | grep -q .; then
+            echo "ERROR: Forbidden AppArmor bwrap file found in packaging/ or scripts/" >&2
+            exit 1
+          fi
+          echo "OK: Packaging scripts and LF line endings verified."
+
+  rust-windows:
+    name: Rust Workspace & PowerShell Syntax (Windows 11)
+    runs-on: windows-x64
+    steps:
+      - name: Checkout repository
+        uses: https://code.forgejo.org/actions/checkout@v4
+
+      - name: Verify zero aws-lc crates in Cargo.lock
+        shell: pwsh
+        run: |
+          $hits = Select-String -Path Cargo.lock -Pattern 'name = "aws-lc(-rs|-sys|-fips-sys)?"'
+          if ($hits) {
+            Write-Error "aws-lc crate detected in Cargo.lock! Keeper pins TLS to ring only."
+            $hits | ForEach-Object { Write-Host $_.Line }
+            exit 1
+          }
+          Write-Host "OK: Cargo.lock contains zero aws-lc crates."
+
+      - name: Check Rust workspace (all targets)
+        shell: pwsh
+        run: cargo check --workspace --all-targets --locked
+
+      - name: Run Rust workspace tests
+        shell: pwsh
+        run: cargo test --workspace --locked
+
+      - name: Validate PowerShell build script syntax
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path scripts/build-windows.ps1).Path,
+            [ref]$tokens,
+            [ref]$errors
+          )
+          if ($errors -and $errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.Message }
+            exit 1
+          }
+          Write-Host "OK: scripts/build-windows.ps1 parsed cleanly."
+
+  ui-frontend:
+    name: Desktop UI Frontend (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, windows-x64]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: crates/keeper-ui/ui
+    steps:
+      - name: Checkout repository
+        uses: https://code.forgejo.org/actions/checkout@v4
+
+      - name: Install UI dependencies
+        run: npm ci
+
+      - name: Lint TypeScript/React
+        run: npm run lint
+
+      - name: Run Vitest unit tests
+        run: npm test
+
+      - name: Type-check and build Vite bundle
+        run: npm run build

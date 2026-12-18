@@ -1,0 +1,23 @@
+post_install() {
+  cat <<'EOF'
+==> Keeper installed.
+==> Optional: enable the user desktop service:
+      systemctl --user enable --now keeper.service
+==> Optional: for headless servers without a desktop session, enable the headless daemon:
+      systemctl --user enable --now keeper-daemon.service
+==> Run diagnostics and print copy-ready MCP config:
+      keeper-agent doctor
+==> For Secret Service keyring integration, ensure gnome-keyring, kwallet,
+    or oo7-daemon is running in your desktop session.
+EOF
+}
+
+post_upgrade() {
+  cat <<'EOF'
+==> Keeper upgraded.
+==> If you run Keeper via systemd user service, restart it with:
+      systemctl --user restart keeper.service
+    or, for headless servers:
+      systemctl --user restart keeper-daemon.service
+EOF
+}

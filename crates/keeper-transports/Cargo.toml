@@ -1,0 +1,52 @@
+[package]
+name = "keeper-transports"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+
+[dependencies]
+keeper-core.workspace = true
+keeper-platform.workspace = true
+
+async-trait.workspace = true
+base64.workspace = true
+chrono.workspace = true
+des.workspace = true
+flate2.workspace = true
+hex.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+parking_lot.workspace = true
+png.workspace = true
+rand.workspace = true
+rcgen.workspace = true
+regex.workspace = true
+russh.workspace = true
+russh-sftp.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+rustls-pki-types.workspace = true
+scraper.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+ssh-key.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+webpki-roots.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

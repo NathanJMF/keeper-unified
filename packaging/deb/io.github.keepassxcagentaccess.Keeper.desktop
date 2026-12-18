@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Keeper
+GenericName=KeePass Credential Broker
+Comment=Cross-platform KeePass vault workspace and zero-knowledge agent credential broker
+Exec=/usr/bin/keeper
+Icon=io.github.keepassxcagentaccess.Keeper
+Terminal=false
+Categories=Utility;Security;
+Keywords=keepass;kdbx;password;secrets;mcp;broker;
+StartupWMClass=keeper
+StartupNotify=true

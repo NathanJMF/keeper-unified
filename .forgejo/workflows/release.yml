@@ -1,0 +1,152 @@
+name: Keeper Multi-OS Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.2.3); defaults to Cargo.toml workspace version"
+        required: false
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: Build Windows x64 (MSI + Zip)
+    runs-on: windows-x64
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: https://code.forgejo.org/actions/checkout@v4
+
+      - name: Resolve and validate release version
+        id: meta
+        shell: pwsh
+        run: |
+          $cargoToml = Get-Content -Raw Cargo.toml
+          if ($cargoToml -notmatch '(?ms)\[workspace\.package\].*?^version\s*=\s*"(\d+\.\d+\.\d+(?:-[^"]+)?)"') {
+            throw "Could not parse [workspace.package] version from Cargo.toml"
+          }
+          $crateVersion = $Matches[1]
+          $tag = if ("${{ github.event_name }}" -eq "push") {
+            "${{ github.ref_name }}"
+          } elseif ("${{ inputs.tag }}".Trim()) {
+            "${{ inputs.tag }}".Trim()
+          } else {
+            "v$crateVersion"
+          }
+          $tagVersion = $tag.TrimStart('v')
+          if ($tagVersion -ne $crateVersion) {
+            throw "Release tag '$tag' does not match Cargo.toml workspace version '$crateVersion'."
+          }
+          "version=$crateVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Build Windows Release MSI and portable Zip
+        shell: pwsh
+        run: |
+          & .\scripts\build-windows.ps1 `
+            -Configuration Release `
+            -PackageWix `
+            -PackageZip
+
+      - name: Upload Windows release artifacts
+        uses: https://code.forgejo.org/forgejo/upload-artifact@v4
+        with:
+          name: keeper-windows-x64
+          path: |
+            target/packages/Keeper-*-windows-x64.msi
+            target/packages/Keeper-*-windows-x64.zip
+          if-no-files-found: error
+
+  build-ubuntu:
+    name: Build Ubuntu 26.04 LTS (.deb)
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout repository
+        uses: https://code.forgejo.org/actions/checkout@v4
+
+      - name: Build Ubuntu .deb package
+        shell: bash
+        run: bash ./scripts/build-linux-deb.sh
+
+      - name: Upload Ubuntu .deb artifact
+        uses: https://code.forgejo.org/forgejo/upload-artifact@v4
+        with:
+          name: keeper-ubuntu-26.04
+          path: target/packages/keeper_*_amd64.deb
+          if-no-files-found: error
+
+  build-arch:
+    name: Build Arch Linux (.pkg.tar.zst)
+    runs-on: archlinux
+    steps:
+      - name: Checkout repository
+        uses: https://code.forgejo.org/actions/checkout@v4
+
+      - name: Build Arch Linux package
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$(id -u)" -eq 0 ]]; then
+            id -u builder >/dev/null 2>&1 || useradd -m builder
+            chown -R builder:builder .
+            runuser -u builder -- bash ./scripts/build-arch-pkg.sh
+          else
+            bash ./scripts/build-arch-pkg.sh
+          fi
+
+      - name: Upload Arch Linux package artifact
+        uses: https://code.forgejo.org/forgejo/upload-artifact@v4
+        with:
+          name: keeper-archlinux
+          path: target/packages/keeper-*-x86_64.pkg.tar.zst
+          if-no-files-found: error
+
+  publish-release:
+    name: Aggregate SHA256SUMS & Publish Forgejo Release
+    needs: [build-windows, build-ubuntu, build-arch]
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Download all OS release artifacts
+        uses: https://code.forgejo.org/forgejo/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          ls -lh
+          LC_ALL=C sha256sum \
+            Keeper-*-windows-x64.msi \
+            Keeper-*-windows-x64.zip \
+            keeper_*_amd64.deb \
+            keeper-*-x86_64.pkg.tar.zst \
+            > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish Forgejo Release
+        uses: https://code.forgejo.org/actions/forgejo-release@v2
+        with:
+          direction: upload
+          url: ${{ forgejo.server_url }}
+          repo: ${{ forgejo.repository }}
+          sha: ${{ forgejo.sha }}
+          tag: ${{ needs.build-windows.outputs.tag }}
+          title: "Keeper ${{ needs.build-windows.outputs.tag }}"
+          release-dir: release-assets
+          override: true
+          token: ${{ secrets.FORGEJO_TOKEN || forgejo.token || secrets.GITHUB_TOKEN }}
