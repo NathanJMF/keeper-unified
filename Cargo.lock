@@ -1567,7 +1567,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-broker"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "async-trait",
  "hex",
@@ -1593,7 +1593,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-cli"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "base64",
  "clap",
@@ -1613,7 +1613,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-core"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "aho-corasick",
  "base64",
@@ -1634,7 +1634,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-mcp"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "anyhow",
  "base64",
@@ -1658,7 +1658,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-platform"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "arboard",
  "async-trait",
@@ -1684,7 +1684,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-policy"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "hex",
  "keeper-core",
@@ -1705,7 +1705,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-transports"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1750,7 +1750,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-ui"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1789,7 +1789,7 @@ dependencies = [
 
 [[package]]
 name = "keeper-vault"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "aes",
  "argon2",

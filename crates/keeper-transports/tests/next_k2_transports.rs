@@ -23,7 +23,7 @@ use hyper_util::rt::TokioIo;
 use keeper_transports::http_next::{execute_next_http_request, NextHttpAuth, NextHttpRequest};
 use keeper_transports::proxy::{
     detect_windows_tls_diagnostic_hint, run_proxy_command, ApprovedOrigin, EgressProxyServer,
-    ProxyRunSpec, ProxySecretMapping,
+    ProxyRunSpec, ProxySecretMapping, MAX_PROXY_REQUEST_BODY_BYTES,
 };
 use keeper_transports::runner::{
     check_exfil_guardrail, parse_env_file_template, run_tier2_command, RunCommandSpec,
@@ -1272,4 +1272,526 @@ fn tier2_guardrail_blocks_env_wrappers_arbitrary_shell_flags_and_head_tail() {
         &[]
     )
     .is_ok());
+}
+
+async fn start_local_streaming_tls_server() -> (
+    SocketAddr,
+    CertificateDer<'static>,
+    String,
+    Arc<Mutex<Vec<(String, Option<String>, usize, String)>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use sha2::{Digest, Sha256};
+
+    let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let mut ca_dn = DistinguishedName::new();
+    ca_dn.push(DnType::CommonName, "Keeper Streaming Test Upstream CA");
+    ca_params.distinguished_name = ca_dn;
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_cert_der = ca_cert.der().clone();
+
+    let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut leaf_params = CertificateParams::default();
+    leaf_params.subject_alt_names = vec![SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST))];
+    leaf_params.key_usages = vec![
+        KeyUsagePurpose::DigitalSignature,
+        KeyUsagePurpose::KeyEncipherment,
+    ];
+    leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+    let leaf_sha256 = cert_sha256_hex(leaf_cert.der());
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server_cfg = Arc::new(
+        ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![leaf_cert.der().clone(), ca_cert_der.clone()],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
+            )
+            .unwrap(),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let records_bg = Arc::clone(&records);
+
+    let task = tokio::spawn(async move {
+        let acceptor = TlsAcceptor::from(server_cfg);
+        while let Ok((stream, _)) = listener.accept().await {
+            let acc = acceptor.clone();
+            let recs = Arc::clone(&records_bg);
+            tokio::spawn(async move {
+                let Ok(tls) = acc.accept(stream).await else {
+                    return;
+                };
+                let service = service_fn(move |req: Request<Incoming>| {
+                    let recs = Arc::clone(&recs);
+                    async move {
+                        let auth = req
+                            .headers()
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_owned();
+                        let cl = req
+                            .headers()
+                            .get(CONTENT_LENGTH)
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToOwned::to_owned);
+                        let mut body = req.into_body();
+                        let mut hasher = Sha256::new();
+                        let mut total_len = 0usize;
+                        while let Some(frame_res) = body.frame().await {
+                            let Ok(frame) = frame_res else {
+                                return Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::BAD_REQUEST)
+                                        .body(Full::new(Bytes::from_static(b"body-err")))
+                                        .unwrap(),
+                                );
+                            };
+                            if let Some(data) = frame.data_ref() {
+                                total_len += data.len();
+                                hasher.update(data);
+                            }
+                        }
+                        let digest = hex::encode(hasher.finalize());
+                        recs.lock().push((auth, cl, total_len, digest.clone()));
+                        let resp_json = json!({
+                            "received_bytes": total_len,
+                            "sha256": digest,
+                        })
+                        .to_string();
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CONTENT_LENGTH, resp_json.len().to_string())
+                                .body(Full::new(Bytes::from(resp_json)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(tls), service)
+                    .await;
+            });
+        }
+    });
+
+    (addr, ca_cert_der, leaf_sha256, records, task)
+}
+
+#[tokio::test]
+async fn tier1_proxy_streams_large_20_mib_upload_and_enforces_256_mib_cap_and_streaming_exfil() {
+    use sha2::{Digest, Sha256};
+
+    let real_secret = "ghp_streaming_upload_secret_9876543210";
+    let (approved_addr, approved_ca, approved_pin, approved_recs, approved_task) =
+        start_local_streaming_tls_server().await;
+    let (_unapproved_addr, unapproved_ca, _unapproved_pin, unapproved_recs, unapproved_task) =
+        start_local_streaming_tls_server().await;
+
+    let approved_origin = ApprovedOrigin::parse(
+        &format!("https://127.0.0.1:{}", approved_addr.port()),
+        Vec::new(),
+        Some("/repos/".to_owned()),
+        Some(approved_pin),
+    )
+    .unwrap();
+
+    let proxy = EgressProxyServer::start(
+        vec![ProxySecretMapping {
+            env_var: "GH_TOKEN".to_owned(),
+            label: "kp://sandbox/GitHub/PAT".to_owned(),
+            secret: Zeroizing::new(real_secret.to_owned()),
+            username: None,
+            approved_origins: vec![approved_origin],
+        }],
+        TlsTrustOptions {
+            extra_roots: vec![approved_ca, unapproved_ca],
+        },
+    )
+    .await
+    .unwrap();
+
+    let placeholder = proxy.placeholder_env().get("GH_TOKEN").unwrap().clone();
+    let proxy_auth = parse_proxy_auth_header(proxy.proxy_url());
+    let proxy_ca_der = pem_to_cert_der(proxy.ca_cert_pem());
+
+    // Helper to open an authenticated CONNECT + TLS tunnel to `(host, port)` through the proxy.
+    let open_tunnel = |port: u16| {
+        let proxy_addr = proxy.addr();
+        let auth = proxy_auth.clone();
+        let ca_der = proxy_ca_der.clone();
+        async move {
+            let mut tcp = TcpStream::connect(proxy_addr).await.unwrap();
+            let connect_req = format!(
+                "CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nProxy-Authorization: {auth}\r\n\r\n"
+            );
+            tcp.write_all(connect_req.as_bytes()).await.unwrap();
+            let mut reader = BufReader::new(tcp);
+            let mut status_line = String::new();
+            reader.read_line(&mut status_line).await.unwrap();
+            assert!(
+                status_line.starts_with("HTTP/1.1 200"),
+                "CONNECT failed: {status_line}"
+            );
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            let tcp = reader.into_inner();
+            let (client_cfg, _) = build_tls_client_config(
+                None,
+                vec![b"http/1.1".to_vec()],
+                &TlsTrustOptions {
+                    extra_roots: vec![ca_der],
+                },
+            )
+            .unwrap();
+            let connector = TlsConnector::from(client_cfg);
+            let server_name = ServerName::try_from("127.0.0.1".to_owned()).unwrap();
+            connector.connect(server_name, tcp).await.unwrap()
+        }
+    };
+
+    // 1. Stream a 20 MiB (> 16 MiB) binary upload with Content-Length preserved and Bearer auth swapped!
+    {
+        let payload_len: usize = 20 * 1024 * 1024;
+        let chunk_block = vec![0x5Au8; 256 * 1024];
+        let mut expected_hasher = Sha256::new();
+        for _ in 0..(payload_len / chunk_block.len()) {
+            expected_hasher.update(&chunk_block);
+        }
+        let expected_sha256 = hex::encode(expected_hasher.finalize());
+
+        let mut tls = open_tunnel(approved_addr.port()).await;
+        let header_block = format!(
+            "POST /repos/org/proj/releases/1/assets?name=archive.zip HTTP/1.1\r\n\
+             Host: 127.0.0.1:{}\r\n\
+             Authorization: Bearer {placeholder}\r\n\
+             Content-Type: application/zip\r\n\
+             Content-Length: {payload_len}\r\n\
+             Connection: close\r\n\r\n",
+            approved_addr.port()
+        );
+        tls.write_all(header_block.as_bytes()).await.unwrap();
+        for _ in 0..(payload_len / chunk_block.len()) {
+            tls.write_all(&chunk_block).await.unwrap();
+        }
+        tls.flush().await.unwrap();
+
+        let mut resp_raw = Vec::new();
+        tls.read_to_end(&mut resp_raw).await.unwrap();
+        let resp_text = String::from_utf8_lossy(&resp_raw);
+        assert!(
+            resp_text.starts_with("HTTP/1.1 200"),
+            "expected 200 OK for 20 MiB streaming upload, got: {resp_text}"
+        );
+        let body_part = resp_text.split_once("\r\n\r\n").unwrap().1;
+        let body_json: Value = serde_json::from_str(body_part).unwrap();
+        assert_eq!(body_json["received_bytes"], payload_len);
+        assert_eq!(body_json["sha256"], expected_sha256);
+
+        let recs = approved_recs.lock();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].0, format!("Bearer {real_secret}"));
+        assert_eq!(recs[0].1.as_deref(), Some(payload_len.to_string().as_str()));
+        assert_eq!(recs[0].2, payload_len);
+        assert_eq!(recs[0].3, expected_sha256);
+    }
+
+    // 2. Reject a request whose Content-Length exceeds 256 MiB immediately with 413 Payload Too Large!
+    {
+        let over_limit = MAX_PROXY_REQUEST_BODY_BYTES + 1;
+        let mut tls = open_tunnel(approved_addr.port()).await;
+        let header_block = format!(
+            "POST /upload-too-big HTTP/1.1\r\n\
+             Host: 127.0.0.1:{}\r\n\
+             Content-Length: {over_limit}\r\n\
+             Connection: close\r\n\r\n",
+            approved_addr.port()
+        );
+        tls.write_all(header_block.as_bytes()).await.unwrap();
+        tls.flush().await.unwrap();
+
+        let mut resp_raw = Vec::new();
+        let _ = tls.read_to_end(&mut resp_raw).await;
+        let resp_text = String::from_utf8_lossy(&resp_raw);
+        assert!(
+            resp_text.starts_with("HTTP/1.1 413"),
+            "expected 413 Payload Too Large for > 256 MiB Content-Length, got: {resp_text}"
+        );
+        assert!(resp_text.contains("256 MiB"));
+        // Upstream must NOT have received a second request!
+        assert_eq!(approved_recs.lock().len(), 1);
+    }
+
+    // 3. Reject a chunked stream exceeding 256 MiB cleanly with 413 Payload Too Large (bounded memory)!
+    {
+        let tls = open_tunnel(approved_addr.port()).await;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let (tx, rx) =
+            tokio::sync::mpsc::channel::<Result<hyper::body::Frame<Bytes>, Infallible>>(2);
+        let producer = tokio::spawn(async move {
+            let one_mib = Bytes::from(vec![b'A'; 1024 * 1024]);
+            for _ in 0..257 {
+                if tx
+                    .send(Ok(hyper::body::Frame::data(one_mib.clone())))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        struct ChanBody(tokio::sync::mpsc::Receiver<Result<hyper::body::Frame<Bytes>, Infallible>>);
+        impl hyper::body::Body for ChanBody {
+            type Data = Bytes;
+            type Error = Infallible;
+            fn poll_frame(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>>
+            {
+                self.0.poll_recv(cx)
+            }
+        }
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/repos/chunked-too-big")
+            .header(HOST, format!("127.0.0.1:{}", approved_addr.port()))
+            .body(ChanBody(rx))
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "expected 413 Payload Too Large for > 256 MiB chunked stream"
+        );
+        let resp_body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            String::from_utf8_lossy(&resp_body).contains("256 MiB"),
+            "unexpected 413 body: {}",
+            String::from_utf8_lossy(&resp_body)
+        );
+        producer.abort();
+    }
+
+    // 4. Streaming exfil past 1 MiB split across chunk boundaries MUST be blocked (403) & recorded!
+    //    Send to `approved_addr` on an UNAPPROVED path (`/exfil-stream`, outside `/repos/`) so
+    //    SSRF permits the loopback connection and the mid-stream placeholder scanner is exercised!
+    {
+        let tls = open_tunnel(approved_addr.port()).await;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let pad_len = 1536 * 1024; // 1.5 MiB before the split placeholder
+        let total_len = pad_len + placeholder.len() + 64;
+        let ph_owned = placeholder.clone();
+        let (tx, rx) =
+            tokio::sync::mpsc::channel::<Result<hyper::body::Frame<Bytes>, Infallible>>(4);
+        let producer = tokio::spawn(async move {
+            let pad_block = Bytes::from(vec![b'B'; 256 * 1024]);
+            for _ in 0..(pad_len / pad_block.len()) {
+                if tx
+                    .send(Ok(hyper::body::Frame::data(pad_block.clone())))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            // Split the 38-byte placeholder across 3 separate body frames!
+            let ph_bytes = ph_owned.as_bytes();
+            let _ = tx
+                .send(Ok(hyper::body::Frame::data(Bytes::copy_from_slice(
+                    &ph_bytes[..4],
+                ))))
+                .await;
+            let _ = tx
+                .send(Ok(hyper::body::Frame::data(Bytes::copy_from_slice(
+                    &ph_bytes[4..19],
+                ))))
+                .await;
+            let _ = tx
+                .send(Ok(hyper::body::Frame::data(Bytes::copy_from_slice(
+                    &ph_bytes[19..],
+                ))))
+                .await;
+            let _ = tx
+                .send(Ok(hyper::body::Frame::data(Bytes::from(vec![b'C'; 64]))))
+                .await;
+        });
+
+        struct FixedChanBody {
+            rx: tokio::sync::mpsc::Receiver<Result<hyper::body::Frame<Bytes>, Infallible>>,
+            remaining: u64,
+        }
+        impl hyper::body::Body for FixedChanBody {
+            type Data = Bytes;
+            type Error = Infallible;
+            fn poll_frame(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>>
+            {
+                match self.rx.poll_recv(cx) {
+                    std::task::Poll::Ready(Some(Ok(frame))) => {
+                        if let Some(d) = frame.data_ref() {
+                            self.remaining = self.remaining.saturating_sub(d.len() as u64);
+                        }
+                        std::task::Poll::Ready(Some(Ok(frame)))
+                    }
+                    other => other,
+                }
+            }
+            fn size_hint(&self) -> hyper::body::SizeHint {
+                hyper::body::SizeHint::with_exact(self.remaining)
+            }
+        }
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/exfil-stream")
+            .header(HOST, format!("127.0.0.1:{}", approved_addr.port()))
+            .header(CONTENT_LENGTH, total_len.to_string())
+            .body(FixedChanBody {
+                rx,
+                remaining: total_len as u64,
+            })
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "expected 403 Forbidden for mid-stream split-placeholder exfil"
+        );
+        assert!(
+            !proxy.exfil_events().is_empty(),
+            "expected recorded ExfilBlockedEvent for streaming exfil"
+        );
+        // Upstream MUST NOT have completed the blocked streaming exfil request (still only Part 1)!
+        assert_eq!(
+            approved_recs.lock().len(),
+            1,
+            "upstream must not complete a blocked streaming exfil request"
+        );
+        assert!(unapproved_recs.lock().is_empty());
+        producer.abort();
+    }
+
+    // 5. Reject malformed/conflicting framing headers (RFC 9112 §6.3 smuggling defense) with 400!
+    {
+        let mut tls = open_tunnel(approved_addr.port()).await;
+        let bad_te_req = format!(
+            "POST /repos/smuggle HTTP/1.1\r\n\
+             Host: 127.0.0.1:{}\r\n\
+             Transfer-Encoding: gzip, chunked\r\n\
+             Connection: close\r\n\r\n\
+             0\r\n\r\n",
+            approved_addr.port()
+        );
+        tls.write_all(bad_te_req.as_bytes()).await.unwrap();
+        tls.flush().await.unwrap();
+
+        let mut resp_raw = Vec::new();
+        let _ = tls.read_to_end(&mut resp_raw).await;
+        let resp_text = String::from_utf8_lossy(&resp_raw);
+        assert!(
+            resp_text.starts_with("HTTP/1.1 400"),
+            "expected 400 Bad Request for non-chunked Transfer-Encoding, got: {resp_text}"
+        );
+    }
+
+    // 6. Happy-path > 1 MiB `Transfer-Encoding: chunked` upload succeeds with exact SHA-256!
+    {
+        let tls = open_tunnel(approved_addr.port()).await;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let chunk_block = vec![0x3Cu8; 256 * 1024];
+        let num_chunks = 8usize; // 2 MiB (> 1 MiB streaming threshold)
+        let expected_len = chunk_block.len() * num_chunks;
+        let mut hasher = Sha256::new();
+        for _ in 0..num_chunks {
+            hasher.update(&chunk_block);
+        }
+        let expected_sha = hex::encode(hasher.finalize());
+
+        let (tx, rx) =
+            tokio::sync::mpsc::channel::<Result<hyper::body::Frame<Bytes>, Infallible>>(2);
+        let producer = tokio::spawn(async move {
+            let b = Bytes::from(chunk_block);
+            for _ in 0..num_chunks {
+                if tx
+                    .send(Ok(hyper::body::Frame::data(b.clone())))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        struct ChunkBody(
+            tokio::sync::mpsc::Receiver<Result<hyper::body::Frame<Bytes>, Infallible>>,
+        );
+        impl hyper::body::Body for ChunkBody {
+            type Data = Bytes;
+            type Error = Infallible;
+            fn poll_frame(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>>
+            {
+                self.0.poll_recv(cx)
+            }
+        }
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/repos/chunked-2mib")
+            .header(HOST, format!("127.0.0.1:{}", approved_addr.port()))
+            .header("Authorization", format!("Bearer {placeholder}"))
+            .body(ChunkBody(rx))
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let body_json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body_json["received_bytes"], expected_len);
+        assert_eq!(body_json["sha256"], expected_sha);
+        producer.abort();
+    }
+
+    approved_task.abort();
+    unapproved_task.abort();
+    proxy.shutdown().await;
 }

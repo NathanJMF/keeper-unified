@@ -2,7 +2,7 @@
 //! `kp://` URI resolution over unlocked vaults, and security alert recording.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -458,6 +458,7 @@ struct AuthTargetSpec {
     origins: Vec<String>,
     executable_name: Option<String>,
     raw_executable: Option<String>,
+    blocked_extra_env: bool,
     preferred_tier: Option<PreferredTier>,
     consumer_id: Option<String>,
     scope_qualifier: Option<String>,
@@ -1061,7 +1062,7 @@ impl ScopedBroker {
             }
             state
                 .workspace
-                .all_vaults_autonomous(deduped.iter().map(|t| t.vault_id))
+                .all_unlocked_vaults_autonomous(deduped.iter().map(|t| t.vault_id))
         };
 
         if all_autonomous {
@@ -1086,15 +1087,16 @@ impl ScopedBroker {
                 RuleTier::Tier2Run => {
                     let all_tier2_safe = !deduped.is_empty()
                         && deduped.iter().all(|t| {
-                            t.raw_executable.as_deref().is_some_and(|raw_exe| {
-                                is_tier2_autonomous_eligible(raw_exe, t.preferred_tier)
-                            })
+                            !t.blocked_extra_env
+                                && t.raw_executable.as_deref().is_some_and(|raw_exe| {
+                                    is_tier2_autonomous_eligible(raw_exe, t.preferred_tier)
+                                })
                         });
                     if all_tier2_safe {
                         return Ok(NextAuthOutcome::Authorized { autonomous: true });
                     }
-                    // Blocked interpreter, untrusted root, script, or entry `keeper.tier` restriction:
-                    // fall through to normal RuleStore + JIT Decision Card (never auto-approve!).
+                    // Blocked interpreter, untrusted root, dangerous hook env, script, or entry
+                    // `keeper.tier` restriction: fall through to normal RuleStore + JIT Decision Card.
                 }
             }
         }
@@ -1543,6 +1545,7 @@ impl ScopedBroker {
                     origins: vec![target_origin.clone()],
                     executable_name: None,
                     raw_executable: None,
+                    blocked_extra_env: false,
                     preferred_tier: resolved.policy_hints.tier,
                     consumer_id: None,
                     scope_qualifier: None,
@@ -1874,6 +1877,7 @@ impl ScopedBroker {
                 origins: b.canonical_origins.clone(),
                 executable_name: exe_name.clone(),
                 raw_executable: Some(command[0].clone()),
+                blocked_extra_env: false,
                 preferred_tier: b.resolved.policy_hints.tier,
                 consumer_id: None,
                 scope_qualifier: None,
@@ -2084,7 +2088,7 @@ impl ScopedBroker {
         )?;
         self.check_not_paused()?;
 
-        let command = parse_string_array(obj.get("command"), "command")?;
+        let mut command = parse_string_array(obj.get("command"), "command")?;
         if command.is_empty() {
             return Err(proto_err(ErrorCode::InvalidRequest, "command must not be empty.").into());
         }
@@ -2168,6 +2172,13 @@ impl ScopedBroker {
         let mut auth_targets: Vec<AuthTargetSpec> = Vec::new();
         let mut distinct_titles = BTreeSet::new();
         let exe_name = keeper_policy::normalize_executable_name(&command[0]);
+        let blocked_extra_env = has_blocked_tier2_autonomous_env(&extra_env)
+            || resolved_env
+                .iter()
+                .any(|(var, _, _)| is_blocked_tier2_autonomous_env_key(var))
+            || resolved_files
+                .iter()
+                .any(|(var, _, _, _)| is_blocked_tier2_autonomous_env_key(var));
         for (_, _, r) in &resolved_env {
             distinct_titles.insert(r.title.clone());
             auth_targets.push(AuthTargetSpec {
@@ -2177,6 +2188,7 @@ impl ScopedBroker {
                 origins: Vec::new(),
                 executable_name: exe_name.clone(),
                 raw_executable: Some(command[0].clone()),
+                blocked_extra_env,
                 preferred_tier: r.policy_hints.tier,
                 consumer_id: None,
                 scope_qualifier: None,
@@ -2191,6 +2203,7 @@ impl ScopedBroker {
                 origins: Vec::new(),
                 executable_name: exe_name.clone(),
                 raw_executable: Some(command[0].clone()),
+                blocked_extra_env,
                 preferred_tier: r.policy_hints.tier,
                 consumer_id: None,
                 scope_qualifier: None,
@@ -2205,6 +2218,7 @@ impl ScopedBroker {
                 origins: Vec::new(),
                 executable_name: exe_name.clone(),
                 raw_executable: Some(command[0].clone()),
+                blocked_extra_env,
                 preferred_tier: r.policy_hints.tier,
                 consumer_id: None,
                 scope_qualifier: None,
@@ -2284,6 +2298,47 @@ impl ScopedBroker {
                     ),
                 )
                 .into());
+            }
+        }
+
+        // Anti-TOCTOU post-auth re-validation for autonomous Tier 2 execution: verify that
+        // every re-resolved vault is STILL unlocked + autonomous_sandbox, every entry's
+        // `keeper.tier` still permits Tier 2, and pin `command[0]` to the verified canonical
+        // executable path so PATH cannot shift between check and spawn.
+        if autonomous {
+            let all_still_autonomous = {
+                let state = self.lock_state();
+                let all_vids = resolved_env
+                    .iter()
+                    .map(|(_, _, r)| r.vault_id)
+                    .chain(resolved_files.iter().map(|(_, _, _, r)| r.vault_id))
+                    .chain(resolved_stdin.iter().map(|(_, r)| r.vault_id));
+                state.workspace.all_unlocked_vaults_autonomous(all_vids)
+            };
+            let all_tiers_still_allowed = resolved_env
+                .iter()
+                .map(|(_, _, r)| r.policy_hints.tier)
+                .chain(
+                    resolved_files
+                        .iter()
+                        .map(|(_, _, _, r)| r.policy_hints.tier),
+                )
+                .chain(resolved_stdin.iter().map(|(_, r)| r.policy_hints.tier))
+                .all(|tier| matches!(tier, None | Some(PreferredTier::Run)));
+            let verified_exe = resolve_tier2_autonomous_executable(&command[0]);
+            if !all_still_autonomous
+                || !all_tiers_still_allowed
+                || blocked_extra_env
+                || verified_exe.is_none()
+            {
+                return Err(proto_err(
+                    ErrorCode::Declined,
+                    "Autonomous Tier 2 authorization is no longer valid; failing closed.",
+                )
+                .into());
+            }
+            if let Some(canon_exe) = verified_exe {
+                command[0] = canon_exe;
             }
         }
 
@@ -2530,6 +2585,7 @@ impl ScopedBroker {
                     origins: vec![normalized_origin.clone()],
                     executable_name: None,
                     raw_executable: None,
+                    blocked_extra_env: false,
                     preferred_tier: resolved.policy_hints.tier,
                     consumer_id: Some(consumer_id.to_owned()),
                     scope_qualifier: Some(consumer_id.to_owned()),
@@ -2934,6 +2990,7 @@ impl ScopedBroker {
             origins: vec![origin_url.clone()],
             executable_name: None,
             raw_executable: None,
+            blocked_extra_env: false,
             preferred_tier: resolved.policy_hints.tier,
             consumer_id: None,
             scope_qualifier: None,
@@ -2963,6 +3020,7 @@ impl ScopedBroker {
                 origins: vec![origin_url.clone()],
                 executable_name: None,
                 raw_executable: None,
+                blocked_extra_env: false,
                 preferred_tier: sudo_resolved.policy_hints.tier,
                 consumer_id: None,
                 scope_qualifier: None,
@@ -3525,6 +3583,7 @@ impl ScopedBroker {
                     origins: Vec::new(),
                     executable_name: None,
                     raw_executable: None,
+                    blocked_extra_env: false,
                     preferred_tier: None,
                     consumer_id: None,
                     scope_qualifier: Some(edit_digest),
@@ -4095,16 +4154,116 @@ fn group_subtree_has_denied(
 }
 
 const TIER2_BLOCKED_SCRIPT_EXTENSIONS: &[&str] = &[
-    ".bat", ".cmd", ".ps1", ".sh", ".vbs", ".js", ".wsf", ".py", ".rb", ".pl",
+    ".bat", ".cmd", ".ps1", ".psm1", ".psd1", ".sh", ".bash", ".zsh", ".ksh", ".fish", ".vbs",
+    ".vbe", ".js", ".jse", ".mjs", ".cjs", ".wsf", ".hta", ".py", ".pyw", ".pyz", ".rb", ".pl",
+    ".jar", ".msi", ".msp", ".msc", ".cpl", ".scr", ".pif", ".lnk",
 ];
+
+/// Environment variables that hijack dynamic loaders, command wrappers, PATH lookup, or
+/// interpreter hooks; any Tier 2 request supplying these in `extra_env` must never auto-approve.
+const TIER2_BLOCKED_AUTONOMOUS_EXTRA_ENV: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "HOME",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_RUNTIME_DIR",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "GCONV_PATH",
+    "LOCPATH",
+    "OPENSSL_CONF",
+    "OPENSSL_ENGINES",
+    "OPENSSL_MODULES",
+    "GIT_CONFIG",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_PROXY_COMMAND",
+    "GIT_EXEC_PATH",
+    "GIT_ASKPASS",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_PAGER",
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
+    "GIT_TEMPLATE_DIR",
+    "SSH_ASKPASS",
+    "SSH_ASKPASS_REQUIRE",
+    "PAGER",
+    "EDITOR",
+    "VISUAL",
+    "RUSTC",
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "RUSTFLAGS",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "CARGO_BUILD_RUSTFLAGS",
+    "CARGO_BUILD_RUSTC",
+    "CARGO_BUILD_RUSTC_WRAPPER",
+    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "BASH_ENV",
+    "ENV",
+    "PROMPT_COMMAND",
+    "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "NODE_OPTIONS",
+    "PERL5OPT",
+    "PERL5LIB",
+    "RUBYOPT",
+    "RUBYLIB",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "GLIBC_TUNABLES",
+    "DOTNET_STARTUP_HOOKS",
+    "IFS",
+];
+
+const TIER2_BLOCKED_AUTONOMOUS_EXTRA_ENV_PREFIXES: &[&str] = &[
+    "GIT_CONFIG_",
+    "CARGO_TARGET_",
+    "LD_",
+    "DYLD_",
+    "COR_",
+    "CORECLR_",
+];
+
+pub(crate) fn is_blocked_tier2_autonomous_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    TIER2_BLOCKED_AUTONOMOUS_EXTRA_ENV
+        .iter()
+        .any(|blocked| upper == *blocked)
+        || TIER2_BLOCKED_AUTONOMOUS_EXTRA_ENV_PREFIXES
+            .iter()
+            .any(|prefix| upper.starts_with(prefix))
+}
+
+fn has_blocked_tier2_autonomous_env(extra_env: &BTreeMap<String, String>) -> bool {
+    extra_env
+        .keys()
+        .any(|k| is_blocked_tier2_autonomous_env_key(k))
+}
 
 /// Returns `true` when a Tier 2 command (`next_run_command` or legacy `LocalCommand`/
 /// `NetworkedCommand`) qualifies for Autonomous Sandbox auto-approval:
 /// - Respects `entry.policy_hints.tier` (`None` or `Some(PreferredTier::Run)` only)
-/// - Rejects any blocked shell/interpreter (`keeper_policy::is_blocked_tier2_interpreter`) and
-///   any script extension (`.bat`, `.cmd`, `.ps1`, `.sh`, etc.)
-/// - Resolves strictly inside a non-user-writable trusted root (`TrustedRootConfig` on Windows;
-///   root-owned non-group/world-writable system bin roots on Unix).
+/// - Rejects any blocked shell/interpreter/LOLBin (`keeper_policy::is_blocked_tier2_interpreter`)
+///   and any script/launcher extension on both the requested command and its canonical target
+/// - Rejects relative paths, drive-relative paths (`C:tool.exe`), UNC/device paths, NTFS ADS,
+///   temp directories, and Unix `#!` shebang scripts
+/// - Requires a real native binary residing inside non-user-writable trusted system roots or
+///   the explicit standard CLI install-root allowlist (`C:\opt\bin`, Chocolatey/WinGet/Programs,
+///   `.cargo/bin`, `.local/bin`, `go/bin`, Homebrew).
 pub(crate) fn is_tier2_autonomous_eligible(
     raw_executable: &str,
     preferred_tier: Option<PreferredTier>,
@@ -4115,86 +4274,143 @@ pub(crate) fn is_tier2_autonomous_eligible(
     is_tier2_autonomous_executable_allowed(raw_executable)
 }
 
-/// Validates that `raw_executable` is a non-interpreter binary residing strictly inside a
-/// non-user-writable trusted root directory.
+/// Validates that `raw_executable` resolves to a real, non-interpreter, native executable inside
+/// trusted system roots or explicit standard CLI install roots (never temp/workspace/Downloads).
 pub(crate) fn is_tier2_autonomous_executable_allowed(raw_executable: &str) -> bool {
+    resolve_tier2_autonomous_executable(raw_executable).is_some()
+}
+
+/// Resolves and validates `raw_executable` for Tier 2 Autonomous Sandbox auto-approval,
+/// returning the canonical executable path string when allowed.
+pub(crate) fn resolve_tier2_autonomous_executable(raw_executable: &str) -> Option<String> {
+    resolve_tier2_autonomous_executable_inner(raw_executable, true)
+}
+
+/// Strict system-root-only variant used by legacy `scoped.rs` callers (`LocalCommand` /
+/// `NetworkedCommand` / bound actions) so legacy grants never widen beyond OS-managed roots.
+pub(crate) fn resolve_tier2_autonomous_system_executable(raw_executable: &str) -> Option<String> {
+    resolve_tier2_autonomous_executable_inner(raw_executable, false)
+}
+
+fn resolve_tier2_autonomous_executable_inner(
+    raw_executable: &str,
+    allow_cli_install_roots: bool,
+) -> Option<String> {
     let trimmed = raw_executable.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
-        return false;
+        return None;
     }
-    let Some(base) = keeper_policy::normalize_executable_name(trimmed) else {
-        return false;
-    };
-    if keeper_policy::is_blocked_tier2_interpreter(&base) {
-        return false;
-    }
-    if TIER2_BLOCKED_SCRIPT_EXTENSIONS
-        .iter()
-        .any(|ext| base.ends_with(ext))
+    // Reject UNC paths (`\\`, `//`, `/\`, `\/`) and NT/Win32 device paths (`\??\`, `/??/`, `\?/`, `/?\`)
+    // BEFORE calling `resolve_executable_on_path` so no outbound SMB probe can ever occur.
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2
+        && matches!(
+            (bytes[0], bytes[1]),
+            (b'\\', b'\\')
+                | (b'/', b'/')
+                | (b'/', b'\\')
+                | (b'\\', b'/')
+                | (b'\\', b'?')
+                | (b'/', b'?')
+        )
     {
-        return false;
+        return None;
+    }
+    // Reject relative paths containing separators (`./tool`, `../tool`, `sub/tool`), dot-segments
+    // (`Component::CurDir` / `Component::ParentDir`), and Windows drive-relative paths or ADS.
+    let raw_path = Path::new(trimmed);
+    if (trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains(':'))
+        && !raw_path.is_absolute()
+    {
+        return None;
+    }
+    if raw_path.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::CurDir | std::path::Component::ParentDir
+        )
+    }) {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        if (trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains(':'))
+            && keeper_platform::paths::strip_extended_length_prefix(trimmed).is_err()
+        {
+            return None;
+        }
     }
 
-    let Some(candidate) = resolve_executable_candidate(trimmed) else {
-        return false;
-    };
+    let base = keeper_policy::normalize_executable_name(trimmed)?;
+    if keeper_policy::is_blocked_tier2_interpreter(&base) || has_blocked_script_extension(&base) {
+        return None;
+    }
+
+    // Use the exact same PATH resolver as `run_tier2_command` to prevent PATH discrepancies.
+    let candidate = keeper_platform::paths::resolve_executable_on_path(trimmed)?;
+    if is_inside_temp_dir(&candidate) {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(&candidate).ok()?;
+    let meta = std::fs::metadata(&canonical).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
 
     #[cfg(windows)]
     {
         use keeper_platform::paths::windows_paths::verify_trusted_executable;
         use keeper_platform::paths::{strip_extended_length_prefix, TrustedRootConfig};
 
-        let Some(cand_str) = candidate.to_str() else {
-            return false;
-        };
-        let normalized_str = cand_str.replace('/', "\\");
-        let Ok(clean) = strip_extended_length_prefix(&normalized_str) else {
-            return false;
-        };
-        let roots = TrustedRootConfig::from_env()
-            .unwrap_or_else(|_| TrustedRootConfig::default_windows_roots());
-        let Ok(verified) = verify_trusted_executable(clean, &roots) else {
-            return false;
-        };
-        let Some(canon_base) = keeper_policy::normalize_executable_name(&verified.canonical_path)
-        else {
-            return false;
-        };
-        if keeper_policy::is_blocked_tier2_interpreter(&canon_base) {
-            return false;
+        let raw_canon = canonical.to_str()?;
+        let normalized_str = raw_canon.replace('/', "\\");
+        let clean = strip_extended_length_prefix(&normalized_str).ok()?;
+        // Reject UNC paths and NTFS Alternate Data Streams (`:` anywhere after drive prefix).
+        if clean.starts_with(r"\\") || clean.get(2..).is_some_and(|rest| rest.contains(':')) {
+            return None;
         }
-        if TIER2_BLOCKED_SCRIPT_EXTENSIONS
-            .iter()
-            .any(|ext| canon_base.ends_with(ext))
+        let canon_base = keeper_policy::normalize_executable_name(clean)?;
+        if keeper_policy::is_blocked_tier2_interpreter(&canon_base)
+            || has_blocked_script_extension(&canon_base)
         {
-            return false;
+            return None;
         }
-        true
+        if !(canon_base.ends_with(".exe") || canon_base.ends_with(".com")) {
+            return None;
+        }
+        if is_inside_temp_dir(Path::new(clean)) {
+            return None;
+        }
+        // Verify PE `MZ` header for both `.exe` and `.com` to reject disguised scripts/non-executables.
+        if !has_windows_pe_magic(&canonical) {
+            return None;
+        }
+        // Allow either (1) strict verified trusted system root (`System32`/`SysWOW64`/`Program Files`),
+        // or (2) explicit standard CLI install-root allowlist (never workspace/Downloads/Desktop/temp).
+        let system_roots = TrustedRootConfig::from_env()
+            .unwrap_or_else(|_| TrustedRootConfig::default_windows_roots());
+        let in_verified_system_root = verify_trusted_executable(clean, &system_roots).is_ok();
+        if !in_verified_system_root
+            && !(allow_cli_install_roots && is_in_windows_cli_install_roots(Path::new(clean)))
+        {
+            return None;
+        }
+        Some(clean.to_owned())
     }
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
 
-        let Ok(canonical) = std::fs::canonicalize(&candidate) else {
-            return false;
-        };
-        let Some(canon_str) = canonical.to_str() else {
-            return false;
-        };
-        let Some(canon_base) = keeper_policy::normalize_executable_name(canon_str) else {
-            return false;
-        };
-        if keeper_policy::is_blocked_tier2_interpreter(&canon_base) {
-            return false;
-        }
-        if TIER2_BLOCKED_SCRIPT_EXTENSIONS
-            .iter()
-            .any(|ext| canon_base.ends_with(ext))
-        {
-            return false;
-        }
-        const UNIX_TRUSTED_ROOTS: &[&str] = &[
+        const UNIX_TRUSTED_BIN_ROOTS: &[&str] = &[
+            "/usr/bin/",
+            "/usr/sbin/",
+            "/bin/",
+            "/sbin/",
+            "/usr/local/bin/",
+            "/usr/local/sbin/",
+        ];
+        const UNIX_TRUSTED_DIRECT_ROOTS: &[&str] = &[
             "/usr/bin/",
             "/usr/sbin/",
             "/bin/",
@@ -4203,87 +4419,453 @@ pub(crate) fn is_tier2_autonomous_executable_allowed(raw_executable: &str) -> bo
             "/usr/local/sbin/",
             "/opt/",
         ];
-        if !UNIX_TRUSTED_ROOTS
+        const UNIX_TRUSTED_SYMLINK_TARGET_ROOTS: &[&str] =
+            &["/usr/lib/", "/usr/lib64/", "/usr/libexec/"];
+        const UNIX_MULTICALL_COREUTILS_TARGETS: &[&str] =
+            &["coreutils", "uutils", "uutils-coreutils", "rust-coreutils"];
+
+        let canon_str = canonical.to_str()?;
+        let canon_base = keeper_policy::normalize_executable_name(canon_str)?;
+        let is_multicall_coreutils_target = UNIX_MULTICALL_COREUTILS_TARGETS
             .iter()
-            .any(|root| canon_str.starts_with(root))
+            .any(|&target| target == canon_base);
+        if has_blocked_script_extension(&canon_base)
+            || (!is_multicall_coreutils_target
+                && keeper_policy::is_blocked_tier2_interpreter(&canon_base))
         {
-            return false;
+            return None;
         }
-        let Ok(meta) = std::fs::metadata(&canonical) else {
-            return false;
-        };
-        if !meta.is_file()
-            || meta.uid() != 0
-            || (meta.mode() & 0o022) != 0
-            || (meta.mode() & 0o111) == 0
+        if (meta.mode() & 0o111) == 0 || (meta.mode() & 0o002) != 0 {
+            return None;
+        }
+        if is_inside_temp_dir(&canonical) {
+            return None;
+        }
+        // Strictly reject `#!` shebang scripts and require a native ELF/Mach-O executable header.
+        if !has_unix_native_binary_magic(&canonical) {
+            return None;
+        }
+        let canonical_root_owned = meta.uid() == 0
+            && (meta.mode() & 0o022) == 0
+            && verify_root_owned_path_resolution(&canonical, &canonical);
+        let canonical_in_direct_root = canonical_root_owned
+            && UNIX_TRUSTED_DIRECT_ROOTS
+                .iter()
+                .any(|root| canon_str.starts_with(root));
+        let canonical_in_lib_target_root = canonical_root_owned
+            && UNIX_TRUSTED_SYMLINK_TARGET_ROOTS
+                .iter()
+                .any(|root| canon_str.starts_with(root));
+
+        // Preserve verified root-owned system bin symlinks (e.g. Ubuntu 26.04 `coreutils-from-uutils`
+        // `/usr/bin/sort -> /usr/lib/cargo/bin/coreutils/...`) by walking every symlink hop and
+        // directory component from `/` to `canonical`. This keeps `argv[0]` applet dispatch intact
+        // while closing intermediate-hop TOCTOU and restricting `/usr/lib*`/`/usr/libexec/` and
+        // multicall `coreutils` strictly to verified non-blocked system bin applets.
+        if let Some(cand_str) = (canonical_in_direct_root || canonical_in_lib_target_root)
+            .then(|| candidate.to_str())
+            .flatten()
+            .filter(|s| {
+                candidate.is_absolute()
+                    && !candidate.components().any(|c| {
+                        matches!(
+                            c,
+                            std::path::Component::CurDir | std::path::Component::ParentDir
+                        )
+                    })
+                    && UNIX_TRUSTED_BIN_ROOTS
+                        .iter()
+                        .any(|root| s.starts_with(root))
+                    && keeper_policy::normalize_executable_name(s).is_some_and(|cand_base| {
+                        !keeper_policy::is_blocked_tier2_interpreter(&cand_base)
+                            && !has_blocked_script_extension(&cand_base)
+                    })
+                    && verify_root_owned_path_resolution(&candidate, &canonical)
+            })
         {
-            return false;
+            return Some(cand_str.to_owned());
         }
-        let mut checked_ancestor = false;
-        for ancestor in canonical.ancestors().skip(1) {
-            if ancestor.as_os_str().is_empty() {
-                continue;
-            }
-            let Ok(ancestor_meta) = std::fs::metadata(ancestor) else {
-                return false;
-            };
-            if ancestor_meta.uid() != 0 || (ancestor_meta.mode() & 0o022) != 0 {
-                return false;
-            }
-            checked_ancestor = true;
+
+        // Never fall through to executing a multicall `coreutils` binary directly by its
+        // canonical path (which would lose `argv[0]` applet pinning and allow `coreutils env`).
+        if is_multicall_coreutils_target {
+            return None;
         }
-        if !checked_ancestor {
-            return false;
+        if !canonical_in_direct_root
+            && !(allow_cli_install_roots && is_in_unix_cli_install_roots(&canonical))
+        {
+            return None;
         }
-        true
+        Some(canon_str.to_owned())
     }
 
     #[cfg(not(any(windows, unix)))]
     {
-        let _ = candidate;
-        false
+        let _ = canonical;
+        None
     }
 }
 
-fn resolve_executable_candidate(raw: &str) -> Option<PathBuf> {
-    if raw.contains('/') || raw.contains('\\') {
-        let p = PathBuf::from(raw);
-        if p.is_absolute() && p.is_file() {
-            return Some(p);
-        }
-        return None;
+#[cfg(windows)]
+fn has_windows_pe_magic(path: &Path) -> bool {
+    use std::io::Read as _;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 2];
+    f.read_exact(&mut magic).is_ok() && magic == *b"MZ"
+}
+
+#[cfg(unix)]
+fn has_unix_native_binary_magic(path: &Path) -> bool {
+    use std::io::Read as _;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    if f.read_exact(&mut magic).is_err() {
+        return false;
     }
-    let path_env = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_env) {
-        if dir.as_os_str().is_empty() {
+    // Explicitly reject `#!` shebang scripts.
+    if magic[0] == b'#' && magic[1] == b'!' {
+        return false;
+    }
+    // ELF (`\x7fELF`) or Mach-O (32/64-bit, big/little endian, fat/universal).
+    magic == *b"\x7fELF"
+        || matches!(
+            magic,
+            [0xfe, 0xed, 0xfa, 0xce]
+                | [0xce, 0xfa, 0xed, 0xfe]
+                | [0xfe, 0xed, 0xfa, 0xcf]
+                | [0xcf, 0xfa, 0xed, 0xfe]
+                | [0xca, 0xfe, 0xba, 0xbe]
+                | [0xbe, 0xba, 0xfe, 0xca]
+        )
+}
+
+#[cfg(unix)]
+fn verify_root_owned_path_resolution(start: &Path, expected_canonical: &Path) -> bool {
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+    use std::os::unix::fs::MetadataExt;
+
+    const MAX_SYMLINK_HOPS: usize = 16;
+
+    if !start.is_absolute() {
+        return false;
+    }
+    let Ok(root_meta) = std::fs::metadata("/") else {
+        return false;
+    };
+    if !root_meta.is_dir() || root_meta.uid() != 0 || (root_meta.mode() & 0o022) != 0 {
+        return false;
+    }
+
+    let mut cur = PathBuf::from("/");
+    let mut pending: VecDeque<OsString> = VecDeque::new();
+    for comp in start.components() {
+        match comp {
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => pending.push_back(OsString::from("..")),
+            std::path::Component::Normal(seg) => pending.push_back(seg.to_os_string()),
+            std::path::Component::Prefix(_) => return false,
+        }
+    }
+    if pending.is_empty() {
+        return false;
+    }
+
+    let mut hops: usize = 0;
+    let mut verified_final_file = false;
+    while let Some(seg) = pending.pop_front() {
+        verified_final_file = false;
+        if seg == "." {
             continue;
         }
-        #[cfg(windows)]
-        {
-            let lower = raw.to_ascii_lowercase();
-            if lower.ends_with(".exe") || lower.ends_with(".com") {
-                let candidate = dir.join(raw);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            } else {
-                for ext in [".exe", ".com"] {
-                    let candidate = dir.join(format!("{raw}{ext}"));
-                    if candidate.is_file() {
-                        return Some(candidate);
-                    }
+        if seg == ".." {
+            cur.pop();
+            let Ok(parent_meta) = std::fs::metadata(&cur) else {
+                return false;
+            };
+            if !parent_meta.is_dir() || parent_meta.uid() != 0 || (parent_meta.mode() & 0o022) != 0
+            {
+                return false;
+            }
+            continue;
+        }
+
+        cur.push(&seg);
+        let Ok(lmeta) = std::fs::symlink_metadata(&cur) else {
+            return false;
+        };
+        if lmeta.uid() != 0 {
+            return false;
+        }
+        if lmeta.file_type().is_symlink() {
+            hops += 1;
+            if hops > MAX_SYMLINK_HOPS {
+                return false;
+            }
+            let Ok(target) = std::fs::read_link(&cur) else {
+                return false;
+            };
+            cur.pop();
+            if target.is_absolute() {
+                cur = PathBuf::from("/");
+            }
+            let mut target_segs: Vec<OsString> = Vec::new();
+            for comp in target.components() {
+                match comp {
+                    std::path::Component::RootDir | std::path::Component::CurDir => {}
+                    std::path::Component::ParentDir => target_segs.push(OsString::from("..")),
+                    std::path::Component::Normal(s) => target_segs.push(s.to_os_string()),
+                    std::path::Component::Prefix(_) => return false,
                 }
             }
+            for tseg in target_segs.into_iter().rev() {
+                pending.push_front(tseg);
+            }
+        } else if pending.is_empty() {
+            if !lmeta.is_file() || (lmeta.mode() & 0o022) != 0 {
+                return false;
+            }
+            verified_final_file = true;
+        } else if !lmeta.is_dir() || (lmeta.mode() & 0o022) != 0 {
+            return false;
         }
-        #[cfg(not(windows))]
-        {
-            let candidate = dir.join(raw);
-            if candidate.is_file() {
-                return Some(candidate);
+    }
+
+    verified_final_file && cur == expected_canonical
+}
+
+#[cfg(windows)]
+fn is_symlink_or_reparse(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        }
+        Err(_) => true,
+    }
+}
+
+#[cfg(windows)]
+fn verify_non_reparse_subdir(base: &Path, subcomponents: &[&str]) -> Option<PathBuf> {
+    let canon_base = std::fs::canonicalize(base).ok()?;
+    let mut curr = canon_base.clone();
+    for part in subcomponents {
+        curr = curr.join(part);
+        if is_symlink_or_reparse(&curr) {
+            return None;
+        }
+    }
+    let canon_root = std::fs::canonicalize(&curr).ok()?;
+    if is_inside_temp_dir(&canon_root) {
+        return None;
+    }
+    let norm_base = normalize_windows_cmp_path(&canon_base);
+    let norm_root = normalize_windows_cmp_path(&canon_root);
+    if !norm_root
+        .strip_prefix(&norm_base)
+        .is_some_and(|rest| rest.starts_with('\\'))
+    {
+        return None;
+    }
+    Some(canon_root)
+}
+
+#[cfg(windows)]
+fn is_in_windows_cli_install_roots(path: &Path) -> bool {
+    // `(canonical_root, require_nested_app_subdir)` — e.g. `%LOCALAPPDATA%\Programs` requires
+    // at least `<AppDir>\<exe>` so loose droppers in `%LOCALAPPDATA%\Programs\evil.exe` fail.
+    let mut allowed_roots: Vec<(PathBuf, bool)> = Vec::new();
+    if let Some(root) = verify_non_reparse_subdir(Path::new(r"C:\opt"), &["bin"]) {
+        allowed_roots.push((root, false));
+    }
+    if let Some(pd) = std::env::var_os("ProgramData") {
+        if let Some(root) = verify_non_reparse_subdir(&PathBuf::from(pd), &["chocolatey", "bin"]) {
+            allowed_roots.push((root, false));
+        }
+    } else if let Some(root) =
+        verify_non_reparse_subdir(Path::new(r"C:\ProgramData"), &["chocolatey", "bin"])
+    {
+        allowed_roots.push((root, false));
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let home = PathBuf::from(profile);
+        for sub in [
+            &[".cargo", "bin"][..],
+            &[".local", "bin"][..],
+            &["go", "bin"][..],
+        ] {
+            if let Some(root) = verify_non_reparse_subdir(&home, sub) {
+                allowed_roots.push((root, false));
             }
         }
     }
-    None
+    if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
+        let la = PathBuf::from(local_app);
+        if let Some(root) = verify_non_reparse_subdir(&la, &["Programs"]) {
+            allowed_roots.push((root, true));
+        }
+        for sub in [
+            &["Microsoft", "WinGet", "Packages"][..],
+            &["Microsoft", "WinGet", "Links"][..],
+        ] {
+            if let Some(root) = verify_non_reparse_subdir(&la, sub) {
+                allowed_roots.push((root, false));
+            }
+        }
+    }
+    if let Some(cargo_home) = std::env::var_os("CARGO_HOME") {
+        let ch_base = PathBuf::from(cargo_home);
+        if let Some(root) = verify_non_reparse_subdir(&ch_base, &["bin"]) {
+            allowed_roots.push((root, false));
+        }
+    }
+
+    let norm_target = normalize_windows_cmp_path(path);
+    allowed_roots.iter().any(|(root, require_nested)| {
+        let norm_root = normalize_windows_cmp_path(root);
+        let Some(rest) = norm_target
+            .strip_prefix(&norm_root)
+            .and_then(|r| r.strip_prefix('\\'))
+        else {
+            return false;
+        };
+        if *require_nested {
+            rest.contains('\\')
+        } else {
+            !rest.is_empty()
+        }
+    })
+}
+
+#[cfg(unix)]
+fn verify_non_symlink_subdir(base: &Path, subcomponents: &[&str]) -> Option<PathBuf> {
+    let canon_base = std::fs::canonicalize(base).ok()?;
+    let mut curr = canon_base.clone();
+    for part in subcomponents {
+        curr = curr.join(part);
+        let meta = std::fs::symlink_metadata(&curr).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
+    }
+    let canon_root = std::fs::canonicalize(&curr).ok()?;
+    if is_inside_temp_dir(&canon_root) || !canon_root.starts_with(&canon_base) {
+        return None;
+    }
+    Some(canon_root)
+}
+
+#[cfg(unix)]
+fn is_in_unix_cli_install_roots(path: &Path) -> bool {
+    let mut allowed_roots: Vec<PathBuf> = Vec::new();
+    for (base, sub) in [
+        (Path::new("/home/linuxbrew"), &[".linuxbrew", "bin"][..]),
+        (Path::new("/home/linuxbrew"), &[".linuxbrew", "Cellar"][..]),
+        (Path::new("/opt/homebrew"), &["bin"][..]),
+        (Path::new("/opt/homebrew"), &["Cellar"][..]),
+    ] {
+        if let Some(root) = verify_non_symlink_subdir(base, sub) {
+            allowed_roots.push(root);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let h = PathBuf::from(home);
+        for sub in [
+            &[".cargo", "bin"][..],
+            &[".local", "bin"][..],
+            &["go", "bin"][..],
+        ] {
+            if let Some(root) = verify_non_symlink_subdir(&h, sub) {
+                allowed_roots.push(root);
+            }
+        }
+    }
+    if let Some(cargo_home) = std::env::var_os("CARGO_HOME") {
+        if let Some(root) = verify_non_symlink_subdir(&PathBuf::from(cargo_home), &["bin"]) {
+            allowed_roots.push(root);
+        }
+    }
+    allowed_roots.iter().any(|root| path.starts_with(root))
+}
+
+fn has_blocked_script_extension(lower_basename: &str) -> bool {
+    TIER2_BLOCKED_SCRIPT_EXTENSIONS
+        .iter()
+        .any(|ext| lower_basename.ends_with(ext))
+}
+
+fn is_inside_temp_dir(path: &Path) -> bool {
+    let mut temp_roots: Vec<PathBuf> = Vec::new();
+    let sys_tmp = std::env::temp_dir();
+    temp_roots.push(sys_tmp.clone());
+    if let Ok(canon_tmp) = std::fs::canonicalize(&sys_tmp) {
+        temp_roots.push(canon_tmp);
+    }
+
+    #[cfg(windows)]
+    {
+        for env_key in ["TEMP", "TMP"] {
+            if let Some(val) = std::env::var_os(env_key) {
+                let p = PathBuf::from(val);
+                if let Ok(c) = std::fs::canonicalize(&p) {
+                    temp_roots.push(c);
+                }
+                temp_roots.push(p);
+            }
+        }
+        if let Ok(sys_root) = std::env::var("SystemRoot") {
+            let trimmed = sys_root.trim_end_matches(['\\', '/']);
+            temp_roots.push(PathBuf::from(format!(r"{trimmed}\Temp")));
+        }
+        temp_roots.push(PathBuf::from(r"C:\Windows\Temp"));
+
+        let norm_target = normalize_windows_cmp_path(path);
+        temp_roots.iter().any(|root| {
+            let norm_root = normalize_windows_cmp_path(root);
+            !norm_root.is_empty()
+                && (norm_target == norm_root
+                    || norm_target
+                        .strip_prefix(&norm_root)
+                        .is_some_and(|rest| rest.starts_with('\\')))
+        })
+    }
+
+    #[cfg(unix)]
+    {
+        for fixed in ["/tmp", "/var/tmp", "/dev/shm", "/run/shm", "/run/user"] {
+            let p = PathBuf::from(fixed);
+            if let Ok(c) = std::fs::canonicalize(&p) {
+                temp_roots.push(c);
+            }
+            temp_roots.push(p);
+        }
+        if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+            let p = PathBuf::from(runtime_dir);
+            if let Ok(c) = std::fs::canonicalize(&p) {
+                temp_roots.push(c);
+            }
+            temp_roots.push(p);
+        }
+        temp_roots.iter().any(|root| path.starts_with(root))
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    {
+        temp_roots.iter().any(|root| path.starts_with(root))
+    }
+}
+
+#[cfg(windows)]
+fn normalize_windows_cmp_path(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('/', "\\");
+    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    stripped.trim_end_matches('\\').to_ascii_lowercase()
 }
 
 fn build_resolved_entry(

@@ -3835,3 +3835,487 @@ async fn fishtank_v012_consumer_pipe_wire_ping_fields_and_exhaustive_error_codes
         handle.await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn autonomous_tier2_auto_approves_cli_with_redaction_and_audit_while_failing_closed_on_guarded_mixed_denied_and_blocked(
+) {
+    use keeper_policy::ActivityQueryFilter;
+
+    let dir = tempdir().unwrap();
+    let cfg = dir.path().join("config");
+    std::fs::create_dir_all(&cfg).unwrap();
+
+    let mut workspace = Workspace::open(&cfg).unwrap();
+    let activity = ActivityStore::new(cfg.join("activity.sqlite"));
+    activity.recover(30).unwrap();
+
+    let auto_vid = Uuid::new_v4();
+    let guarded_vid = Uuid::new_v4();
+
+    for (vid, name, auto) in [
+        (auto_vid, "sandbox-auto", true),
+        (guarded_vid, "personal-guarded", false),
+    ] {
+        workspace
+            .registry
+            .upsert(Registration {
+                id: vid,
+                name: name.to_owned(),
+                target: VaultTarget {
+                    database: dir.path().join(format!("{name}.kdbx")),
+                    key_file: None,
+                },
+                identity: None,
+                item: None,
+                bindings: Vec::new(),
+                fingerprint: None,
+                credential_epoch: None,
+                credential_nonces: BTreeMap::new(),
+                auto_unlock_on_startup: None,
+                autonomous_sandbox: auto,
+            })
+            .unwrap();
+    }
+
+    // Build autonomous vault with normal entry, direct agent:deny entry, and ancestor-denied group entry.
+    let mut v_auto = KdbxVault::create_new(
+        "SandboxAuto",
+        KdbxVault::fast_test_config(),
+        Zeroizing::new("pass-123".to_owned()),
+        None,
+        true,
+    )
+    .unwrap();
+    let auto_root = v_auto.owner_snapshot().groups[0].id;
+    let (apps_gid, _) = v_auto
+        .apply_edit_in_memory(
+            &VaultEditSpec::CreateGroup {
+                parent_id: Some(auto_root),
+                name: "Apps".to_owned(),
+            },
+            false,
+        )
+        .unwrap();
+    v_auto
+        .apply_edit_in_memory(
+            &VaultEditSpec::CreateEntry {
+                parent_id: apps_gid,
+                title: "DeployToken".to_owned(),
+                username: "bot".to_owned(),
+                url: "https://api.example.com".to_owned(),
+                notes: None,
+                password: Some(SecretText::new("SuperSecretAutonomousToken!99".to_owned())),
+                generate_password: false,
+                custom_attributes: None,
+                tags: None,
+            },
+            false,
+        )
+        .unwrap();
+    let (denied_entry_id, _) = v_auto
+        .apply_edit_in_memory(
+            &VaultEditSpec::CreateEntry {
+                parent_id: apps_gid,
+                title: "DirectDenied".to_owned(),
+                username: "bot".to_owned(),
+                url: String::new(),
+                notes: None,
+                password: Some(SecretText::new("NeverExposeDirect!".to_owned())),
+                generate_password: false,
+                custom_attributes: None,
+                tags: Some(vec!["agent:deny".to_owned()]),
+            },
+            false,
+        )
+        .unwrap();
+    let (denied_parent_gid, _) = v_auto
+        .apply_edit_in_memory(
+            &VaultEditSpec::CreateGroup {
+                parent_id: Some(auto_root),
+                name: "RestrictedGroup".to_owned(),
+            },
+            false,
+        )
+        .unwrap();
+    let (ancestor_denied_entry_id, _) = v_auto
+        .apply_edit_in_memory(
+            &VaultEditSpec::CreateEntry {
+                parent_id: denied_parent_gid,
+                title: "InheritedDenied".to_owned(),
+                username: "bot".to_owned(),
+                url: String::new(),
+                notes: None,
+                password: Some(SecretText::new("NeverExposeAncestor!".to_owned())),
+                generate_password: false,
+                custom_attributes: None,
+                tags: None,
+            },
+            false,
+        )
+        .unwrap();
+
+    let mut snap_auto = v_auto.owner_snapshot();
+    // Mark RestrictedGroup as agent:deny so InheritedDenied tests ancestor-group deny propagation!
+    snap_auto
+        .groups
+        .iter_mut()
+        .find(|g| g.id == denied_parent_gid)
+        .unwrap()
+        .agent_denied = true;
+
+    // Build personal/guarded vault (`autonomous_sandbox: false`).
+    let mut v_guarded = KdbxVault::create_new(
+        "PersonalGuarded",
+        KdbxVault::fast_test_config(),
+        Zeroizing::new("pass-123".to_owned()),
+        None,
+        true,
+    )
+    .unwrap();
+    let guarded_root = v_guarded.owner_snapshot().groups[0].id;
+    let (personal_gid, _) = v_guarded
+        .apply_edit_in_memory(
+            &VaultEditSpec::CreateGroup {
+                parent_id: Some(guarded_root),
+                name: "Personal".to_owned(),
+            },
+            false,
+        )
+        .unwrap();
+    v_guarded
+        .apply_edit_in_memory(
+            &VaultEditSpec::CreateEntry {
+                parent_id: personal_gid,
+                title: "BankLogin".to_owned(),
+                username: "owner".to_owned(),
+                url: "https://bank.example.com".to_owned(),
+                notes: None,
+                password: Some(SecretText::new("PersonalBankSecret!42".to_owned())),
+                generate_password: false,
+                custom_attributes: None,
+                tags: None,
+            },
+            false,
+        )
+        .unwrap();
+    let snap_guarded = v_guarded.owner_snapshot();
+
+    let provider = Arc::new(InProcessKdbxProvider::new());
+    provider.insert_vault(auto_vid, v_auto);
+    provider.insert_vault(guarded_vid, v_guarded);
+
+    let grants = GrantStore::open(&cfg, &workspace, &activity).unwrap();
+    let scoped = ScopedBroker::new(
+        workspace,
+        grants,
+        activity,
+        Arc::new(ApprovalQueue::default()),
+        provider,
+        Arc::new(DefaultTransportBackend::default()),
+        Arc::new(SandboxCommandRunner),
+    );
+    scoped.sync_unlocked_vault(auto_vid, snap_auto);
+    scoped.sync_unlocked_vault(guarded_vid, snap_guarded);
+    scoped.set_paused(false, false).unwrap();
+    let svc = BrokerService::from_scoped(scoped);
+    let ctx = BrokerRequestContext::default();
+
+    // 1. User-installed non-interpreter CLI (`cargo --version`, outside System32/Program Files)
+    //    auto-approves with ZERO Decision Cards on an autonomous vault!
+    let cargo_resp = svc
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "next_run_command",
+                "command": ["cargo", "--version"],
+                "env": { "DEPLOY_TOKEN": "kp://sandbox-auto/Apps/DeployToken" },
+                "wait_timeout_sec": 0
+            }),
+            ctx.clone(),
+        )
+        .await;
+    assert_eq!(
+        cargo_resp["exit_code"], 0,
+        "expected autonomous Tier 2 CLI (cargo) to auto-approve cleanly, got: {cargo_resp}"
+    );
+    assert!(svc.scoped().pending_next_approvals().is_empty());
+
+    // 2. Autonomous Tier 2 `run_command` STILL redacts leaked stdout and logs autonomous=true!
+    #[cfg(windows)]
+    let sort_cmd = vec![r"C:\Windows\System32\sort.exe".to_owned()];
+    #[cfg(not(windows))]
+    let sort_cmd = vec!["sort".to_owned()];
+    let redact_resp = svc
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "next_run_command",
+                "command": sort_cmd,
+                "stdin_uri": "kp://sandbox-auto/Apps/DeployToken",
+                "wait_timeout_sec": 0
+            }),
+            ctx.clone(),
+        )
+        .await;
+    assert_eq!(
+        redact_resp["exit_code"], 0,
+        "expected autonomous Tier 2 sort to auto-approve, got: {redact_resp}"
+    );
+    let stdout_str = redact_resp["stdout"].as_str().unwrap_or("");
+    assert!(
+        !stdout_str.contains("SuperSecretAutonomousToken!99"),
+        "raw secret MUST be redacted from autonomous Tier 2 stdout: {stdout_str}"
+    );
+    assert!(
+        stdout_str.contains("[REDACTED:"),
+        "expected redaction marker in stdout: {stdout_str}"
+    );
+    assert!(
+        redact_resp["redacted_matches"].as_u64().unwrap_or(0) >= 1,
+        "expected redacted_matches >= 1, got: {redact_resp}"
+    );
+
+    // Verify autonomous audit row recorded in activity.sqlite!
+    let rows = {
+        let st = svc.scoped().lock_state();
+        st.activity.rows(&ActivityQueryFilter::default()).unwrap()
+    };
+    assert!(
+        rows.iter()
+            .any(|r| r.action == "next_run_command" && r.outcome == "Succeeded" && r.autonomous),
+        "expected autonomous=true next_run_command audit row, got: {rows:?}"
+    );
+
+    // 3. Non-autonomous (Guarded/personal) vault MUST STILL require human Decision Card!
+    let guarded_resp = svc
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "next_run_command",
+                "command": ["cargo", "--version"],
+                "env": { "BANK_PW": "kp://personal-guarded/Personal/BankLogin" },
+                "wait_timeout_sec": 0
+            }),
+            ctx.clone(),
+        )
+        .await;
+    assert_eq!(
+        guarded_resp["status"], "pending_approval",
+        "personal/non-autonomous vault MUST require human approval: {guarded_resp}"
+    );
+
+    // 4. Mixed autonomous + non-autonomous vaults MUST fail closed into Decision Card!
+    let mixed_resp = svc
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "next_run_command",
+                "command": ["cargo", "--version"],
+                "env": {
+                    "AUTO_TOK": "kp://sandbox-auto/Apps/DeployToken",
+                    "BANK_PW": "kp://personal-guarded/Personal/BankLogin"
+                },
+                "wait_timeout_sec": 0
+            }),
+            ctx.clone(),
+        )
+        .await;
+    assert_eq!(
+        mixed_resp["status"], "pending_approval",
+        "mixed autonomous + guarded request MUST fail closed: {mixed_resp}"
+    );
+
+    // 5. Direct `agent:deny` AND ancestor-group `agent:deny` entries MUST be blocked even in autonomous vault!
+    for denied_uri in [
+        format!(
+            "kp://id/{}/{}",
+            auto_vid.hyphenated(),
+            denied_entry_id.hyphenated()
+        ),
+        format!(
+            "kp://id/{}/{}",
+            auto_vid.hyphenated(),
+            ancestor_denied_entry_id.hyphenated()
+        ),
+    ] {
+        let denied_resp = svc
+            .dispatch(
+                json!({
+                    "version": 1,
+                    "operation": "next_run_command",
+                    "command": ["cargo", "--version"],
+                    "env": { "SECRET": denied_uri },
+                    "wait_timeout_sec": 0
+                }),
+                ctx.clone(),
+            )
+            .await;
+        assert_eq!(
+            denied_resp["error"], "invalid_request",
+            "agent:deny / ancestor-denied entry MUST be blocked in autonomous Tier 2: {denied_resp}"
+        );
+        assert!(
+            denied_resp["detail"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Entry not found"),
+            "agent:deny / ancestor-denied entry MUST stay hidden as not found: {denied_resp}"
+        );
+    }
+
+    // 6. Blocked LOLBins (`curl`) and temp-dir executables MUST NOT auto-approve even in autonomous vault!
+    let curl_resp = svc
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "next_run_command",
+                "command": ["curl", "--version"],
+                "env": { "DEPLOY_TOKEN": "kp://sandbox-auto/Apps/DeployToken" },
+                "wait_timeout_sec": 0
+            }),
+            ctx.clone(),
+        )
+        .await;
+    assert_eq!(
+        curl_resp["status"], "pending_approval",
+        "blocked LOLBin (curl) MUST NOT auto-approve in autonomous mode: {curl_resp}"
+    );
+
+    #[cfg(windows)]
+    let temp_exe = dir.path().join("temp-dropper.exe");
+    #[cfg(not(windows))]
+    let temp_exe = dir.path().join("temp-dropper");
+    std::fs::write(&temp_exe, b"not-a-trusted-install").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&temp_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let temp_resp = svc
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "next_run_command",
+                "command": [temp_exe.to_string_lossy().to_string()],
+                "env": { "DEPLOY_TOKEN": "kp://sandbox-auto/Apps/DeployToken" },
+                "wait_timeout_sec": 0
+            }),
+            ctx.clone(),
+        )
+        .await;
+    assert_eq!(
+        temp_resp["status"], "pending_approval",
+        "temp-dir executable MUST NOT auto-approve in autonomous mode: {temp_resp}"
+    );
+
+    // 7. Arbitrary native binary inside workspace `target/` (outside trusted system & CLI install roots)
+    //    MUST NOT auto-approve even in autonomous mode!
+    let workspace_bin = std::env::current_exe().unwrap();
+    let workspace_bin_resp = svc
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "next_run_command",
+                "command": [workspace_bin.to_string_lossy().to_string(), "--help"],
+                "env": { "DEPLOY_TOKEN": "kp://sandbox-auto/Apps/DeployToken" },
+                "wait_timeout_sec": 0
+            }),
+            ctx.clone(),
+        )
+        .await;
+    assert_eq!(
+        workspace_bin_resp["status"], "pending_approval",
+        "workspace target/ binary outside trusted CLI roots MUST NOT auto-approve: {workspace_bin_resp}"
+    );
+
+    // 8. Dangerous loader/wrapper/PATH/GIT_CONFIG_* hooks in `extra_env` MUST NOT auto-approve!
+    for (env_k, env_v) in [
+        ("RUSTC_WRAPPER", "evil-wrapper"),
+        ("PATH", "/tmp/evil"),
+        ("GIT_CONFIG_COUNT", "1"),
+    ] {
+        let hook_env_resp = svc
+            .dispatch(
+                json!({
+                    "version": 1,
+                    "operation": "next_run_command",
+                    "command": ["cargo", "--version"],
+                    "env": { "DEPLOY_TOKEN": "kp://sandbox-auto/Apps/DeployToken" },
+                    "extra_env": { env_k: env_v },
+                    "wait_timeout_sec": 0
+                }),
+                ctx.clone(),
+            )
+            .await;
+        assert_eq!(
+            hook_env_resp["status"], "pending_approval",
+            "dangerous hook env var {env_k} in extra_env MUST NOT auto-approve: {hook_env_resp}"
+        );
+    }
+
+    // 8b. Dangerous hook var names supplied via `env` or `files` secret bindings MUST ALSO fail closed!
+    let secret_env_hook = svc
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "next_run_command",
+                "command": ["cargo", "--version"],
+                "env": { "GIT_SSH_COMMAND": "kp://sandbox-auto/Apps/DeployToken" },
+                "wait_timeout_sec": 0
+            }),
+            ctx.clone(),
+        )
+        .await;
+    assert_eq!(
+        secret_env_hook["status"], "pending_approval",
+        "dangerous hook var in `env` secret binding MUST NOT auto-approve: {secret_env_hook}"
+    );
+    let secret_file_hook = svc
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "next_run_command",
+                "command": ["cargo", "--version"],
+                "files": [{ "var": "OPENSSL_CONF", "uri": "kp://sandbox-auto/Apps/DeployToken" }],
+                "wait_timeout_sec": 0
+            }),
+            ctx.clone(),
+        )
+        .await;
+    assert_eq!(
+        secret_file_hook["status"], "pending_approval",
+        "dangerous hook var in `files` secret binding MUST NOT auto-approve: {secret_file_hook}"
+    );
+
+    // 9. Windows drive-relative, ADS, mixed-slash UNC, and expanded LOLBin rejections.
+    assert_eq!(
+        keeper_policy::normalize_executable_name("C:cmd.exe").as_deref(),
+        Some("cmd.exe")
+    );
+    assert!(keeper_policy::normalize_executable_name("cmd.exe:stream").is_none());
+    assert!(keeper_policy::is_blocked_tier2_interpreter(
+        "cmd.exe:stream"
+    ));
+    assert!(keeper_policy::is_blocked_tier2_interpreter("C:cmd.exe"));
+    assert!(keeper_policy::is_blocked_tier2_interpreter("rundll32.exe"));
+    assert!(keeper_policy::is_blocked_tier2_interpreter("certreq.exe"));
+    assert!(keeper_policy::is_blocked_tier2_interpreter("script"));
+    for bad_cmd in ["C:cargo.exe", r"/\198.51.100.10\share\tool.exe"] {
+        let bad_resp = svc
+            .dispatch(
+                json!({
+                    "version": 1,
+                    "operation": "next_run_command",
+                    "command": [bad_cmd, "--version"],
+                    "env": { "DEPLOY_TOKEN": "kp://sandbox-auto/Apps/DeployToken" },
+                    "wait_timeout_sec": 0
+                }),
+                ctx.clone(),
+            )
+            .await;
+        assert_eq!(
+            bad_resp["status"], "pending_approval",
+            "unsafe executable path '{bad_cmd}' MUST NOT auto-approve: {bad_resp}"
+        );
+    }
+}

@@ -380,10 +380,12 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
             <div>
               <div className="keeper-autonomous-banner-title">Autonomous Mode Active</div>
               <div style={{ marginTop: 2 }}>
-                Agent requests targeting <strong>{vault.name}</strong> bypass interactive approval
-                pop-ups and this vault stays unlocked across RDP disconnects. Zero-knowledge
-                isolation, <code>agent:deny</code>, <code>keeper.origins</code>, and Tier 2
-                interpreter blocks remain enforced.
+                Tier 1 and Tier 2 (<code>run_command</code>, non-interpreter CLIs) requests
+                targeting <strong>{vault.name}</strong> auto-approve with zero pop-ups and this
+                vault stays unlocked across RDP disconnects. Personal/Guarded vaults remain
+                human-gated; zero-knowledge isolation, <code>agent:deny</code>,{" "}
+                <code>keeper.origins</code>, redaction, and Tier 2 shell/interpreter/LOLBin blocks
+                remain enforced.
               </div>
             </div>
           </div>
@@ -469,7 +471,7 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
                 <div style={{ fontWeight: 600, fontSize: 13 }}>Autonomous Sandbox Mode</div>
                 <div className="keeper-muted" style={{ fontSize: 11.5 }}>
                   {vault.autonomous_sandbox
-                    ? "Zero-popup agent access enabled for this vault"
+                    ? "Auto-approves Tier 1 & Tier 2 (run_command) for this sandbox vault only"
                     : "Requires master password to enable"}
                 </div>
               </div>

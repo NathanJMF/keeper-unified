@@ -14,8 +14,8 @@
 //! - Rejects plain `http://` everywhere unless explicitly approved as `http://127.0.0.1:<port>`,
 //!   `http://localhost:<port>`, or `http://[::1]:<port>`.
 //! - Swaps `KP_PH_<32-hex>` -> real secret on approved origins (headers, decoded->swapped->re-encoded
-//!   `Authorization: Basic`, request URI query, and buffered bodies up to 16 MiB with exact
-//!   `Content-Length` recalculation).
+//!   `Authorization: Basic`, request URI query, small buffered bodies up to 1 MiB with exact
+//!   `Content-Length` recalculation, and bounded-memory streaming request bodies up to 256 MiB).
 //! - Immediately blocks (`403 Forbidden`) and logs an [`ExfilBlockedEvent`] if ANY placeholder
 //!   (raw or inside decoded Basic auth) is sent to an unapproved origin.
 //! - Forces `Accept-Encoding: identity` upstream, decompresses `gzip`/`deflate` cleanly or fails
@@ -26,9 +26,11 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as B64_STANDARD;
@@ -39,7 +41,7 @@ use http::header::{
 };
 use http::{Method, Request, Response, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
-use hyper::body::{Bytes, Incoming};
+use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use keeper_core::redactor::SecretRedactor;
@@ -57,7 +59,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Serve
 use rustls::ServerConfig;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -72,8 +74,14 @@ use crate::tls::{
 
 /// Prefix for every high-entropy Tier 1 placeholder injected into child environments.
 pub const PLACEHOLDER_PREFIX: &str = "KP_PH_";
-/// Maximum buffered HTTP request body size through the MITM proxy (16 MiB).
-pub const MAX_PROXY_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Exact byte length of a generated placeholder (`KP_PH_` + 32 hex chars = 38 bytes).
+const PLACEHOLDER_BYTE_LEN: usize = PLACEHOLDER_PREFIX.len() + 32;
+/// Overlap bytes retained across streaming chunk boundaries to guarantee split-placeholder detection.
+const STREAM_SCAN_OVERLAP_BYTES: usize = PLACEHOLDER_BYTE_LEN - 1;
+/// Maximum HTTP request body size buffered in full before switching to bounded streaming (1 MiB).
+pub const MAX_BUFFERED_REQUEST_BODY_BYTES: usize = 1024 * 1024;
+/// Maximum HTTP request body size forwarded through the MITM proxy (256 MiB, streamed above 1 MiB).
+pub const MAX_PROXY_REQUEST_BODY_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum buffered HTTP response body size through the MITM proxy (16 MiB).
 pub const MAX_PROXY_RESPONSE_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum leaf certificate entries held in the bounded LRU cache.
@@ -442,6 +450,7 @@ struct ProxyState {
     exfil_events: Mutex<Vec<ExfilBlockedEvent>>,
     trust: TlsTrustOptions,
     upstream_timeout: Duration,
+    upstream_io_timeout: Duration,
 }
 
 impl ProxyState {
@@ -528,6 +537,16 @@ impl EgressProxyServer {
         secrets: Vec<ProxySecretMapping>,
         trust: TlsTrustOptions,
     ) -> Result<Self, TransportError> {
+        Self::start_with_io_timeout(secrets, trust, Duration::from_secs(MAX_PROXY_TIMEOUT_SECS))
+            .await
+    }
+
+    /// Starts a hardened localhost MITM proxy with an explicit upstream streaming I/O timeout.
+    pub async fn start_with_io_timeout(
+        secrets: Vec<ProxySecretMapping>,
+        trust: TlsTrustOptions,
+        upstream_io_timeout: Duration,
+    ) -> Result<Self, TransportError> {
         let ca = EphemeralCa::generate()?;
         let ca_dir = EphemeralSecretDir::create().map_err(|e| {
             TransportError::Unavailable(format!("failed to create ephemeral CA dir: {e}"))
@@ -599,6 +618,8 @@ impl EgressProxyServer {
             exfil_events: Mutex::new(Vec::new()),
             trust,
             upstream_timeout: Duration::from_secs(DEFAULT_UPSTREAM_TIMEOUT_SECS),
+            upstream_io_timeout: upstream_io_timeout
+                .max(Duration::from_secs(DEFAULT_UPSTREAM_TIMEOUT_SECS)),
         });
 
         let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| {
@@ -729,9 +750,21 @@ async fn serve_proxy_connection(stream: TcpStream, state: Arc<ProxyState>) -> Re
 }
 
 fn plain_response(status: StatusCode, body: &'static str) -> Response<Full<Bytes>> {
-    Response::builder()
+    let mut builder = Response::builder()
         .status(status)
-        .header(CONTENT_LENGTH, body.len().to_string())
+        .header(CONTENT_LENGTH, body.len().to_string());
+    if matches!(
+        status,
+        StatusCode::PAYLOAD_TOO_LARGE
+            | StatusCode::FORBIDDEN
+            | StatusCode::BAD_REQUEST
+            | StatusCode::REQUEST_TIMEOUT
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::GATEWAY_TIMEOUT
+    ) {
+        builder = builder.header(CONNECTION, "close");
+    }
+    builder
         .body(Full::new(Bytes::from_static(body.as_bytes())))
         .expect("valid plain response")
 }
@@ -803,29 +836,58 @@ async fn handle_outer_proxy_request(
         }
     }
 
-    // Buffer request & check for exfil BEFORE rejecting non-localhost plain http://, so exfil
-    // attempts over plain http:// still log an ExfilBlockedEvent!
     let method = req.method().clone();
     let path_and_query = uri
         .path_and_query()
         .map(|pq| pq.as_str().to_owned())
         .unwrap_or_else(|| "/".to_owned());
     let headers = req.headers().clone();
-    let body_bytes = match read_bounded_incoming(req.into_body(), MAX_PROXY_REQUEST_BODY_BYTES)
-        .await
-    {
-        Ok(b) => b,
+
+    let declared_content_length = match parse_validated_content_length(&headers) {
+        Ok(cl) => cl,
         Err(StatusCode::PAYLOAD_TOO_LARGE) => {
             return plain_response(
                 StatusCode::PAYLOAD_TOO_LARGE,
-                "Request body exceeds 16 MiB limit",
+                "Request body exceeds 256 MiB limit",
             );
         }
-        Err(_) => return plain_response(StatusCode::BAD_REQUEST, "Failed reading request body"),
+        Err(_) => return plain_response(StatusCode::BAD_REQUEST, "Invalid Content-Length header"),
+    };
+
+    let prefix_outcome = match timeout(
+        state.upstream_io_timeout,
+        read_request_prefix(
+            req.into_body(),
+            MAX_BUFFERED_REQUEST_BODY_BYTES,
+            MAX_PROXY_REQUEST_BODY_BYTES,
+        ),
+    )
+    .await
+    {
+        Ok(Ok(out)) => out,
+        Ok(Err(StatusCode::PAYLOAD_TOO_LARGE)) => {
+            return plain_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Request body exceeds 256 MiB limit",
+            );
+        }
+        Ok(Err(_)) => {
+            return plain_response(StatusCode::BAD_REQUEST, "Failed reading request body")
+        }
+        Err(_) => {
+            return plain_response(
+                StatusCode::REQUEST_TIMEOUT,
+                "Timed out reading request body",
+            );
+        }
     };
 
     if !state.is_explicit_plain_http_allowed(&target_host, target_port) {
         // Record exfil event if any placeholder was being sent over plain HTTP!
+        let probe_bytes = match &prefix_outcome {
+            ReadPrefixOutcome::Complete(b) => b.as_slice(),
+            ReadPrefixOutcome::Streaming { prefix, .. } => prefix.as_slice(),
+        };
         let _ = inspect_and_swap_request(
             &state,
             "http",
@@ -834,7 +896,7 @@ async fn handle_outer_proxy_request(
             method.as_str(),
             &path_and_query,
             &headers,
-            &body_bytes,
+            probe_bytes,
         );
         return plain_response(
             StatusCode::FORBIDDEN,
@@ -842,17 +904,36 @@ async fn handle_outer_proxy_request(
         );
     }
 
-    forward_mitm_http_request(
-        &state,
-        "http",
-        &target_host,
-        target_port,
-        method,
-        path_and_query,
-        headers,
-        body_bytes,
-    )
-    .await
+    match prefix_outcome {
+        ReadPrefixOutcome::Complete(body_bytes) => {
+            forward_mitm_http_request(
+                &state,
+                "http",
+                &target_host,
+                target_port,
+                method,
+                path_and_query,
+                headers,
+                body_bytes,
+            )
+            .await
+        }
+        ReadPrefixOutcome::Streaming { prefix, rest } => {
+            forward_mitm_http_request_streaming(
+                Arc::clone(&state),
+                "http",
+                &target_host,
+                target_port,
+                method,
+                path_and_query,
+                headers,
+                declared_content_length,
+                prefix,
+                rest,
+            )
+            .await
+        }
+    }
 }
 
 async fn handle_connect_request(
@@ -922,9 +1003,13 @@ async fn handle_connect_request(
             }
         });
 
-        let _ = hyper::server::conn::http1::Builder::new()
+        if let Ok(parts) = hyper::server::conn::http1::Builder::new()
             .serve_connection(TokioIo::new(tls_stream), inner_service)
-            .await;
+            .without_shutdown()
+            .await
+        {
+            graceful_close_stream(parts.io.into_inner()).await;
+        }
     });
 
     Response::builder()
@@ -972,30 +1057,76 @@ async fn handle_decrypted_https_request(
         .map(|pq| pq.as_str().to_owned())
         .unwrap_or_else(|| "/".to_owned());
     let headers = req.headers().clone();
-    let body_bytes = match read_bounded_incoming(req.into_body(), MAX_PROXY_REQUEST_BODY_BYTES)
-        .await
-    {
-        Ok(b) => b,
+
+    let declared_content_length = match parse_validated_content_length(&headers) {
+        Ok(cl) => cl,
         Err(StatusCode::PAYLOAD_TOO_LARGE) => {
             return plain_response(
                 StatusCode::PAYLOAD_TOO_LARGE,
-                "Request body exceeds 16 MiB limit",
+                "Request body exceeds 256 MiB limit",
             );
         }
-        Err(_) => return plain_response(StatusCode::BAD_REQUEST, "Failed reading request body"),
+        Err(_) => return plain_response(StatusCode::BAD_REQUEST, "Invalid Content-Length header"),
     };
 
-    forward_mitm_http_request(
-        &state,
-        "https",
-        connect_host,
-        connect_port,
-        method,
-        path_and_query,
-        headers,
-        body_bytes,
+    let prefix_outcome = match timeout(
+        state.upstream_io_timeout,
+        read_request_prefix(
+            req.into_body(),
+            MAX_BUFFERED_REQUEST_BODY_BYTES,
+            MAX_PROXY_REQUEST_BODY_BYTES,
+        ),
     )
     .await
+    {
+        Ok(Ok(out)) => out,
+        Ok(Err(StatusCode::PAYLOAD_TOO_LARGE)) => {
+            return plain_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Request body exceeds 256 MiB limit",
+            );
+        }
+        Ok(Err(_)) => {
+            return plain_response(StatusCode::BAD_REQUEST, "Failed reading request body")
+        }
+        Err(_) => {
+            return plain_response(
+                StatusCode::REQUEST_TIMEOUT,
+                "Timed out reading request body",
+            );
+        }
+    };
+
+    match prefix_outcome {
+        ReadPrefixOutcome::Complete(body_bytes) => {
+            forward_mitm_http_request(
+                &state,
+                "https",
+                connect_host,
+                connect_port,
+                method,
+                path_and_query,
+                headers,
+                body_bytes,
+            )
+            .await
+        }
+        ReadPrefixOutcome::Streaming { prefix, rest } => {
+            forward_mitm_http_request_streaming(
+                Arc::clone(&state),
+                "https",
+                connect_host,
+                connect_port,
+                method,
+                path_and_query,
+                headers,
+                declared_content_length,
+                prefix,
+                rest,
+            )
+            .await
+        }
+    }
 }
 
 struct SwappedRequest {
@@ -1364,6 +1495,716 @@ async fn forward_mitm_http_request(
     scrub_and_build_response(upstream_resp, state).await
 }
 
+const ABORT_NONE: u8 = 0;
+const ABORT_EXFIL_BLOCKED: u8 = 1;
+const ABORT_PAYLOAD_TOO_LARGE: u8 = 2;
+const ABORT_SWAP_LENGTH_MISMATCH: u8 = 3;
+const ABORT_CLIENT_READ: u8 = 4;
+
+#[derive(Debug)]
+enum StreamingAbortError {
+    ExfilBlocked,
+    PayloadTooLarge,
+    SwapLengthMismatch,
+    ClientRead,
+}
+
+impl std::fmt::Display for StreamingAbortError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ExfilBlocked => write!(f, "secret exfiltration blocked"),
+            Self::PayloadTooLarge => write!(f, "request body exceeds 256 MiB limit"),
+            Self::SwapLengthMismatch => {
+                write!(
+                    f,
+                    "variable-length placeholder swap in fixed Content-Length stream"
+                )
+            }
+            Self::ClientRead => write!(f, "client request body read failed"),
+        }
+    }
+}
+
+impl std::error::Error for StreamingAbortError {}
+
+enum ReadPrefixOutcome {
+    Complete(Vec<u8>),
+    Streaming { prefix: Vec<u8>, rest: Incoming },
+}
+
+fn parse_validated_content_length(headers: &http::HeaderMap) -> Result<Option<u64>, StatusCode> {
+    if headers.contains_key(TRANSFER_ENCODING) {
+        // RFC 9112 §6.3: reject dual Transfer-Encoding + Content-Length to prevent request smuggling.
+        if headers.contains_key(CONTENT_LENGTH) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let mut te_count = 0usize;
+        for val in headers.get_all(TRANSFER_ENCODING) {
+            let s = val.to_str().map_err(|_| StatusCode::BAD_REQUEST)?.trim();
+            if !s.eq_ignore_ascii_case("chunked") {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            te_count += 1;
+        }
+        if te_count != 1 {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        return Ok(None);
+    }
+    let mut parsed: Option<u64> = None;
+    for val in headers.get_all(CONTENT_LENGTH) {
+        let s = val.to_str().map_err(|_| StatusCode::BAD_REQUEST)?.trim();
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let n: u64 = s.parse().map_err(|_| StatusCode::BAD_REQUEST)?;
+        if let Some(prev) = parsed {
+            if prev != n {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+        } else {
+            parsed = Some(n);
+        }
+    }
+    if let Some(n) = parsed {
+        if n > MAX_PROXY_REQUEST_BODY_BYTES as u64 {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+    }
+    Ok(parsed)
+}
+
+async fn read_request_prefix(
+    mut body: Incoming,
+    buffer_threshold: usize,
+    hard_limit: usize,
+) -> Result<ReadPrefixOutcome, StatusCode> {
+    let mut out = Vec::new();
+    while let Some(frame_res) = body.frame().await {
+        let frame = frame_res.map_err(|_| StatusCode::BAD_REQUEST)?;
+        if let Some(data) = frame.data_ref() {
+            if out.len().saturating_add(data.len()) > hard_limit {
+                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+            }
+            out.extend_from_slice(data);
+            if out.len() > buffer_threshold {
+                return Ok(ReadPrefixOutcome::Streaming {
+                    prefix: out,
+                    rest: body,
+                });
+            }
+        }
+    }
+    Ok(ReadPrefixOutcome::Complete(out))
+}
+
+fn find_placeholder_prefix(haystack: &[u8]) -> Option<usize> {
+    let prefix = PLACEHOLDER_PREFIX.as_bytes();
+    if haystack.len() < prefix.len() {
+        return None;
+    }
+    let first = prefix[0];
+    let limit = haystack.len() - prefix.len();
+    let mut pos = 0;
+    while pos <= limit {
+        let rel = haystack[pos..=limit].iter().position(|&b| b == first)?;
+        let idx = pos + rel;
+        if &haystack[idx..idx + prefix.len()] == prefix {
+            return Some(idx);
+        }
+        pos = idx + 1;
+    }
+    None
+}
+
+struct StreamPlaceholderScanner {
+    state: Arc<ProxyState>,
+    scheme: String,
+    target_host: String,
+    target_port: u16,
+    method: String,
+    path_only: String,
+    target_origin: String,
+    overlap: Zeroizing<Vec<u8>>,
+    fixed_content_length: Option<u64>,
+    total_input_bytes: usize,
+}
+
+impl StreamPlaceholderScanner {
+    fn new(
+        state: Arc<ProxyState>,
+        scheme: &str,
+        target_host: &str,
+        target_port: u16,
+        method: &str,
+        path_only: &str,
+    ) -> Self {
+        Self {
+            state,
+            scheme: scheme.to_owned(),
+            target_host: target_host.to_owned(),
+            target_port,
+            method: method.to_owned(),
+            path_only: path_only.to_owned(),
+            target_origin: format_origin_string(scheme, target_host, target_port),
+            overlap: Zeroizing::new(Vec::with_capacity(STREAM_SCAN_OVERLAP_BYTES)),
+            fixed_content_length: None,
+            total_input_bytes: 0,
+        }
+    }
+
+    fn any_origin_approved(&self) -> bool {
+        self.state.placeholders.iter().any(|ph| {
+            ph.approved_origins.iter().any(|o| {
+                o.matches_request(
+                    &self.scheme,
+                    &self.target_host,
+                    self.target_port,
+                    &self.method,
+                    &self.path_only,
+                )
+            })
+        })
+    }
+
+    /// Processes a chunk through a 37-byte sliding overlap window, blocking any unapproved
+    /// placeholder (or unknown `KP_PH_` on an unapproved origin) before those bytes can ever
+    /// reach the upstream connection, and swapping approved placeholders on the fly.
+    fn process_chunk(&mut self, chunk: &[u8]) -> Result<Vec<u8>, StreamingAbortError> {
+        let mut work = Zeroizing::new(Vec::with_capacity(self.overlap.len() + chunk.len()));
+        work.extend_from_slice(&self.overlap);
+        work.extend_from_slice(chunk);
+        self.overlap.clear();
+
+        // Fast path: no `KP_PH_` prefix anywhere in `work` (typical for binary release uploads).
+        if find_placeholder_prefix(&work).is_none() {
+            let keep = work.len().min(STREAM_SCAN_OVERLAP_BYTES);
+            let emit_len = work.len() - keep;
+            self.overlap.extend_from_slice(&work[emit_len..]);
+            let mut plain = std::mem::take(&mut *work);
+            plain.truncate(emit_len);
+            return Ok(plain);
+        }
+
+        let mut out = Zeroizing::new(Vec::with_capacity(work.len()));
+        let mut i = 0usize;
+        while i < work.len() {
+            let Some(rel) = find_placeholder_prefix(&work[i..]) else {
+                let rem = work.len() - i;
+                let keep = rem.min(STREAM_SCAN_OVERLAP_BYTES);
+                let emit_end = work.len() - keep;
+                out.extend_from_slice(&work[i..emit_end]);
+                self.overlap.extend_from_slice(&work[emit_end..]);
+                break;
+            };
+            let match_start = i + rel;
+            out.extend_from_slice(&work[i..match_start]);
+
+            if work.len() - match_start < PLACEHOLDER_BYTE_LEN {
+                // Potential split placeholder at chunk tail; hold until next chunk or EOF.
+                self.overlap.extend_from_slice(&work[match_start..]);
+                break;
+            }
+
+            let candidate = &work[match_start..match_start + PLACEHOLDER_BYTE_LEN];
+            if let Some(ph) = self
+                .state
+                .placeholders
+                .iter()
+                .find(|p| p.placeholder.as_bytes() == candidate)
+            {
+                let allowed = ph.approved_origins.iter().any(|o| {
+                    o.matches_request(
+                        &self.scheme,
+                        &self.target_host,
+                        self.target_port,
+                        &self.method,
+                        &self.path_only,
+                    )
+                });
+                if !allowed {
+                    self.state.record_exfil(ExfilBlockedEvent {
+                        target_origin: self.target_origin.clone(),
+                        method: self.method.clone(),
+                        path: self.path_only.clone(),
+                        secret_label: ph.label.clone(),
+                        reason: format!(
+                            "Placeholder for '{}' ({}) blocked on unapproved origin {}",
+                            ph.label, ph.env_var, self.target_origin
+                        ),
+                    });
+                    return Err(StreamingAbortError::ExfilBlocked);
+                }
+                if self.fixed_content_length.is_some() && ph.secret.len() != PLACEHOLDER_BYTE_LEN {
+                    return Err(StreamingAbortError::SwapLengthMismatch);
+                }
+                out.extend_from_slice(ph.secret.as_bytes());
+                i = match_start + PLACEHOLDER_BYTE_LEN;
+            } else {
+                if !self.any_origin_approved() {
+                    self.state.record_exfil(ExfilBlockedEvent {
+                        target_origin: self.target_origin.clone(),
+                        method: self.method.clone(),
+                        path: self.path_only.clone(),
+                        secret_label: "unknown-placeholder".to_owned(),
+                        reason: format!(
+                            "Unknown KP_PH_ placeholder blocked on unapproved origin {}",
+                            self.target_origin
+                        ),
+                    });
+                    return Err(StreamingAbortError::ExfilBlocked);
+                }
+                out.extend_from_slice(PLACEHOLDER_PREFIX.as_bytes());
+                i = match_start + PLACEHOLDER_PREFIX.len();
+            }
+        }
+        Ok(std::mem::take(&mut *out))
+    }
+
+    fn finish(&mut self) -> Result<Vec<u8>, StreamingAbortError> {
+        if find_placeholder_prefix(&self.overlap).is_some() && !self.any_origin_approved() {
+            self.state.record_exfil(ExfilBlockedEvent {
+                target_origin: self.target_origin.clone(),
+                method: self.method.clone(),
+                path: self.path_only.clone(),
+                secret_label: "unknown-placeholder".to_owned(),
+                reason: format!(
+                    "Unknown KP_PH_ placeholder blocked on unapproved origin {}",
+                    self.target_origin
+                ),
+            });
+            self.overlap.clear();
+            return Err(StreamingAbortError::ExfilBlocked);
+        }
+        Ok(std::mem::take(&mut *self.overlap))
+    }
+}
+
+struct StreamingProxyBody {
+    initial_output: Option<Bytes>,
+    incoming: Incoming,
+    scanner: StreamPlaceholderScanner,
+    abort_reason: Arc<AtomicU8>,
+    body_completed: Arc<AtomicBool>,
+    remaining_output_bytes: Option<u64>,
+    finished: bool,
+}
+
+impl StreamingProxyBody {
+    fn set_abort(
+        &mut self,
+        code: u8,
+        err: StreamingAbortError,
+    ) -> Poll<Option<Result<Frame<Bytes>, StreamingAbortError>>> {
+        self.abort_reason.store(code, Ordering::SeqCst);
+        self.finished = true;
+        Poll::Ready(Some(Err(err)))
+    }
+}
+
+impl Body for StreamingProxyBody {
+    type Data = Bytes;
+    type Error = StreamingAbortError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let this = self.get_mut();
+        if this.finished {
+            return Poll::Ready(None);
+        }
+        if let Some(first) = this.initial_output.take() {
+            if !first.is_empty() {
+                if let Some(ref mut rem) = this.remaining_output_bytes {
+                    *rem = rem.saturating_sub(first.len() as u64);
+                }
+                return Poll::Ready(Some(Ok(Frame::data(first))));
+            }
+        }
+
+        loop {
+            match Pin::new(&mut this.incoming).poll_frame(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ok(frame))) => {
+                    let Some(data) = frame.data_ref() else {
+                        continue;
+                    };
+                    if data.is_empty() {
+                        continue;
+                    }
+                    let next_total = this.scanner.total_input_bytes.saturating_add(data.len());
+                    if next_total > MAX_PROXY_REQUEST_BODY_BYTES {
+                        return this.set_abort(
+                            ABORT_PAYLOAD_TOO_LARGE,
+                            StreamingAbortError::PayloadTooLarge,
+                        );
+                    }
+                    this.scanner.total_input_bytes = next_total;
+                    if let Some(expected_cl) = this.scanner.fixed_content_length {
+                        if (this.scanner.total_input_bytes as u64) > expected_cl {
+                            return this
+                                .set_abort(ABORT_CLIENT_READ, StreamingAbortError::ClientRead);
+                        }
+                    }
+
+                    match this.scanner.process_chunk(data) {
+                        Ok(out_bytes) => {
+                            if out_bytes.is_empty() {
+                                continue;
+                            }
+                            if let Some(ref mut rem) = this.remaining_output_bytes {
+                                *rem = rem.saturating_sub(out_bytes.len() as u64);
+                            }
+                            return Poll::Ready(Some(Ok(Frame::data(Bytes::from(out_bytes)))));
+                        }
+                        Err(StreamingAbortError::ExfilBlocked) => {
+                            return this
+                                .set_abort(ABORT_EXFIL_BLOCKED, StreamingAbortError::ExfilBlocked);
+                        }
+                        Err(StreamingAbortError::SwapLengthMismatch) => {
+                            return this.set_abort(
+                                ABORT_SWAP_LENGTH_MISMATCH,
+                                StreamingAbortError::SwapLengthMismatch,
+                            );
+                        }
+                        Err(StreamingAbortError::PayloadTooLarge) => {
+                            return this.set_abort(
+                                ABORT_PAYLOAD_TOO_LARGE,
+                                StreamingAbortError::PayloadTooLarge,
+                            );
+                        }
+                        Err(StreamingAbortError::ClientRead) => {
+                            return this
+                                .set_abort(ABORT_CLIENT_READ, StreamingAbortError::ClientRead);
+                        }
+                    }
+                }
+                Poll::Ready(Some(Err(_))) => {
+                    return this.set_abort(ABORT_CLIENT_READ, StreamingAbortError::ClientRead);
+                }
+                Poll::Ready(None) => {
+                    this.finished = true;
+                    match this.scanner.finish() {
+                        Ok(tail) => {
+                            if let Some(expected_cl) = this.scanner.fixed_content_length {
+                                if (this.scanner.total_input_bytes as u64) != expected_cl {
+                                    this.abort_reason.store(ABORT_CLIENT_READ, Ordering::SeqCst);
+                                    return Poll::Ready(Some(Err(StreamingAbortError::ClientRead)));
+                                }
+                            }
+                            if tail.is_empty() {
+                                this.body_completed.store(true, Ordering::SeqCst);
+                                return Poll::Ready(None);
+                            }
+                            if let Some(ref mut rem) = this.remaining_output_bytes {
+                                *rem = rem.saturating_sub(tail.len() as u64);
+                            }
+                            this.body_completed.store(true, Ordering::SeqCst);
+                            return Poll::Ready(Some(Ok(Frame::data(Bytes::from(tail)))));
+                        }
+                        Err(StreamingAbortError::ExfilBlocked) => {
+                            this.abort_reason
+                                .store(ABORT_EXFIL_BLOCKED, Ordering::SeqCst);
+                            return Poll::Ready(Some(Err(StreamingAbortError::ExfilBlocked)));
+                        }
+                        Err(err) => {
+                            this.abort_reason.store(ABORT_CLIENT_READ, Ordering::SeqCst);
+                            return Poll::Ready(Some(Err(err)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        if let Some(rem) = self.remaining_output_bytes {
+            SizeHint::with_exact(rem)
+        } else {
+            SizeHint::default()
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn forward_mitm_http_request_streaming(
+    state: Arc<ProxyState>,
+    scheme: &str,
+    target_host: &str,
+    target_port: u16,
+    method: Method,
+    path_and_query: String,
+    headers: http::HeaderMap,
+    declared_content_length: Option<u64>,
+    prefix: Vec<u8>,
+    rest: Incoming,
+) -> Response<Full<Bytes>> {
+    // 1. Inspect & swap URI and headers BEFORE touching upstream.
+    let mut swapped = match inspect_and_swap_request(
+        &state,
+        scheme,
+        target_host,
+        target_port,
+        method.as_str(),
+        &path_and_query,
+        &headers,
+        &[],
+    ) {
+        Ok(s) => s,
+        Err(status) => {
+            return plain_response(
+                status,
+                if status == StatusCode::FORBIDDEN {
+                    "Keeper proxy blocked secret exfiltration to unapproved origin"
+                } else {
+                    "Invalid request through Keeper proxy"
+                },
+            );
+        }
+    };
+    swapped.headers.remove(CONTENT_LENGTH);
+
+    // 2. Pre-scan the buffered ~1 MiB prefix BEFORE connecting upstream so exfil in the prefix
+    //    is blocked immediately with zero upstream network traffic.
+    let path_only = path_and_query
+        .split_once('?')
+        .map(|(p, _)| p)
+        .unwrap_or(&path_and_query);
+    let mut scanner = StreamPlaceholderScanner::new(
+        Arc::clone(&state),
+        scheme,
+        target_host,
+        target_port,
+        method.as_str(),
+        path_only,
+    );
+    scanner.total_input_bytes = prefix.len();
+    if let Some(cl) = declared_content_length {
+        if (prefix.len() as u64) > cl {
+            return plain_response(
+                StatusCode::BAD_REQUEST,
+                "Request body exceeds Content-Length",
+            );
+        }
+    }
+
+    let prefix_out = match scanner.process_chunk(&prefix) {
+        Ok(out) => out,
+        Err(StreamingAbortError::ExfilBlocked) => {
+            return plain_response(
+                StatusCode::FORBIDDEN,
+                "Keeper proxy blocked secret exfiltration to unapproved origin",
+            );
+        }
+        Err(_) => {
+            return plain_response(
+                StatusCode::BAD_REQUEST,
+                "Invalid request through Keeper proxy",
+            );
+        }
+    };
+
+    // Preserve exact Content-Length for binary uploads (required by GitHub/Forgejo release APIs)
+    // whenever the client provided Content-Length and scanning the prefix did not change byte length.
+    // Otherwise explicitly set `Transfer-Encoding: chunked` (for non-HEAD methods) so hyper streams
+    // the body rather than defaulting to `Content-Length: 0` on methods like `GET`.
+    let prefix_len_unchanged = prefix_out.len() + scanner.overlap.len() == prefix.len();
+    let remaining_output_bytes =
+        if let (Some(cl), true) = (declared_content_length, prefix_len_unchanged) {
+            scanner.fixed_content_length = Some(cl);
+            if let Ok(cl_hv) = HeaderValue::from_str(&cl.to_string()) {
+                swapped.headers.insert(CONTENT_LENGTH, cl_hv);
+            }
+            Some(cl)
+        } else {
+            if method != Method::HEAD {
+                swapped
+                    .headers
+                    .insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+            }
+            None
+        };
+    drop(prefix);
+
+    // 3. Single-resolution DNS + IP SSRF check.
+    let validated_addr = match resolve_and_validate_socket_addr(
+        target_host,
+        target_port,
+        state.upstream_timeout,
+        |ip| state.is_explicit_private_ip_allowed(scheme, target_host, target_port, ip),
+    )
+    .await
+    {
+        Ok(addr) => addr,
+        Err(TransportError::InvalidUsage(_)) => {
+            return plain_response(
+                StatusCode::FORBIDDEN,
+                "Upstream destination IP blocked by SSRF policy",
+            );
+        }
+        Err(_) => {
+            return plain_response(
+                StatusCode::BAD_GATEWAY,
+                "Failed to resolve upstream destination",
+            );
+        }
+    };
+
+    let tcp = match timeout(state.upstream_timeout, TcpStream::connect(validated_addr)).await {
+        Ok(Ok(stream)) => stream,
+        _ => {
+            return plain_response(
+                StatusCode::BAD_GATEWAY,
+                "Failed to connect to upstream destination",
+            );
+        }
+    };
+    let _ = tcp.set_nodelay(true);
+
+    let uri: Uri = match swapped.path_and_query.parse() {
+        Ok(u) => u,
+        Err(_) => return plain_response(StatusCode::BAD_REQUEST, "Invalid target URI"),
+    };
+    let mut req_builder = Request::builder().method(method).uri(uri);
+    let Some(hdrs) = req_builder.headers_mut() else {
+        return plain_response(StatusCode::INTERNAL_SERVER_ERROR, "Header builder error");
+    };
+    *hdrs = swapped.headers;
+
+    let abort_reason = Arc::new(AtomicU8::new(ABORT_NONE));
+    let body_completed = Arc::new(AtomicBool::new(false));
+    let stream_body = StreamingProxyBody {
+        initial_output: Some(Bytes::from(prefix_out)),
+        incoming: rest,
+        scanner,
+        abort_reason: Arc::clone(&abort_reason),
+        body_completed: Arc::clone(&body_completed),
+        remaining_output_bytes,
+        finished: false,
+    };
+    let upstream_req = match req_builder.body(stream_body) {
+        Ok(r) => r,
+        Err(_) => return plain_response(StatusCode::BAD_REQUEST, "Invalid upstream HTTP request"),
+    };
+
+    let (send_outcome, conn_handle) = if scheme == "https" {
+        let expected_pin = state.matching_cert_pin(scheme, target_host, target_port);
+        let (client_cfg, _verifier) =
+            match build_tls_client_config(expected_pin, vec![b"http/1.1".to_vec()], &state.trust) {
+                Ok(pair) => pair,
+                Err(_) => {
+                    return plain_response(
+                        StatusCode::BAD_GATEWAY,
+                        "Upstream TLS configuration failed",
+                    );
+                }
+            };
+        let Ok(server_name) = ServerName::try_from(target_host.to_owned()) else {
+            return plain_response(StatusCode::BAD_REQUEST, "Invalid upstream TLS SNI host");
+        };
+        let connector = TlsConnector::from(client_cfg);
+        let tls = match timeout(state.upstream_timeout, connector.connect(server_name, tcp)).await {
+            Ok(Ok(stream)) => stream,
+            _ => {
+                return plain_response(
+                    StatusCode::BAD_GATEWAY,
+                    "Upstream TLS handshake or certificate verification failed",
+                );
+            }
+        };
+        let io = TokioIo::new(tls);
+        let (mut sender, conn) = match hyper::client::conn::http1::handshake(io).await {
+            Ok(pair) => pair,
+            Err(_) => {
+                return plain_response(
+                    StatusCode::BAD_GATEWAY,
+                    "Upstream HTTP/1.1 handshake failed",
+                );
+            }
+        };
+        let handle = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let outcome = timeout(state.upstream_io_timeout, sender.send_request(upstream_req)).await;
+        (outcome, handle)
+    } else {
+        let io = TokioIo::new(tcp);
+        let (mut sender, conn) = match hyper::client::conn::http1::handshake(io).await {
+            Ok(pair) => pair,
+            Err(_) => {
+                return plain_response(
+                    StatusCode::BAD_GATEWAY,
+                    "Upstream HTTP/1.1 handshake failed",
+                );
+            }
+        };
+        let handle = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let outcome = timeout(state.upstream_io_timeout, sender.send_request(upstream_req)).await;
+        (outcome, handle)
+    };
+
+    // Always inspect streaming abort flags FIRST (fail-closed even if upstream replied early).
+    if let Some(abort_resp) = streaming_abort_response(abort_reason.load(Ordering::SeqCst)) {
+        conn_handle.abort();
+        return abort_resp;
+    }
+
+    let upstream_resp = match send_outcome {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(_)) => {
+            conn_handle.abort();
+            return plain_response(StatusCode::BAD_GATEWAY, "Upstream HTTP request failed");
+        }
+        Err(_) => {
+            conn_handle.abort();
+            return plain_response(
+                StatusCode::GATEWAY_TIMEOUT,
+                "Timed out forwarding upstream HTTP request",
+            );
+        }
+    };
+
+    let mut resp = scrub_and_build_response(upstream_resp, &state).await;
+    // Ensure the upstream connection driver task is never leaked after response handling,
+    // re-check ALL streaming abort codes fail-closed, and force `Connection: close` on the MITM
+    // side if upstream replied before request EOF.
+    let completed = body_completed.load(Ordering::SeqCst);
+    conn_handle.abort();
+    if let Some(abort_resp) = streaming_abort_response(abort_reason.load(Ordering::SeqCst)) {
+        return abort_resp;
+    }
+    if !completed {
+        resp.headers_mut()
+            .insert(CONNECTION, HeaderValue::from_static("close"));
+    }
+    resp
+}
+
+fn streaming_abort_response(code: u8) -> Option<Response<Full<Bytes>>> {
+    match code {
+        ABORT_EXFIL_BLOCKED => Some(plain_response(
+            StatusCode::FORBIDDEN,
+            "Keeper proxy blocked secret exfiltration to unapproved origin",
+        )),
+        ABORT_PAYLOAD_TOO_LARGE => Some(plain_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Request body exceeds 256 MiB limit",
+        )),
+        ABORT_SWAP_LENGTH_MISMATCH => Some(plain_response(
+            StatusCode::BAD_REQUEST,
+            "Cannot swap variable-length placeholder past 1 MiB in a fixed Content-Length stream; use chunked encoding or pass credentials in headers",
+        )),
+        ABORT_CLIENT_READ => Some(plain_response(
+            StatusCode::BAD_REQUEST,
+            "Failed reading request body",
+        )),
+        _ => None,
+    }
+}
+
 async fn scrub_and_build_response(
     upstream_resp: Response<Incoming>,
     state: &ProxyState,
@@ -1491,7 +2332,12 @@ pub async fn run_proxy_command(spec: ProxyRunSpec) -> Result<ProxyRunResult, Tra
         spec.timeout_secs.min(MAX_PROXY_TIMEOUT_SECS)
     };
 
-    let proxy = EgressProxyServer::start(spec.secrets, spec.trust).await?;
+    let proxy = EgressProxyServer::start_with_io_timeout(
+        spec.secrets,
+        spec.trust,
+        Duration::from_secs(timeout_secs),
+    )
+    .await?;
     let redactor = proxy.redactor();
 
     let mut cmd = tokio::process::Command::new(&program);
@@ -1944,6 +2790,77 @@ async fn read_bounded_incoming(
     Ok(out)
 }
 
+async fn graceful_close_stream<S>(mut stream: S)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    // Send TLS close_notify / TCP FIN first so the client observes the complete HTTP response
+    // (e.g. an early 413/403 during a streaming upload), then drain a bounded amount of in-flight
+    // client bytes so Windows/TCP does not emit a premature RST that wipes the response buffer.
+    let _ = stream.shutdown().await;
+    let _ = timeout(Duration::from_millis(200), async {
+        let mut sink = [0u8; 8192];
+        let mut drained = 0usize;
+        while drained < 256 * 1024 {
+            match stream.read(&mut sink).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => drained += n,
+            }
+        }
+    })
+    .await;
+}
+
 // Keep unused-import warning away when HeaderName is used in tests/exports.
 #[allow(dead_code)]
 fn _assert_header_name(_: HeaderName) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_validated_content_length_rejects_smuggling_and_oversized_headers() {
+        // 1. Dual Transfer-Encoding + Content-Length -> 400 Bad Request (RFC 9112 §6.3)
+        let mut h_dual = http::HeaderMap::new();
+        h_dual.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+        h_dual.insert(CONTENT_LENGTH, HeaderValue::from_static("5"));
+        assert_eq!(
+            parse_validated_content_length(&h_dual),
+            Err(StatusCode::BAD_REQUEST)
+        );
+
+        // 2. Non-chunked Transfer-Encoding -> 400 Bad Request
+        let mut h_bad_te = http::HeaderMap::new();
+        h_bad_te.insert(TRANSFER_ENCODING, HeaderValue::from_static("gzip, chunked"));
+        assert_eq!(
+            parse_validated_content_length(&h_bad_te),
+            Err(StatusCode::BAD_REQUEST)
+        );
+
+        // 3. Single chunked Transfer-Encoding -> Ok(None)
+        let mut h_chunked = http::HeaderMap::new();
+        h_chunked.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+        assert_eq!(parse_validated_content_length(&h_chunked), Ok(None));
+
+        // 4. Conflicting duplicate Content-Length -> 400 Bad Request
+        let mut h_dup = http::HeaderMap::new();
+        h_dup.append(CONTENT_LENGTH, HeaderValue::from_static("10"));
+        h_dup.append(CONTENT_LENGTH, HeaderValue::from_static("20"));
+        assert_eq!(
+            parse_validated_content_length(&h_dup),
+            Err(StatusCode::BAD_REQUEST)
+        );
+
+        // 5. Content-Length > 256 MiB -> 413 Payload Too Large
+        let mut h_huge = http::HeaderMap::new();
+        h_huge.insert(
+            CONTENT_LENGTH,
+            HeaderValue::from_str(&(MAX_PROXY_REQUEST_BODY_BYTES + 1).to_string()).unwrap(),
+        );
+        assert_eq!(
+            parse_validated_content_length(&h_huge),
+            Err(StatusCode::PAYLOAD_TOO_LARGE)
+        );
+    }
+}

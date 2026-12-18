@@ -593,7 +593,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               <SwitchRow
                                 label="Autonomous Sandbox Mode"
                                 ariaLabel={`Autonomous Sandbox Mode (${v.name})`}
-                                description="Zero-popup agent access for this vault only; stays unlocked across RDP disconnects. Zero-knowledge isolation, agent:deny, keeper.origins, and Tier 2 interpreter blocks stay enforced."
+                                description="Auto-approves Tier 1 & Tier 2 (run_command, non-interpreter CLIs) for this isolated sandbox vault only while keeping personal/Guarded vaults human-gated; stays unlocked across RDP disconnects. Zero-knowledge isolation, agent:deny, keeper.origins, redaction, and Tier 2 shell/interpreter/LOLBin blocks stay enforced."
                                 checked={Boolean(v.autonomous_sandbox)}
                                 amber
                                 onChange={(next) => {

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <?ifndef Version?>
-    <?define Version = "0.3.6.0"?>
+    <?define Version = "0.3.7.0"?>
   <?endif?>
   <?ifndef BinDir?>
     <?define BinDir = "..\..\target\staging\Release\bin"?>

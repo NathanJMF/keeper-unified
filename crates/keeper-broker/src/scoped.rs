@@ -1472,7 +1472,7 @@ impl ScopedBroker {
             }
             let all_autonomous = state
                 .workspace
-                .all_vaults_autonomous(allowed_vaults.iter().copied());
+                .all_unlocked_vaults_autonomous(allowed_vaults.iter().copied());
             let review =
                 state.workspace.requires_review(ReviewActionKey::ListVaults) && !all_autonomous;
             let used_autonomous = !review && all_autonomous;
@@ -2183,14 +2183,33 @@ impl ScopedBroker {
                 .requires_review(binding.action.kind.review_action_key())
                 || (binding.action.kind == ActionType::Results
                     && state.workspace.requires_review(ReviewActionKey::UseHttps));
-            let vault_autonomous = state.workspace.is_vault_autonomous(vault_id);
+            let vault_autonomous = state.workspace.all_unlocked_vaults_autonomous([vault_id]);
+            let mut action_clone = binding.action.clone();
             let (review, used_autonomous) = match binding.action.kind {
                 ActionType::Stdin | ActionType::NetworkPrompt => {
                     if vault_autonomous {
-                        let cmd_ok = binding.action.command.first().is_some_and(|exe| {
-                            crate::next::is_tier2_autonomous_eligible(exe, preferred_tier)
-                        });
-                        if cmd_ok {
+                        let env_safe = !action_clone
+                            .environment
+                            .iter()
+                            .any(|(k, _)| crate::next::is_blocked_tier2_autonomous_env_key(k));
+                        let resolved_exe = if env_safe {
+                            action_clone
+                                .command
+                                .first()
+                                .filter(|_| {
+                                    matches!(
+                                        preferred_tier,
+                                        None | Some(keeper_core::uri::PreferredTier::Run)
+                                    )
+                                })
+                                .and_then(|exe| {
+                                    crate::next::resolve_tier2_autonomous_system_executable(exe)
+                                })
+                        } else {
+                            None
+                        };
+                        if let Some(canon_exe) = resolved_exe {
+                            action_clone.command[0] = canon_exe;
                             (false, true)
                         } else {
                             (true, false)
@@ -2208,7 +2227,7 @@ impl ScopedBroker {
                 }
             };
             (
-                binding.action.clone(),
+                action_clone,
                 reg.name.clone(),
                 review,
                 used_autonomous,
@@ -2590,6 +2609,7 @@ impl ScopedBroker {
             pending_pin_commit,
             needs_owner_approval,
             used_autonomous,
+            pinned_autonomous_exe,
         ) = {
             let mut state = self.inner.state.lock();
             if state.workspace.session(vault_id).is_none() {
@@ -2873,7 +2893,7 @@ impl ScopedBroker {
                 }
             }
 
-            let vault_autonomous = state.workspace.is_vault_autonomous(vault_id);
+            let vault_autonomous = state.workspace.all_unlocked_vaults_autonomous([vault_id]);
             let preferred_tier = state
                 .workspace
                 .session(vault_id)
@@ -2900,26 +2920,70 @@ impl ScopedBroker {
                 }
             };
             let cert_auto_ok = prompt_cert.is_none();
-            let (needs_approval, used_autonomous) = match &usage {
-                UsageDescriptor::LocalCommand { command }
-                | UsageDescriptor::NetworkedCommand { command, .. } => {
+            let (needs_approval, used_autonomous, pinned_exe) = match &usage {
+                UsageDescriptor::LocalCommand { command } => {
                     if vault_autonomous {
-                        let cmd_ok = command.first().is_some_and(|exe| {
-                            !keeper_policy::is_blocked_tier2_interpreter(exe)
-                                && crate::next::is_tier2_autonomous_eligible(exe, preferred_tier)
-                        });
-                        if cmd_ok {
-                            (false, true)
+                        let resolved_exe = command
+                            .first()
+                            .filter(|exe| {
+                                !keeper_policy::is_blocked_tier2_interpreter(exe)
+                                    && matches!(
+                                        preferred_tier,
+                                        None | Some(keeper_core::uri::PreferredTier::Run)
+                                    )
+                            })
+                            .and_then(|exe| {
+                                crate::next::resolve_tier2_autonomous_system_executable(exe)
+                            });
+                        if let Some(canon_exe) = resolved_exe {
+                            (false, true, Some(canon_exe))
                         } else {
-                            (true, false)
+                            (true, false, None)
                         }
                     } else {
-                        (base_review, false)
+                        (base_review, false, None)
+                    }
+                }
+                UsageDescriptor::NetworkedCommand {
+                    command,
+                    prompt_variable,
+                    environment,
+                    ..
+                } => {
+                    if vault_autonomous {
+                        let env_safe =
+                            !crate::next::is_blocked_tier2_autonomous_env_key(prompt_variable)
+                                && !environment
+                                    .keys()
+                                    .any(|k| crate::next::is_blocked_tier2_autonomous_env_key(k));
+                        let resolved_exe = if env_safe {
+                            command
+                                .first()
+                                .filter(|exe| {
+                                    !keeper_policy::is_blocked_tier2_interpreter(exe)
+                                        && matches!(
+                                            preferred_tier,
+                                            None | Some(keeper_core::uri::PreferredTier::Run)
+                                        )
+                                })
+                                .and_then(|exe| {
+                                    crate::next::resolve_tier2_autonomous_system_executable(exe)
+                                })
+                        } else {
+                            None
+                        };
+                        if let Some(canon_exe) = resolved_exe {
+                            (false, true, Some(canon_exe))
+                        } else {
+                            (true, false, None)
+                        }
+                    } else {
+                        (base_review, false, None)
                     }
                 }
                 _ => {
                     if vault_autonomous && cert_auto_ok {
-                        (false, true)
+                        (false, true, None)
                     } else {
                         let auto_approved_write = if parsed_provision.is_some() {
                             (has_standing_https_write || expanded_scoped)
@@ -2954,6 +3018,7 @@ impl ScopedBroker {
                         (
                             base_review || (is_write_results && !auto_approved_write),
                             false,
+                            None,
                         )
                     }
                 }
@@ -2966,6 +3031,7 @@ impl ScopedBroker {
                 pending_pin,
                 needs_approval,
                 used_autonomous,
+                pinned_exe,
             )
         };
 
@@ -3166,7 +3232,12 @@ impl ScopedBroker {
         }
 
         match usage {
-            UsageDescriptor::LocalCommand { command } => {
+            UsageDescriptor::LocalCommand { mut command } => {
+                if let Some(canon_exe) = pinned_autonomous_exe {
+                    if let Some(first) = command.first_mut() {
+                        *first = canon_exe;
+                    }
+                }
                 let _slot = self.try_acquire_command_slot()?;
                 {
                     let state = self.inner.state.lock();
@@ -3189,12 +3260,17 @@ impl ScopedBroker {
                 self.finish_command_audit(event_id, &outcome, true)
             }
             UsageDescriptor::NetworkedCommand {
-                command,
+                mut command,
                 origin,
                 prompt_variable,
                 prompt_contains,
                 environment,
             } => {
+                if let Some(canon_exe) = pinned_autonomous_exe {
+                    if let Some(first) = command.first_mut() {
+                        *first = canon_exe;
+                    }
+                }
                 let _slot = self.try_acquire_command_slot()?;
                 {
                     let state = self.inner.state.lock();

@@ -73,10 +73,39 @@ pub const BLOCKED_TIER2_SAVED_RULE_EXECUTABLES: &[&str] = &[
     "ftp",
     "forfiles",
     "openssl",
+    "rundll32",
+    "regsvr32",
+    "msiexec",
+    "msbuild",
+    "csc",
+    "wmic",
+    "schtasks",
+    "sc",
+    "reg",
+    "script",
+    "watch",
+    "strace",
+    "ltrace",
+    "gdb",
+    "lldb",
+    "luajit",
+    "certreq",
+    "installutil",
+    "msdt",
+    "odbcconf",
+    "cmstp",
+    "coreutils",
+    "uutils",
+    "uutils-coreutils",
+    "rust-coreutils",
+    "jshell",
+    "jrunscript",
+    "apt-helper",
+    "ld.so",
 ];
 
-/// Versioned interpreter prefixes also blocked (e.g., `python3.12`, `python3.13t`, `node22`, `ruby3.3`, `php8.3`, `lua5.4`).
-const BLOCKED_VERSIONED_PREFIXES: &[&str] = &["python", "node", "ruby", "perl", "php", "lua"];
+/// Versioned interpreter prefixes also blocked (e.g., `python3.12`, `python3.13t`, `py3.12`, `node22`, `ruby3.3`, `php8.3`, `lua5.4`).
+const BLOCKED_VERSIONED_PREFIXES: &[&str] = &["python", "py", "node", "ruby", "perl", "php", "lua"];
 
 /// Execution tier governed by a [`SavedRule`] or [`SessionGrant`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -118,14 +147,21 @@ impl RuleTier {
     }
 }
 
-/// Normalizes an executable path or name down to its lowercase basename (without directory components).
+/// Normalizes an executable path or name down to its lowercase basename (without directory or Windows drive prefix).
 pub fn normalize_executable_name(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
         return None;
     }
-    let basename = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed).trim();
-    if basename.is_empty() {
+    let after_sep = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed).trim();
+    // Strip leading Windows drive-relative prefix (e.g. `C:cmd.exe` -> `cmd.exe`).
+    let bytes = after_sep.as_bytes();
+    let basename = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        after_sep[2..].trim()
+    } else {
+        after_sep
+    };
+    if basename.is_empty() || basename.contains(':') {
         return None;
     }
     Some(basename.to_ascii_lowercase())
@@ -169,6 +205,16 @@ pub fn is_blocked_tier2_interpreter(executable: &str) -> bool {
             | "mshta"
             | "wsl"
     ) {
+        return true;
+    }
+    // Block ELF dynamic linkers and shared objects (`ld.so`, `ld64.so*`, `ld-linux*`, `ld-musl*`,
+    // `*.so`, `*.so.*`), which can execute arbitrary binaries or preload libraries directly.
+    if base.ends_with(".so")
+        || base.contains(".so.")
+        || stem.starts_with("ld-linux")
+        || stem.starts_with("ld-musl")
+        || stem.starts_with("ld64.so")
+    {
         return true;
     }
     for prefix in BLOCKED_VERSIONED_PREFIXES {

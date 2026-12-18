@@ -825,6 +825,25 @@ impl Workspace {
         saw_any
     }
 
+    /// Returns `true` only when `ids` is non-empty, agent access is not paused, and EVERY
+    /// vault in `ids` is BOTH currently unlocked (`owner_session(vault_id).is_some()`) AND
+    /// registered with `autonomous_sandbox == true`.
+    ///
+    /// Fails closed (`false`) for empty iterators, locked vaults, or any mixed Autonomous + Guarded set.
+    pub fn all_unlocked_vaults_autonomous(&self, ids: impl IntoIterator<Item = Uuid>) -> bool {
+        if self.paused {
+            return false;
+        }
+        let mut saw_any = false;
+        for vault_id in ids {
+            saw_any = true;
+            if self.owner_session(vault_id).is_none() || !self.is_vault_autonomous(vault_id) {
+                return false;
+            }
+        }
+        saw_any
+    }
+
     /// Returns whether `vault_id` should auto-unlock on startup, falling back to
     /// `self.settings.start_unlocked` when per-vault `auto_unlock_on_startup` is `None`.
     pub fn effective_auto_unlock(&self, vault_id: Uuid) -> bool {

@@ -147,13 +147,19 @@ export const AutonomousModeModal: React.FC<AutonomousModeModalProps> = ({
             <strong style={{ fontSize: 12.5 }}>What Autonomous Mode permits &amp; enforces</strong>
             <ul style={{ margin: 0, paddingLeft: 18, display: "flex", flexDirection: "column", gap: 5, fontSize: 12.5 }}>
               <li>
-                Agent requests targeting <strong>{vault.name}</strong> bypass interactive approval
-                pop-ups and record an amber <strong>Autonomous</strong> audit trail badge.
+                Tier 1 (<code>http_request</code>, <code>proxy_run</code>, <code>ssh_exec</code>)
+                and Tier 2 (<code>run_command</code> with non-interpreter CLIs) requests targeting{" "}
+                <strong>{vault.name}</strong> auto-approve with zero interactive pop-ups and record
+                an amber <strong>Autonomous</strong> audit trail badge.
               </li>
               <li>
-                <strong>Zero-knowledge isolation</strong>, <code>agent:deny</code>,{" "}
-                <code>keeper.origins</code> restrictions, and Tier 2 generic interpreter blocks remain
-                strictly enforced.
+                Personal/Guarded vaults remain strictly human-gated; any request mixing this vault
+                with a Guarded vault fails closed to a full Decision Card.
+              </li>
+              <li>
+                <strong>Zero-knowledge isolation</strong>, stdout/stderr redaction,{" "}
+                <code>agent:deny</code>, <code>keeper.origins</code> restrictions, and Tier 2
+                shell/interpreter/LOLBin blocks remain strictly enforced.
               </li>
               <li>
                 This vault <strong>stays unlocked across desktop lock and RDP disconnect</strong> so
