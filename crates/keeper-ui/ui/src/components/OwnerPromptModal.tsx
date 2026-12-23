@@ -1,8 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { workspaceApi } from "../api/bridge";
 import type {
   OwnerPromptDto,
   OwnerPromptVaultSummary,
+  RemotePromptSourceDto,
   SubmitOwnerPromptPayload,
+  SubmitRemoteOwnerPromptPayload,
 } from "../types";
 import {
   formatPromptCountdown,
@@ -15,18 +18,22 @@ import {
 } from "../utils/ownerPrompt";
 import {
   AlertIcon,
+  CheckIcon,
+  ChevronDownIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
   ClockIcon,
   CloseIcon,
   FolderIcon,
+  GlobeRemoteIcon,
   KeyMarkIcon,
   LockIcon,
-  VaultIcon,
+  ShieldCheckIcon,
 } from "./Icons";
 import { MaskedSecretInput } from "./MaskedSecretInput";
 
-const ENTER_SETTLE_GUARD_MS = 300;
+export const ENTER_SETTLE_GUARD_MS = 300;
+export const REMOTE_KEYBOARD_SETTLE_GUARD_MS = 750;
 
 export interface OwnerPromptModalProps {
   prompts: OwnerPromptDto[];
@@ -36,6 +43,10 @@ export interface OwnerPromptModalProps {
   initialError?: string | null;
   initialInvalidField?: string | null;
   onSubmit: (promptId: string, payload: SubmitOwnerPromptPayload) => Promise<void>;
+  onSubmitRemote?: (
+    promptId: string,
+    payload: SubmitRemoteOwnerPromptPayload,
+  ) => Promise<void>;
   onDeny: (promptId: string, reason: string) => Promise<void>;
   onDismiss?: () => void;
   onGeneratePassword?: () => Promise<string>;
@@ -79,10 +90,22 @@ function getEphemeralFieldLabel(prompt: OwnerPromptDto): {
     default:
       return {
         label: "One-time code",
-        placeholder: "Enter code, backup code, or PIN",
+        placeholder: "Code, PIN, password, or token...",
         autoComplete: "one-time-code",
       };
   }
+}
+
+function formatTransportLabel(transport: RemotePromptSourceDto["transport"]): string {
+  if (transport === "tailscale") return "Tailscale";
+  if (transport === "loopback") return "Loopback";
+  return "LAN";
+}
+
+function formatConsumerLabel(consumerId: string): string {
+  const trimmed = consumerId.trim();
+  if (!trimmed) return trimmed;
+  return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
 }
 
 function buildInitialFieldValues(prompt: OwnerPromptDto): Record<string, string> {
@@ -123,6 +146,36 @@ function computeDeadlineMs(prompt: OwnerPromptDto): number {
   return prompt.expires_at_epoch_ms;
 }
 
+export const RemoteSourceBanner: React.FC<{ source: RemotePromptSourceDto }> = ({ source }) => {
+  const reportedHost = source.reported_host?.trim() ?? "";
+  const reportedAgent = source.reported_agent?.trim() ?? "";
+  const sameHost =
+    Boolean(reportedHost) &&
+    reportedHost.toLowerCase() === source.pairing_label.trim().toLowerCase();
+
+  let secondaryText: string | null = null;
+  if (sameHost) {
+    if (reportedAgent) {
+      secondaryText = `Agent: ${reportedAgent}`;
+    }
+  } else if (reportedHost || reportedAgent) {
+    secondaryText = `Reported by VM: ${[reportedHost, reportedAgent].filter(Boolean).join(" · ")}`;
+  }
+
+  return (
+    <div className="keeper-remote-badge" role="status" aria-label="Remote request source">
+      <div className="keeper-remote-badge-primary">
+        <GlobeRemoteIcon size={13} />
+        <span>
+          Remote · {formatTransportLabel(source.transport)} · {source.pairing_label}
+        </span>
+        <span className="keeper-quiet-tag">{source.peer_ip}</span>
+      </div>
+      {secondaryText && <div className="keeper-remote-badge-secondary">{secondaryText}</div>}
+    </div>
+  );
+};
+
 export const OwnerPromptModal: React.FC<OwnerPromptModalProps> = ({
   prompts,
   vaults,
@@ -131,6 +184,7 @@ export const OwnerPromptModal: React.FC<OwnerPromptModalProps> = ({
   initialError = null,
   initialInvalidField = null,
   onSubmit,
+  onSubmitRemote,
   onDeny,
   onDismiss,
   onGeneratePassword,
@@ -150,6 +204,7 @@ export const OwnerPromptModal: React.FC<OwnerPromptModalProps> = ({
 
   const prompt = activeIndex >= 0 ? prompts[activeIndex] : null;
   const promptId = prompt?.id ?? "";
+  const isRemoteReturn = Boolean(prompt?.remote_return_mode);
 
   const unlockedVaults = useMemo(
     () => vaults.filter((v) => !v.locked),
@@ -170,12 +225,12 @@ export const OwnerPromptModal: React.FC<OwnerPromptModalProps> = ({
     prompt ? computeDeadlineMs(prompt) : 0,
   );
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [remoteKeyboardSettled, setRemoteKeyboardSettled] = useState<boolean>(!isRemoteReturn);
 
   const openedAtMsRef = useRef<number>(Date.now());
   const firstInputRef = useRef<HTMLInputElement | null>(null);
   const firstTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
-  // Reset form state, settle timer, and focus first input whenever active prompt changes.
   useEffect(() => {
     if (!prompt) return;
     openedAtMsRef.current = Date.now();
@@ -188,24 +243,37 @@ export const OwnerPromptModal: React.FC<OwnerPromptModalProps> = ({
     setNowMs(Date.now());
     setSelectedVaultId(resolveInitialVaultId(prompt, unlockedVaults));
 
+    const remoteMode = Boolean(prompt.remote_return_mode);
+    setRemoteKeyboardSettled(!remoteMode);
+
+    let settleTimer: number | undefined;
+    if (remoteMode) {
+      settleTimer = window.setTimeout(() => {
+        setRemoteKeyboardSettled(true);
+      }, REMOTE_KEYBOARD_SETTLE_GUARD_MS);
+    }
+
     const focusTarget = firstInputRef.current ?? firstTextareaRef.current;
     if (focusTarget && !focusTarget.disabled) {
       focusTarget.focus();
     }
+    return () => {
+      if (settleTimer !== undefined) {
+        window.clearTimeout(settleTimer);
+      }
+    };
     // Intentionally keyed on promptId so background refreshes do not wipe owner typing.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [promptId]);
 
-  // Keep selectedVaultId aligned if vaults unlock/lock while the modal stays open.
   useEffect(() => {
-    if (!prompt || prompt.kind !== "vault_credential") return;
+    if (!prompt || prompt.kind !== "vault_credential" || prompt.remote_return_mode) return;
     if (selectedVaultId && unlockedVaults.some((v) => v.id === selectedVaultId)) {
       return;
     }
     setSelectedVaultId(resolveInitialVaultId(prompt, unlockedVaults));
   }, [prompt, selectedVaultId, unlockedVaults]);
 
-  // Live countdown ticker.
   useEffect(() => {
     if (!prompt) return;
     const timer = window.setInterval(() => {
@@ -214,7 +282,6 @@ export const OwnerPromptModal: React.FC<OwnerPromptModalProps> = ({
     return () => window.clearInterval(timer);
   }, [prompt, promptId]);
 
-  // Clear local secret state on unmount.
   useEffect(() => {
     return () => {
       setFieldValues({});
@@ -222,7 +289,6 @@ export const OwnerPromptModal: React.FC<OwnerPromptModalProps> = ({
     };
   }, []);
 
-  // Allow Escape anywhere in standalone popup window mode to dismiss cleanly.
   useEffect(() => {
     if (!standalone || !onDismiss) return;
     const onWindowKeyDown = (e: KeyboardEvent) => {
@@ -242,15 +308,17 @@ export const OwnerPromptModal: React.FC<OwnerPromptModalProps> = ({
   const isVaultPrompt = prompt.kind === "vault_credential";
   const vaultSpec = prompt.vault_credential;
   const ephemeralSpec = prompt.ephemeral;
+  const remoteSource = prompt.remote_source ?? null;
   const heading = getModalHeading(prompt);
   const humanizedOrigins = prompt.allowed_origins.map(humanizeOrigin);
   const remainingSec = Math.max(0, Math.ceil((deadlineMs - nowMs) / 1000));
   const isExpired = remainingSec <= 0;
   const countdownText = formatPromptCountdown(remainingSec);
-  const noUnlockedVaults = isVaultPrompt && unlockedVaults.length === 0;
+  const noUnlockedVaults = isVaultPrompt && !isRemoteReturn && unlockedVaults.length === 0;
+  const effectivePaused = !isRemoteReturn && paused;
   const isBusy = busyAction !== null;
 
-  const submitDisabled = isBusy || isExpired || paused || noUnlockedVaults;
+  const submitDisabled = isBusy || isExpired || effectivePaused || noUnlockedVaults;
 
   const handleFormKeyDown = (e: React.KeyboardEvent<HTMLFormElement>) => {
     if (e.key === "Escape" && onDismiss && !isBusy) {
@@ -259,10 +327,23 @@ export const OwnerPromptModal: React.FC<OwnerPromptModalProps> = ({
       onDismiss();
       return;
     }
+
+    const elapsed = Date.now() - openedAtMsRef.current;
+
+    // 750ms keyboard settle guard for remote popups prevents accidental typing into stolen focus.
+    if (isRemoteReturn && elapsed < REMOTE_KEYBOARD_SETTLE_GUARD_MS) {
+      if (e.key !== "Tab" && e.key !== "Shift" && e.key !== "Control" && e.key !== "Alt" && e.key !== "Meta") {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+    }
+
     if (e.key === "Enter") {
       const targetTag = (e.target as HTMLElement | null)?.tagName?.toUpperCase() ?? "";
       if (targetTag === "TEXTAREA") return;
-      if (Date.now() - openedAtMsRef.current < ENTER_SETTLE_GUARD_MS) {
+      const guardMs = isRemoteReturn ? REMOTE_KEYBOARD_SETTLE_GUARD_MS : ENTER_SETTLE_GUARD_MS;
+      if (elapsed < guardMs) {
         e.preventDefault();
         e.stopPropagation();
       }
@@ -273,7 +354,7 @@ export const OwnerPromptModal: React.FC<OwnerPromptModalProps> = ({
     e.preventDefault();
     if (isBusy) return;
 
-    if (paused) {
+    if (effectivePaused) {
       setErrorMessage("Agent access is currently paused. Resume access to continue.");
       return;
     }
@@ -285,9 +366,8 @@ export const OwnerPromptModal: React.FC<OwnerPromptModalProps> = ({
     setErrorMessage(null);
     setInvalidField(null);
 
-    let payload: SubmitOwnerPromptPayload;
     if (isVaultPrompt && vaultSpec) {
-      if (!selectedVaultId) {
+      if (!isRemoteReturn && !selectedVaultId) {
         setErrorMessage("Unlock a Keeper vault before saving this account.");
         return;
       }
@@ -316,9 +396,7 @@ export const OwnerPromptModal: React.FC<OwnerPromptModalProps> = ({
             );
             if (allowedCanonical.size > 0 && !allowedCanonical.has(normalized)) {
               setInvalidField("url");
-              setErrorMessage(
-                "Website URL must stay within the locked origin shown above.",
-              );
+              setErrorMessage("Website URL must stay within the locked origin shown above.");
               return;
             }
           }
@@ -327,26 +405,52 @@ export const OwnerPromptModal: React.FC<OwnerPromptModalProps> = ({
           submittedValues[fieldName] = spec.masked ? rawValue : checkVal;
         }
       }
-      payload = {
-        vault_id: selectedVaultId,
-        values: submittedValues,
-      };
-    } else {
-      const secretVal = ephemeralSecret;
-      if (secretVal.trim().length === 0) {
-        setInvalidField("ephemeral_secret");
-        const fieldInfo = getEphemeralFieldLabel(prompt);
-        setErrorMessage(`Enter the ${fieldInfo.label.toLowerCase()} before sending.`);
-        return;
+
+      setBusyAction("submit");
+      try {
+        if (isRemoteReturn) {
+          const remotePayload: SubmitRemoteOwnerPromptPayload = { values: submittedValues };
+          if (onSubmitRemote) {
+            await onSubmitRemote(prompt.id, remotePayload);
+          } else {
+            await workspaceApi.submitRemoteOwnerPrompt(prompt.id, remotePayload);
+          }
+        } else {
+          await onSubmit(prompt.id, {
+            vault_id: selectedVaultId,
+            values: submittedValues,
+          });
+        }
+        setFieldValues({});
+        setEphemeralSecret("");
+      } catch (err) {
+        setErrorMessage(humanizeOwnerPromptError(err));
+      } finally {
+        setBusyAction(null);
       }
-      payload = {
-        secret: secretVal,
-      };
+      return;
+    }
+
+    const secretVal = ephemeralSecret;
+    if (secretVal.trim().length === 0) {
+      setInvalidField("ephemeral_secret");
+      const fieldInfo = getEphemeralFieldLabel(prompt);
+      setErrorMessage(`Enter the ${fieldInfo.label.toLowerCase()} before sending.`);
+      return;
     }
 
     setBusyAction("submit");
     try {
-      await onSubmit(prompt.id, payload);
+      if (isRemoteReturn) {
+        const remotePayload: SubmitRemoteOwnerPromptPayload = { secret: secretVal };
+        if (onSubmitRemote) {
+          await onSubmitRemote(prompt.id, remotePayload);
+        } else {
+          await workspaceApi.submitRemoteOwnerPrompt(prompt.id, remotePayload);
+        }
+      } else {
+        await onSubmit(prompt.id, { secret: secretVal });
+      }
       setFieldValues({});
       setEphemeralSecret("");
     } catch (err) {
@@ -385,12 +489,20 @@ export const OwnerPromptModal: React.FC<OwnerPromptModalProps> = ({
       onSubmit={(e) => void handleSubmit(e)}
       noValidate
     >
-      <div className="keeper-modal-header">
-        <div className="keeper-owner-header-left">
-          <div className="keeper-section-icon keeper-owner-icon">
-            {isVaultPrompt ? <VaultIcon size={17} /> : <KeyMarkIcon size={17} />}
+      <div className="keeper-modal-head">
+        <div className="keeper-modal-head-left">
+          <div className="keeper-modal-icon-badge">
+            <KeyMarkIcon size={19} />
           </div>
-          <strong className="keeper-owner-heading">{heading}</strong>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <div className="keeper-modal-kicker">
+              <span>{heading}</span>
+              <span className="keeper-modal-caller">
+                · Requested by <span>{prompt.caller_label}</span>
+              </span>
+            </div>
+            <h2 className="keeper-modal-title">{prompt.title}</h2>
+          </div>
         </div>
 
         <div className="keeper-owner-header-right">
@@ -428,7 +540,7 @@ export const OwnerPromptModal: React.FC<OwnerPromptModalProps> = ({
           {onDismiss && (
             <button
               type="button"
-              className="keeper-btn keeper-btn-quiet keeper-owner-close-btn"
+              className="keeper-btn keeper-btn-quiet keeper-btn-icon"
               aria-label={standalone ? "Close prompt" : "Minimize prompt"}
               disabled={isBusy}
               onClick={onDismiss}
@@ -439,346 +551,349 @@ export const OwnerPromptModal: React.FC<OwnerPromptModalProps> = ({
         </div>
       </div>
 
-        <div className="keeper-modal-body keeper-owner-body">
-          <div className="keeper-owner-intro">
-            <div className="keeper-owner-attribution">
-              Requested by <span>{prompt.caller_label}</span>
-            </div>
-            <h2 className="keeper-owner-title">{prompt.title}</h2>
-            <p className="keeper-owner-reason">{prompt.reason}</p>
-          </div>
+      <div className="keeper-modal-body keeper-owner-body">
+        {remoteSource && <RemoteSourceBanner source={remoteSource} />}
 
-          {!isVaultPrompt && ephemeralSpec && (
-            <div className="keeper-owner-ephemeral-strip">
-              <span className="keeper-owner-ephemeral-meta">
-                <ClockIcon size={13} />
-                <span>
-                  Never saved · Single-use · Discarded{" "}
-                  {formatTtlDuration(ephemeralSpec.ttl_sec)} after sending
-                </span>
+        <div className="keeper-reason-box">{prompt.reason}</div>
+
+        <div className="keeper-meta-strip">
+          {humanizedOrigins.map((origin) => (
+            <span
+              key={origin.raw}
+              className="keeper-origin-chip keeper-trust-chip locked"
+              title={origin.raw}
+            >
+              <LockIcon size={12} />
+              <span>
+                {origin.schemePrefix && (
+                  <span className="keeper-origin-subtle">{origin.schemePrefix}</span>
+                )}
+                {origin.subdomainPrefix && (
+                  <span className="keeper-origin-subtle">{origin.subdomainPrefix}</span>
+                )}
+                <strong className="keeper-origin-domain">{origin.registrableDomain}</strong>
+                {origin.portSuffix && (
+                  <span className="keeper-origin-subtle">{origin.portSuffix}</span>
+                )}
               </span>
-              <span
-                className={`keeper-owner-countdown${
-                  isExpired
-                    ? " is-expired"
-                    : remainingSec <= 30
-                      ? " is-expiring"
-                      : ""
-                }`}
-              >
-                {isExpired ? "Expired" : `Respond within ${countdownText}`}
-              </span>
-            </div>
-          )}
-
-          <div className="keeper-owner-scope">
-            <div className="keeper-owner-scope-row">
-              <span className="keeper-owner-scope-label">
-                {humanizedOrigins.length > 1 ? "Locked origins" : "Locked origin"}
-              </span>
-              <div className="keeper-owner-origin-list">
-                {humanizedOrigins.map((origin) => (
-                  <span
-                    key={origin.raw}
-                    className="keeper-origin-chip"
-                    title={origin.raw}
-                  >
-                    <LockIcon size={12} className="keeper-origin-lock" />
-                    <span className="keeper-origin-host">
-                      {origin.schemePrefix && (
-                        <span className="keeper-origin-subtle">{origin.schemePrefix}</span>
-                      )}
-                      {origin.subdomainPrefix && (
-                        <span className="keeper-origin-subtle">{origin.subdomainPrefix}</span>
-                      )}
-                      <strong className="keeper-origin-domain">
-                        {origin.registrableDomain}
-                      </strong>
-                      {origin.portSuffix && (
-                        <span className="keeper-origin-subtle">{origin.portSuffix}</span>
-                      )}
-                    </span>
-                  </span>
-                ))}
-              </div>
-            </div>
-
-            {isVaultPrompt && vaultSpec && (
-              <div className="keeper-owner-scope-row">
-                <span className="keeper-owner-scope-label">Keeper folder</span>
-                <span className="keeper-folder-chip">
-                  <FolderIcon size={13} />
-                  <span>{humanizeGroupPath(vaultSpec.group_path)}</span>
-                </span>
-              </div>
-            )}
-
-            {!isVaultPrompt && ephemeralSpec?.consumer_id && (
-              <div className="keeper-owner-scope-row">
-                <span className="keeper-owner-scope-label">Target app</span>
-                <span className="keeper-owner-consumer-text">
-                  For <strong>{ephemeralSpec.consumer_id}</strong>
-                  {ephemeralSpec.consumer_id.toLowerCase() === "fish"
-                    ? " · Browser automation"
-                    : ""}
-                </span>
-              </div>
-            )}
-          </div>
-
-          {paused && (
-            <div className="keeper-owner-locked" role="status">
-              <AlertIcon size={16} />
-              <div>
-                <strong>Agent access is paused</strong>
-                <div className="keeper-muted" style={{ fontSize: 12.5 }}>
-                  Resume agent access in Keeper before submitting this request.
-                </div>
-              </div>
-            </div>
-          )}
-
-          {noUnlockedVaults && (
-            <div className="keeper-owner-locked" role="status">
-              <LockIcon size={16} />
-              <div style={{ flex: 1 }}>
-                <strong>Vault Locked</strong>
-                <div className="keeper-muted" style={{ fontSize: 12.5 }}>
-                  Unlock a KeePass vault in Keeper to save this account securely.
-                </div>
-              </div>
-              {onUnlockVault && vaults[0] && (
-                <button
-                  type="button"
-                  className="keeper-btn"
-                  onClick={() => onUnlockVault(vaults[0].id)}
-                >
-                  Unlock Vault
-                </button>
-              )}
-            </div>
-          )}
+            </span>
+          ))}
 
           {isVaultPrompt && vaultSpec && (
-            <div className="keeper-owner-fields">
-              {unlockedVaults.length > 1 && (
-                <label className="keeper-owner-field">
-                  <span className="keeper-owner-field-label">Target Vault</span>
-                  <select
-                    className="keeper-select"
-                    aria-label="Target Vault"
-                    value={selectedVaultId}
-                    disabled={isBusy}
-                    onChange={(e) => setSelectedVaultId(e.target.value)}
-                  >
-                    {unlockedVaults.map((v) => (
-                      <option key={v.id} value={v.id}>
-                        {v.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              )}
-
-              {unlockedVaults.length === 1 && selectedVaultObj && (
-                <div className="keeper-owner-vault-caption">
-                  Saving to <strong>{selectedVaultObj.name}</strong>
-                </div>
-              )}
-
-              {vaultSpec.fields.map((fieldName, idx) => {
-                const spec = getOwnerPromptFieldSpec(fieldName);
-                const inputId = `owner-prompt-field-${fieldName}`;
-                const fieldVal = fieldValues[fieldName] ?? "";
-                const isFirst = idx === 0;
-                const isInvalid = invalidField === fieldName;
-
-                return (
-                  <div key={fieldName} className="keeper-owner-field">
-                    <label htmlFor={inputId} className="keeper-owner-field-label">
-                      {spec.label}
-                      {!spec.required && (
-                        <span className="keeper-muted" style={{ fontWeight: 500 }}>
-                          {" "}
-                          (optional)
-                        </span>
-                      )}
-                    </label>
-
-                    {spec.masked ? (
-                      <MaskedSecretInput
-                        id={inputId}
-                        name={fieldName}
-                        inputRef={isFirst ? firstInputRef : undefined}
-                        value={fieldVal}
-                        onChange={(nextVal) => {
-                          setFieldValues((prev) => ({ ...prev, [fieldName]: nextVal }));
-                          if (invalidField === fieldName) setInvalidField(null);
-                        }}
-                        placeholder={spec.placeholder}
-                        ariaLabel={spec.label}
-                        autoComplete={spec.autoComplete}
-                        disabled={isBusy || noUnlockedVaults}
-                        allowGenerate={spec.allowGenerate}
-                        onGeneratePassword={onGeneratePassword}
-                        invalid={isInvalid}
-                      />
-                    ) : spec.multiline ? (
-                      <textarea
-                        ref={isFirst ? firstTextareaRef : undefined}
-                        id={inputId}
-                        name={fieldName}
-                        rows={3}
-                        className={`keeper-input keeper-owner-textarea${isInvalid ? " invalid" : ""}`}
-                        value={fieldVal}
-                        onChange={(e) => {
-                          setFieldValues((prev) => ({ ...prev, [fieldName]: e.target.value }));
-                          if (invalidField === fieldName) setInvalidField(null);
-                        }}
-                        placeholder={spec.placeholder}
-                        disabled={isBusy || noUnlockedVaults}
-                      />
-                    ) : (
-                      <input
-                        ref={isFirst ? firstInputRef : undefined}
-                        id={inputId}
-                        name={fieldName}
-                        type={spec.inputType}
-                        className={`keeper-input${isInvalid ? " invalid" : ""}`}
-                        value={fieldVal}
-                        onChange={(e) => {
-                          setFieldValues((prev) => ({ ...prev, [fieldName]: e.target.value }));
-                          if (invalidField === fieldName) setInvalidField(null);
-                        }}
-                        placeholder={spec.placeholder}
-                        autoComplete={spec.autoComplete}
-                        disabled={isBusy || noUnlockedVaults}
-                        aria-invalid={isInvalid || undefined}
-                      />
-                    )}
-                  </div>
-                );
-              })}
-            </div>
+            <span className="keeper-trust-chip">
+              <FolderIcon size={12} />
+              <span>{humanizeGroupPath(vaultSpec.group_path)}</span>
+            </span>
           )}
 
-          {!isVaultPrompt && ephemeralSpec && (
-            <div className="keeper-owner-fields">
-              <div className="keeper-owner-field">
-                <label htmlFor="owner-prompt-ephemeral-input" className="keeper-owner-field-label">
-                  {ephemeralFieldInfo.label}
-                </label>
-                <MaskedSecretInput
-                  id="owner-prompt-ephemeral-input"
-                  name="secret"
-                  inputRef={firstInputRef}
-                  value={ephemeralSecret}
-                  onChange={(nextVal) => {
-                    setEphemeralSecret(nextVal);
-                    if (invalidField === "ephemeral_secret") setInvalidField(null);
-                  }}
-                  placeholder={ephemeralFieldInfo.placeholder}
-                  ariaLabel={ephemeralFieldInfo.label}
-                  autoComplete={ephemeralFieldInfo.autoComplete}
-                  disabled={isBusy || isExpired}
-                  invalid={invalidField === "ephemeral_secret"}
-                />
-                {ephemeralSpec.secret_kind === "otp" && (
-                  <p className="keeper-owner-otp-hint">
-                    If this is a 30s authenticator code, wait for a fresh code before submitting.
-                  </p>
-                )}
+          {!isVaultPrompt && ephemeralSpec?.consumer_id && (
+            <span className="keeper-trust-chip keeper-owner-consumer-text">
+              For <strong>{formatConsumerLabel(ephemeralSpec.consumer_id)}</strong>
+            </span>
+          )}
+
+          <span
+            className={`keeper-trust-chip${
+              isExpired ? " expired" : remainingSec <= 30 ? " expiring" : ""
+            }`}
+          >
+            <ClockIcon size={12} />
+            <span>{isExpired ? "Expired" : `Respond within ${countdownText}`}</span>
+          </span>
+        </div>
+
+        {isVaultPrompt && isRemoteReturn && (
+          <div className="keeper-calm-reassurance">
+            <ShieldCheckIcon size={14} />
+            <span>
+              <strong>
+                Saves directly to {remoteSource?.pairing_label ?? "remote VM"}&apos;s Keeper vault
+              </strong>{" "}
+              — never stored on this desktop or shared in chat.
+            </span>
+          </div>
+        )}
+
+        {effectivePaused && (
+          <div className="keeper-owner-locked" role="status">
+            <AlertIcon size={16} />
+            <div>
+              <strong>Agent access is paused</strong>
+              <div className="keeper-muted" style={{ fontSize: 12 }}>
+                Resume agent access in Keeper before submitting this request.
               </div>
             </div>
-          )}
+          </div>
+        )}
 
-          {errorMessage && (
-            <div className="keeper-owner-error" role="alert">
-              <AlertIcon size={15} />
-              <span>{errorMessage}</span>
+        {noUnlockedVaults && (
+          <div className="keeper-owner-locked" role="status">
+            <LockIcon size={16} />
+            <div style={{ flex: 1 }}>
+              <strong>Vault Locked</strong>
+              <div className="keeper-muted" style={{ fontSize: 12 }}>
+                Unlock a KeePass vault in Keeper to save this account securely.
+              </div>
             </div>
-          )}
+            {onUnlockVault && vaults[0] && (
+              <button
+                type="button"
+                className="keeper-btn keeper-btn-sm"
+                onClick={() => onUnlockVault(vaults[0].id)}
+              >
+                Unlock Vault
+              </button>
+            )}
+          </div>
+        )}
 
-          <details className="keeper-event-section keeper-owner-tech">
-            <summary className="keeper-owner-tech-summary">Technical details</summary>
-            <div className="keeper-facts-grid keeper-owner-tech-grid">
-              <span className="keeper-facts-label">Prompt ID</span>
-              <span className="keeper-owner-tech-value">{prompt.id}</span>
+        {isVaultPrompt && vaultSpec && (
+          <div className="keeper-owner-fields">
+            {!isRemoteReturn && unlockedVaults.length > 1 && (
+              <label className="keeper-owner-field">
+                <span className="keeper-owner-field-label">Target Vault</span>
+                <select
+                  className="keeper-select"
+                  aria-label="Target Vault"
+                  value={selectedVaultId}
+                  disabled={isBusy}
+                  onChange={(e) => setSelectedVaultId(e.target.value)}
+                >
+                  {unlockedVaults.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
 
-              <span className="keeper-facts-label">Request Type</span>
-              <span className="keeper-owner-tech-value">{prompt.kind}</span>
+            {!isRemoteReturn && unlockedVaults.length === 1 && selectedVaultObj && (
+              <div className="keeper-muted" style={{ fontSize: 12 }}>
+                Saving to <strong style={{ color: "var(--ink)" }}>{selectedVaultObj.name}</strong>
+              </div>
+            )}
 
-              <span className="keeper-facts-label">Allowed Origins</span>
-              <span className="keeper-owner-tech-value">
-                {prompt.allowed_origins.join(", ")}
-              </span>
+            {vaultSpec.fields.map((fieldName, idx) => {
+              const spec = getOwnerPromptFieldSpec(fieldName);
+              const inputId = `owner-prompt-field-${fieldName}`;
+              const fieldVal = fieldValues[fieldName] ?? "";
+              const isFirst = idx === 0;
+              const isInvalid = invalidField === fieldName;
 
-              {isVaultPrompt && vaultSpec && (
-                <>
-                  <span className="keeper-facts-label">Folder Path</span>
-                  <span className="keeper-owner-tech-value">{vaultSpec.group_path}</span>
+              return (
+                <div key={fieldName} className="keeper-owner-field">
+                  <label htmlFor={inputId} className="keeper-owner-field-label">
+                    {spec.label}
+                    {!spec.required && (
+                      <span className="keeper-muted" style={{ fontWeight: 500 }}>
+                        {" "}
+                        (optional)
+                      </span>
+                    )}
+                  </label>
 
-                  <span className="keeper-facts-label">Fields</span>
-                  <span className="keeper-owner-tech-value">
-                    {vaultSpec.fields.join(", ")}
-                  </span>
-
-                  <span className="keeper-facts-label">Vault ID</span>
-                  <span className="keeper-owner-tech-value">
-                    {selectedVaultId || "None unlocked"}
-                  </span>
-
-                  {vaultSpec.url && (
-                    <>
-                      <span className="keeper-facts-label">Prefill URL</span>
-                      <span className="keeper-owner-tech-value">{vaultSpec.url}</span>
-                    </>
+                  {spec.masked ? (
+                    <MaskedSecretInput
+                      id={inputId}
+                      name={fieldName}
+                      inputRef={isFirst ? firstInputRef : undefined}
+                      value={fieldVal}
+                      onChange={(nextVal) => {
+                        setFieldValues((prev) => ({ ...prev, [fieldName]: nextVal }));
+                        if (invalidField === fieldName) setInvalidField(null);
+                      }}
+                      placeholder={spec.placeholder}
+                      ariaLabel={spec.label}
+                      autoComplete={spec.autoComplete}
+                      disabled={isBusy || noUnlockedVaults}
+                      allowGenerate={spec.allowGenerate}
+                      onGeneratePassword={onGeneratePassword}
+                      invalid={isInvalid}
+                    />
+                  ) : spec.multiline ? (
+                    <textarea
+                      ref={isFirst ? firstTextareaRef : undefined}
+                      id={inputId}
+                      name={fieldName}
+                      rows={3}
+                      className={`keeper-input${isInvalid ? " invalid" : ""}`}
+                      value={fieldVal}
+                      onChange={(e) => {
+                        setFieldValues((prev) => ({ ...prev, [fieldName]: e.target.value }));
+                        if (invalidField === fieldName) setInvalidField(null);
+                      }}
+                      placeholder={spec.placeholder}
+                      disabled={isBusy || noUnlockedVaults}
+                    />
+                  ) : (
+                    <input
+                      ref={isFirst ? firstInputRef : undefined}
+                      id={inputId}
+                      name={fieldName}
+                      type={spec.inputType}
+                      className={`keeper-input${isInvalid ? " invalid" : ""}`}
+                      value={fieldVal}
+                      onChange={(e) => {
+                        setFieldValues((prev) => ({ ...prev, [fieldName]: e.target.value }));
+                        if (invalidField === fieldName) setInvalidField(null);
+                      }}
+                      placeholder={spec.placeholder}
+                      autoComplete={spec.autoComplete}
+                      disabled={isBusy || noUnlockedVaults}
+                      aria-invalid={isInvalid || undefined}
+                    />
                   )}
-                </>
-              )}
+                </div>
+              );
+            })}
+          </div>
+        )}
 
-              {!isVaultPrompt && ephemeralSpec && (
-                <>
-                  <span className="keeper-facts-label">Secret Kind</span>
-                  <span className="keeper-owner-tech-value">{ephemeralSpec.secret_kind}</span>
-
-                  <span className="keeper-facts-label">Single-Use TTL</span>
-                  <span className="keeper-owner-tech-value">{ephemeralSpec.ttl_sec}s</span>
-
-                  <span className="keeper-facts-label">Consumer</span>
-                  <span className="keeper-owner-tech-value">
-                    {ephemeralSpec.consumer_id ?? "Any Tier-1 tool"}
-                  </span>
-                </>
+        {!isVaultPrompt && ephemeralSpec && (
+          <div className="keeper-owner-fields">
+            <div className="keeper-owner-field">
+              <label htmlFor="owner-prompt-ephemeral-input" className="keeper-owner-field-label">
+                {ephemeralFieldInfo.label}
+              </label>
+              <MaskedSecretInput
+                id="owner-prompt-ephemeral-input"
+                name="secret"
+                inputRef={firstInputRef}
+                value={ephemeralSecret}
+                onChange={(nextVal) => {
+                  setEphemeralSecret(nextVal);
+                  if (invalidField === "ephemeral_secret") setInvalidField(null);
+                }}
+                placeholder={ephemeralFieldInfo.placeholder}
+                ariaLabel={ephemeralFieldInfo.label}
+                autoComplete={ephemeralFieldInfo.autoComplete}
+                disabled={isBusy || isExpired}
+                invalid={invalidField === "ephemeral_secret"}
+              />
+              {ephemeralSpec.secret_kind === "otp" && (
+                <p className="keeper-owner-otp-hint">
+                  If this is a 30s authenticator code, wait for a fresh code before submitting.
+                </p>
               )}
             </div>
-          </details>
-        </div>
 
-        <div className="keeper-modal-footer keeper-owner-footer">
-          <button
-            type="button"
-            className="keeper-btn keeper-btn-quiet keeper-owner-deny-btn"
-            disabled={isBusy}
-            onClick={() => void handleDeny()}
-          >
-            {busyAction === "deny" ? "Denying…" : "Deny"}
-          </button>
-          <button
-            type="submit"
-            className="keeper-btn keeper-btn-primary"
-            disabled={submitDisabled}
-          >
-            {busyAction === "submit"
-              ? isVaultPrompt
-                ? "Saving…"
-                : "Sending…"
-              : isVaultPrompt
-                ? "Save to Keeper"
-                : "Send Once"}
-          </button>
-        </div>
-      </form>
+            <div className="keeper-calm-reassurance">
+              <ShieldCheckIcon size={14} />
+              <span>
+                <strong>Never saved · Single-use · Discarded {formatTtlDuration(ephemeralSpec.ttl_sec)} after sending</strong>{" "}
+                — never written to your vault, disk, or chat history.
+              </span>
+            </div>
+          </div>
+        )}
+
+        {isRemoteReturn && !remoteKeyboardSettled && (
+          <div className="keeper-muted" style={{ fontSize: 11.5 }} role="status">
+            Keyboard input unlocks in a moment to protect against accidental keystrokes…
+          </div>
+        )}
+
+        {errorMessage && (
+          <div className="keeper-owner-error" role="alert">
+            <AlertIcon size={15} />
+            <span>{errorMessage}</span>
+          </div>
+        )}
+
+        <details className="keeper-tech-disclosure">
+          <summary>
+            <span>Technical details</span>
+            <ChevronDownIcon size={13} />
+          </summary>
+          <div className="keeper-tech-body">
+            <span className="keeper-tech-k">Prompt ID</span>
+            <span className="keeper-tech-v">{prompt.id}</span>
+
+            <span className="keeper-tech-k">Request Type</span>
+            <span className="keeper-tech-v">{prompt.kind}</span>
+
+            <span className="keeper-tech-k">Allowed Origins</span>
+            <span className="keeper-tech-v">{prompt.allowed_origins.join(", ")}</span>
+
+            {remoteSource && (
+              <>
+                <span className="keeper-tech-k">Verified Pairing</span>
+                <span className="keeper-tech-v">
+                  {remoteSource.pairing_label} ({remoteSource.peer_ip} · {remoteSource.transport})
+                </span>
+                <span className="keeper-tech-k">Return Mode</span>
+                <span className="keeper-tech-v">Remote zero-disk handoff</span>
+              </>
+            )}
+
+            {isVaultPrompt && vaultSpec && (
+              <>
+                <span className="keeper-tech-k">Folder Path</span>
+                <span className="keeper-tech-v">{vaultSpec.group_path}</span>
+
+                <span className="keeper-tech-k">Fields</span>
+                <span className="keeper-tech-v">{vaultSpec.fields.join(", ")}</span>
+
+                {!isRemoteReturn && (
+                  <>
+                    <span className="keeper-tech-k">Vault ID</span>
+                    <span className="keeper-tech-v">{selectedVaultId || "None unlocked"}</span>
+                  </>
+                )}
+
+                {vaultSpec.url && (
+                  <>
+                    <span className="keeper-tech-k">Prefill URL</span>
+                    <span className="keeper-tech-v">{vaultSpec.url}</span>
+                  </>
+                )}
+              </>
+            )}
+
+            {!isVaultPrompt && ephemeralSpec && (
+              <>
+                <span className="keeper-tech-k">Secret Kind</span>
+                <span className="keeper-tech-v">{ephemeralSpec.secret_kind}</span>
+
+                <span className="keeper-tech-k">Single-Use TTL</span>
+                <span className="keeper-tech-v">{ephemeralSpec.ttl_sec}s</span>
+
+                <span className="keeper-tech-k">Consumer</span>
+                <span className="keeper-tech-v">
+                  {ephemeralSpec.consumer_id ?? "Any Tier-1 tool"}
+                </span>
+              </>
+            )}
+          </div>
+        </details>
+      </div>
+
+      <div className="keeper-modal-footer keeper-owner-footer">
+        <button
+          type="button"
+          className="keeper-btn keeper-btn-deny"
+          disabled={isBusy}
+          onClick={() => void handleDeny()}
+        >
+          {busyAction === "deny" ? "Denying…" : "Deny"}
+        </button>
+        <button
+          type="submit"
+          className="keeper-btn keeper-btn-primary"
+          disabled={submitDisabled}
+        >
+          {isVaultPrompt ? <ShieldCheckIcon size={14} /> : <CheckIcon size={14} />}
+          {busyAction === "submit"
+            ? isVaultPrompt
+              ? "Saving…"
+              : "Sending…"
+            : isVaultPrompt
+              ? "Save to Keeper"
+              : "Send Once"}
+        </button>
+      </div>
+    </form>
   );
 
   if (standalone) {

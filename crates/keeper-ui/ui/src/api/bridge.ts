@@ -4,9 +4,11 @@ import type {
   AccessSettingsDto,
   ActivityFilter,
   ActivityRow,
+  AddPairedRemoteUserInput,
   AgentStatusDto,
   ClientIntegrationInstallResult,
   ClipboardCopyReceipt,
+  CreatedRemotePairingDto,
   CreateEntryInput,
   CreateGroupInput,
   DenyOwnerPromptPayload,
@@ -23,16 +25,21 @@ import type {
   OwnerPromptsSnapshotDto,
   PairConsumerResponse,
   PairedConsumer,
+  PairedRemoteUserDto,
   PendingReviewItem,
+  RemoteReceiverStatusDto,
+  RemoteUserTestResultDto,
   ReviewDecisionInput,
   ReviewDecisionOutcome,
   SavedRuleDto,
   SettingsUpdateDto,
   SubmitOwnerPromptPayload,
+  SubmitRemoteOwnerPromptPayload,
   TrustedUiInteraction,
   UpdateApplyOutcome,
   UpdateCheckOutcome,
   UpdateEntryInput,
+  UpdateRemoteReceiverInput,
   VaultSummary,
 } from "../types";
 import type { BrowserMockBackend } from "./mockBackend";
@@ -320,6 +327,14 @@ export const workspaceApi = {
       () => invoke("submit_owner_prompt", { promptId, payload }),
       (mock) => mock.submitOwnerPrompt(promptId, payload),
     ),
+  submitRemoteOwnerPrompt: (
+    promptId: string,
+    payload: SubmitRemoteOwnerPromptPayload,
+  ): Promise<void> =>
+    callBackend(
+      () => invoke("submit_remote_owner_prompt", { promptId, payload }),
+      (mock) => mock.submitRemoteOwnerPrompt(promptId, payload),
+    ),
   denyOwnerPrompt: (
     promptId: string,
     reason: string = "Declined by owner",
@@ -339,6 +354,64 @@ export const workspaceApi = {
     callBackend(
       () => invoke("close_owner_prompt_window"),
       (mock) => mock.closeOwnerPromptWindow(),
+    ),
+  getRemoteReceiverStatus: (): Promise<RemoteReceiverStatusDto> =>
+    callBackend(
+      () => invoke("get_remote_receiver_status"),
+      (mock) => mock.getRemoteReceiverStatus(),
+    ),
+  updateRemoteReceiver: (
+    input: UpdateRemoteReceiverInput,
+  ): Promise<RemoteReceiverStatusDto> =>
+    callBackend(
+      () => invoke("update_remote_receiver", { input }),
+      (mock) => mock.updateRemoteReceiver(input),
+    ),
+  createRemoteReceiverPairing: (
+    label: string,
+  ): Promise<CreatedRemotePairingDto> =>
+    callBackend(
+      () => invoke("create_remote_receiver_pairing", { label }),
+      (mock) => mock.createRemoteReceiverPairing(label),
+    ),
+  copyPairingUriProtected: (uri: string): Promise<void> =>
+    callBackend(
+      () => invoke("copy_pairing_uri_protected", { uri }),
+      (mock) => mock.copyPairingUriProtected(uri),
+    ),
+  revokeRemoteReceiverPairing: (
+    id: string,
+  ): Promise<RemoteReceiverStatusDto> =>
+    callBackend(
+      () => invoke("revoke_remote_receiver_pairing", { id }),
+      (mock) => mock.revokeRemoteReceiverPairing(id),
+    ),
+  listRemoteUsers: (): Promise<PairedRemoteUserDto[]> =>
+    callBackend(
+      () => invoke("list_remote_users"),
+      (mock) => mock.listRemoteUsers(),
+    ),
+  addRemoteUser: (
+    input: AddPairedRemoteUserInput,
+  ): Promise<PairedRemoteUserDto> =>
+    callBackend(
+      () => invoke("add_remote_user", { input }),
+      (mock) => mock.addRemoteUser(input),
+    ),
+  removeRemoteUser: (alias: string): Promise<void> =>
+    callBackend(
+      () => invoke("remove_remote_user", { alias }),
+      (mock) => mock.removeRemoteUser(alias),
+    ),
+  setDefaultRemoteUser: (alias: string | null): Promise<void> =>
+    callBackend(
+      () => invoke("set_default_remote_user", { alias }),
+      (mock) => mock.setDefaultRemoteUser(alias),
+    ),
+  testRemoteUser: (alias: string): Promise<RemoteUserTestResultDto> =>
+    callBackend(
+      () => invoke("test_remote_user", { alias }),
+      (mock) => mock.testRemoteUser(alias),
     ),
   decideNextApproval: (input: NextApprovalDecisionInput): Promise<NextApprovalDecisionOutcome> =>
     callBackend(

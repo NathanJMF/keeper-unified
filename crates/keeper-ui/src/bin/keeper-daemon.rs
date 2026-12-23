@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use clap::Parser;
 use keeper_ui::daemon::{run_headless_daemon, HeadlessDaemonOptions};
 use keeper_ui::owner_plane::DEFAULT_OWNER_PLANE_BIND;
+use keeper_ui::remote_cli::{is_remote_cli_subcommand, run_remote_cli};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -68,6 +69,18 @@ struct Cli {
     /// (requires `--e2e-mode`).
     #[arg(long = "owner-plane-passphrase-stdin", hide = true)]
     owner_plane_passphrase_stdin: bool,
+
+    /// Optional Remote Prompt Receiver bind address (`IP:PORT`) override.
+    #[arg(long = "remote-receiver-bind", value_name = "IP:PORT")]
+    remote_receiver_bind: Option<String>,
+
+    /// Optional Remote Prompt Receiver owner label override.
+    #[arg(long = "remote-receiver-label", value_name = "OWNER")]
+    remote_receiver_label: Option<String>,
+
+    /// Allow loopback peers on the Remote Prompt Receiver (testing/local dev only).
+    #[arg(long = "remote-receiver-allow-loopback")]
+    remote_receiver_allow_loopback: bool,
 }
 
 impl Cli {
@@ -86,6 +99,9 @@ impl Cli {
             e2e_connect_endpoint: self.e2e_connect_endpoint,
             e2e_skip_mcp_runner: self.e2e_skip_mcp_runner,
             owner_plane_passphrase_stdin: self.owner_plane_passphrase_stdin,
+            remote_receiver_bind: self.remote_receiver_bind,
+            remote_receiver_label: self.remote_receiver_label,
+            remote_receiver_allow_loopback: self.remote_receiver_allow_loopback,
         };
         options.validate()?;
         Ok(options)
@@ -93,6 +109,27 @@ impl Cli {
 }
 
 fn main() -> ExitCode {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if is_remote_cli_subcommand(&raw_args) {
+        let rt = match tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(err) => {
+                eprintln!("keeper-daemon failed to initialize async runtime: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        return match rt.block_on(run_remote_cli(&raw_args)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("keeper-daemon error: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     let cli = Cli::parse();
     let options = match cli.into_options() {
         Ok(opts) => opts,

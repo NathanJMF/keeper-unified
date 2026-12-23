@@ -132,4 +132,77 @@ describe("workspaceApi v0.3.1 Tauri IPC contract", () => {
     await workspaceApi.closeOwnerPromptWindow();
     expect(invokeMock).toHaveBeenLastCalledWith("close_owner_prompt_window");
   });
+
+  it("invokes exact v0.5.0 Remote User Prompts Tauri commands", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    invokeMock.mockResolvedValue({});
+
+    await workspaceApi.submitRemoteOwnerPrompt("550e8400-e29b-41d4-a716-446655440000", {
+      values: { username: "alice@example.com", password: "demo-password" },
+    });
+    expect(invokeMock).toHaveBeenLastCalledWith("submit_remote_owner_prompt", {
+      promptId: "550e8400-e29b-41d4-a716-446655440000",
+      payload: { values: { username: "alice@example.com", password: "demo-password" } },
+    });
+
+    await workspaceApi.getRemoteReceiverStatus();
+    expect(invokeMock).toHaveBeenLastCalledWith("get_remote_receiver_status");
+
+    await workspaceApi.updateRemoteReceiver({
+      enabled: true,
+      owner_label: "alice",
+      bind_addr: "192.168.50.10:49321",
+      advertise_host: "192.168.50.10",
+      allow_loopback: false,
+    });
+    expect(invokeMock).toHaveBeenLastCalledWith("update_remote_receiver", {
+      input: {
+        enabled: true,
+        owner_label: "alice",
+        bind_addr: "192.168.50.10:49321",
+        advertise_host: "192.168.50.10",
+        allow_loopback: false,
+      },
+    });
+
+    await workspaceApi.createRemoteReceiverPairing("dev-vm-01");
+    expect(invokeMock).toHaveBeenLastCalledWith("create_remote_receiver_pairing", {
+      label: "dev-vm-01",
+    });
+
+    await workspaceApi.copyPairingUriProtected(
+      "keeper-pair://v1?user=alice&url=https://192.168.50.10:49321&pin=0&token=kp_rt_test",
+    );
+    expect(invokeMock).toHaveBeenLastCalledWith("copy_pairing_uri_protected", {
+      uri: "keeper-pair://v1?user=alice&url=https://192.168.50.10:49321&pin=0&token=kp_rt_test",
+    });
+
+    await workspaceApi.revokeRemoteReceiverPairing("pair-vm-01");
+    expect(invokeMock).toHaveBeenLastCalledWith("revoke_remote_receiver_pairing", {
+      id: "pair-vm-01",
+    });
+
+    await workspaceApi.listRemoteUsers();
+    expect(invokeMock).toHaveBeenLastCalledWith("list_remote_users");
+
+    await workspaceApi.addRemoteUser({
+      pairing_uri: "keeper-pair://v1?user=alice&url=https://192.168.50.10:49321&pin=0&token=kp_rt_test",
+      set_default: true,
+    });
+    expect(invokeMock).toHaveBeenLastCalledWith("add_remote_user", {
+      input: {
+        pairing_uri: "keeper-pair://v1?user=alice&url=https://192.168.50.10:49321&pin=0&token=kp_rt_test",
+        set_default: true,
+      },
+    });
+
+    await workspaceApi.removeRemoteUser("alice");
+    expect(invokeMock).toHaveBeenLastCalledWith("remove_remote_user", { alias: "alice" });
+
+    await workspaceApi.setDefaultRemoteUser("bob");
+    expect(invokeMock).toHaveBeenLastCalledWith("set_default_remote_user", { alias: "bob" });
+
+    await workspaceApi.testRemoteUser("bob");
+    expect(invokeMock).toHaveBeenLastCalledWith("test_remote_user", { alias: "bob" });
+  });
 });

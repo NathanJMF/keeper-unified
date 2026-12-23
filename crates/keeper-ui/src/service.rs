@@ -10,8 +10,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use keeper_broker::{
     ConsumerScope, OwnerPromptDto, OwnerPromptError, OwnerPromptOutcome, OwnerPromptSubmission,
-    OwnerPromptVaultDto, OwnerPromptsListDto,
+    OwnerPromptVaultDto, OwnerPromptsListDto, RemoteOwnerPromptSubmission,
 };
+use keeper_core::remote::RemotePromptSource;
 use parking_lot::RwLock;
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -37,6 +38,8 @@ pub const MIN_DAYS_SETTING: u16 = 1;
 pub const MAX_DAYS_SETTING: u16 = 365;
 /// Auto-clear window for copied passwords in seconds.
 pub const PASSWORD_CLIPBOARD_TTL_SECS: u64 = 30;
+/// Auto-clear window for copied one-time pairing URIs in seconds.
+pub const PAIRING_CLIPBOARD_TTL_SECS: u64 = 60;
 /// Length of generated owner prompt passwords (shared 24-char unambiguous CSPRNG spec).
 pub const OWNER_GENERATED_PASSWORD_LEN: usize = 24;
 
@@ -479,6 +482,14 @@ pub struct AccessSettingsDto {
     pub auto_approve_unscoped_edits: bool,
     #[serde(default)]
     pub auto_approve_tier2: bool,
+    #[serde(default)]
+    pub auto_lock_idle_minutes: Option<u32>,
+    #[serde(default)]
+    pub lock_on_sleep: bool,
+    #[serde(default = "default_true_bool")]
+    pub allow_owner_prompts: bool,
+    #[serde(default = "default_true_bool")]
+    pub autofill_totp: bool,
     pub token_lifespan_days: u16,
     pub retention_days: u16,
     pub start_on_startup: bool,
@@ -509,6 +520,18 @@ pub struct SettingsUpdateDto {
     pub toggle_token_danger: Option<(String, bool)>,
     #[serde(default)]
     pub auto_approve_tier2: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_nullable_u32"
+    )]
+    pub auto_lock_idle_minutes: Option<Option<u32>>,
+    #[serde(default)]
+    pub lock_on_sleep: Option<bool>,
+    #[serde(default)]
+    pub allow_owner_prompts: Option<bool>,
+    #[serde(default)]
+    pub autofill_totp: Option<bool>,
     pub token_lifespan_days: Option<u16>,
     pub retention_days: Option<u16>,
     pub start_on_startup: Option<bool>,
@@ -543,8 +566,156 @@ pub struct AgentStatusDto {
     pub tray_tooltip: String,
 }
 
+fn default_true_bool() -> bool {
+    true
+}
+
+fn deserialize_optional_nullable_u32<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<u32>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<u32>::deserialize(deserializer).map(Some)
+}
+
 fn default_session_lock_state() -> String {
     "unlocked".to_owned()
+}
+
+/// Non-secret summary of a per-VM Remote Receiver pairing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemotePairingSummaryDto {
+    pub id: String,
+    pub label: String,
+    pub created_at: String,
+}
+
+/// Non-secret status of the local Remote User Prompt Receiver.
+///
+/// SECURITY: Never includes plaintext tokens or pairing URIs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteReceiverStatusDto {
+    pub enabled: bool,
+    pub running: bool,
+    pub paused: bool,
+    pub owner_label: String,
+    pub bind_addr: String,
+    pub advertise_host: String,
+    pub port: u16,
+    pub allow_loopback: bool,
+    pub cert_sha256: String,
+    pub pairings: Vec<RemotePairingSummaryDto>,
+    pub last_error: Option<String>,
+}
+
+/// One-time receipt returned when creating a new per-VM Remote Receiver pairing.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatedRemotePairingDto {
+    pub pairing: RemotePairingSummaryDto,
+    pub pairing_uri: String,
+}
+
+impl Drop for CreatedRemotePairingDto {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.pairing_uri);
+    }
+}
+
+impl std::fmt::Debug for CreatedRemotePairingDto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreatedRemotePairingDto")
+            .field("pairing", &self.pairing)
+            .field("pairing_uri", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Input payload for updating and starting/stopping the local Remote User Prompt Receiver.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateRemoteReceiverInput {
+    pub enabled: bool,
+    pub owner_label: String,
+    pub bind_addr: String,
+    #[serde(default)]
+    pub advertise_host: Option<String>,
+    #[serde(default)]
+    pub allow_loopback: Option<bool>,
+}
+
+/// Non-secret summary of a paired Remote User (sender side).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairedRemoteUserDto {
+    pub alias: String,
+    pub display_name: String,
+    pub endpoint_url: String,
+    pub cert_sha256: String,
+    pub is_default: bool,
+    pub allow_loopback: bool,
+    pub created_at: String,
+}
+
+/// Input payload for pairing a new Remote User via `pairing_uri` or manual fields.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddPairedRemoteUserInput {
+    #[serde(default)]
+    pub pairing_uri: Option<String>,
+    #[serde(default)]
+    pub alias: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub endpoint_url: Option<String>,
+    #[serde(default)]
+    pub cert_sha256: Option<String>,
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub set_default: Option<bool>,
+    #[serde(default)]
+    pub allow_loopback: Option<bool>,
+}
+
+impl Drop for AddPairedRemoteUserInput {
+    fn drop(&mut self) {
+        if let Some(ref mut uri) = self.pairing_uri {
+            zeroize::Zeroize::zeroize(uri);
+        }
+        if let Some(ref mut tok) = self.token {
+            zeroize::Zeroize::zeroize(tok);
+        }
+    }
+}
+
+impl std::fmt::Debug for AddPairedRemoteUserInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AddPairedRemoteUserInput")
+            .field(
+                "pairing_uri",
+                &self.pairing_uri.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("alias", &self.alias)
+            .field("display_name", &self.display_name)
+            .field("endpoint_url", &self.endpoint_url)
+            .field("cert_sha256", &self.cert_sha256)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("set_default", &self.set_default)
+            .field("allow_loopback", &self.allow_loopback)
+            .finish()
+    }
+}
+
+/// Connectivity test result returned by `test_remote_user`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteUserTestResultDto {
+    pub alias: String,
+    pub reachable: bool,
+    pub latency_ms: Option<u64>,
+    pub owner_label: Option<String>,
+    pub pairing_label: Option<String>,
+    pub remote_version: Option<String>,
+    pub transport: Option<String>,
+    pub error: Option<String>,
 }
 
 /// Owner decision applied to a pending Keeper Next JIT approval card.
@@ -580,6 +751,10 @@ pub struct NextPendingApprovalDto {
     pub consumer_id: Option<String>,
     pub status: String,
     pub expires_at_unix: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_source: Option<RemotePromptSource>,
+    #[serde(default)]
+    pub remote_return_mode: bool,
 }
 
 /// IPC payload submitted by the owner when deciding a Keeper Next JIT approval card.
@@ -1000,6 +1175,11 @@ pub trait WorkspaceService: Send + Sync {
         prompt_id: Uuid,
         submission: OwnerPromptSubmission,
     ) -> Result<OwnerPromptOutcome, ServiceError>;
+    async fn submit_remote_owner_prompt(
+        &self,
+        prompt_id: Uuid,
+        submission: RemoteOwnerPromptSubmission,
+    ) -> Result<(), ServiceError>;
     async fn deny_owner_prompt(
         &self,
         prompt_id: Uuid,
@@ -1008,6 +1188,28 @@ pub trait WorkspaceService: Send + Sync {
     async fn generate_owner_password(&self) -> Result<Zeroizing<String>, ServiceError> {
         Ok(generate_unambiguous_owner_password())
     }
+    async fn get_remote_receiver_status(&self) -> Result<RemoteReceiverStatusDto, ServiceError>;
+    async fn update_remote_receiver(
+        &self,
+        input: UpdateRemoteReceiverInput,
+    ) -> Result<RemoteReceiverStatusDto, ServiceError>;
+    async fn create_remote_receiver_pairing(
+        &self,
+        label: &str,
+    ) -> Result<CreatedRemotePairingDto, ServiceError>;
+    async fn copy_pairing_uri_protected(&self, uri: SecretInput) -> Result<(), ServiceError>;
+    async fn revoke_remote_receiver_pairing(
+        &self,
+        id: &str,
+    ) -> Result<RemoteReceiverStatusDto, ServiceError>;
+    async fn list_remote_users(&self) -> Result<Vec<PairedRemoteUserDto>, ServiceError>;
+    async fn add_remote_user(
+        &self,
+        input: AddPairedRemoteUserInput,
+    ) -> Result<PairedRemoteUserDto, ServiceError>;
+    async fn remove_remote_user(&self, alias: &str) -> Result<(), ServiceError>;
+    async fn set_default_remote_user(&self, alias: Option<&str>) -> Result<(), ServiceError>;
+    async fn test_remote_user(&self, alias: &str) -> Result<RemoteUserTestResultDto, ServiceError>;
     async fn list_saved_rules(&self) -> Result<Vec<SavedRuleDto>, ServiceError>;
     async fn set_saved_rule_enabled(
         &self,
@@ -2797,6 +2999,23 @@ impl WorkspaceService for MockWorkspaceService {
         if let Some(val) = patch.auto_approve_tier2 {
             s.auto_approve_tier2 = val;
         }
+        if let Some(val) = patch.auto_lock_idle_minutes {
+            if val == Some(0) {
+                return Err(ServiceError::Validation(
+                    "Idle auto-lock timeout must be at least 1 minute.".to_owned(),
+                ));
+            }
+            s.auto_lock_idle_minutes = val;
+        }
+        if let Some(val) = patch.lock_on_sleep {
+            s.lock_on_sleep = val;
+        }
+        if let Some(val) = patch.allow_owner_prompts {
+            s.allow_owner_prompts = val;
+        }
+        if let Some(val) = patch.autofill_totp {
+            s.autofill_totp = val;
+        }
         if let Some(days) = patch.token_lifespan_days {
             if !(MIN_DAYS_SETTING..=MAX_DAYS_SETTING).contains(&days) {
                 return Err(ServiceError::Validation(format!(
@@ -3364,6 +3583,21 @@ impl WorkspaceService for MockWorkspaceService {
         }
     }
 
+    async fn submit_remote_owner_prompt(
+        &self,
+        prompt_id: Uuid,
+        _submission: RemoteOwnerPromptSubmission,
+    ) -> Result<(), ServiceError> {
+        let mut state = self.state.write();
+        let Some(pos) = state.owner_prompts.iter().position(|p| p.id == prompt_id) else {
+            return Err(ServiceError::NotFound(format!(
+                "Owner prompt '{prompt_id}' was not found."
+            )));
+        };
+        state.owner_prompts.remove(pos);
+        Ok(())
+    }
+
     async fn deny_owner_prompt(
         &self,
         prompt_id: Uuid,
@@ -3381,6 +3615,123 @@ impl WorkspaceService for MockWorkspaceService {
 
     async fn generate_owner_password(&self) -> Result<Zeroizing<String>, ServiceError> {
         Ok(generate_unambiguous_owner_password())
+    }
+
+    async fn get_remote_receiver_status(&self) -> Result<RemoteReceiverStatusDto, ServiceError> {
+        Ok(RemoteReceiverStatusDto {
+            enabled: false,
+            running: false,
+            paused: false,
+            owner_label: "owner".to_owned(),
+            bind_addr: "127.0.0.1:17435".to_owned(),
+            advertise_host: "127.0.0.1".to_owned(),
+            port: 17435,
+            allow_loopback: false,
+            cert_sha256: String::new(),
+            pairings: Vec::new(),
+            last_error: None,
+        })
+    }
+
+    async fn update_remote_receiver(
+        &self,
+        input: UpdateRemoteReceiverInput,
+    ) -> Result<RemoteReceiverStatusDto, ServiceError> {
+        Ok(RemoteReceiverStatusDto {
+            enabled: input.enabled,
+            running: input.enabled,
+            paused: false,
+            owner_label: input.owner_label,
+            bind_addr: input.bind_addr,
+            advertise_host: input
+                .advertise_host
+                .unwrap_or_else(|| "127.0.0.1".to_owned()),
+            port: 17435,
+            allow_loopback: input.allow_loopback.unwrap_or(false),
+            cert_sha256: "0".repeat(64),
+            pairings: Vec::new(),
+            last_error: None,
+        })
+    }
+
+    async fn create_remote_receiver_pairing(
+        &self,
+        label: &str,
+    ) -> Result<CreatedRemotePairingDto, ServiceError> {
+        let id = Uuid::new_v4().hyphenated().to_string();
+        Ok(CreatedRemotePairingDto {
+            pairing: RemotePairingSummaryDto {
+                id,
+                label: label.to_owned(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+            },
+            pairing_uri: "keeper-pair://v1?user=owner&url=https://127.0.0.1:17435&pin=0000000000000000000000000000000000000000000000000000000000000000&token=kp_rt_mock_pairing_token_0123456789abcdefgh".to_owned(),
+        })
+    }
+
+    async fn copy_pairing_uri_protected(&self, uri: SecretInput) -> Result<(), ServiceError> {
+        let mut guard = self.state.write();
+        if guard.desktop_locked {
+            return Err(ServiceError::Locked("Desktop session is locked.".into()));
+        }
+        let now = current_epoch_secs();
+        guard
+            .clipboard
+            .set(Zeroizing::new(uri.as_str().to_owned()), now);
+        Ok(())
+    }
+
+    async fn revoke_remote_receiver_pairing(
+        &self,
+        _id: &str,
+    ) -> Result<RemoteReceiverStatusDto, ServiceError> {
+        self.get_remote_receiver_status().await
+    }
+
+    async fn list_remote_users(&self) -> Result<Vec<PairedRemoteUserDto>, ServiceError> {
+        Ok(Vec::new())
+    }
+
+    async fn add_remote_user(
+        &self,
+        input: AddPairedRemoteUserInput,
+    ) -> Result<PairedRemoteUserDto, ServiceError> {
+        Ok(PairedRemoteUserDto {
+            alias: input.alias.clone().unwrap_or_else(|| "alice".to_owned()),
+            display_name: input
+                .display_name
+                .clone()
+                .unwrap_or_else(|| "Alice".to_owned()),
+            endpoint_url: input
+                .endpoint_url
+                .clone()
+                .unwrap_or_else(|| "https://192.168.50.10:17435".to_owned()),
+            cert_sha256: input.cert_sha256.clone().unwrap_or_else(|| "0".repeat(64)),
+            is_default: input.set_default.unwrap_or(false),
+            allow_loopback: input.allow_loopback.unwrap_or(false),
+            created_at: chrono::Utc::now().to_rfc3339(),
+        })
+    }
+
+    async fn remove_remote_user(&self, _alias: &str) -> Result<(), ServiceError> {
+        Ok(())
+    }
+
+    async fn set_default_remote_user(&self, _alias: Option<&str>) -> Result<(), ServiceError> {
+        Ok(())
+    }
+
+    async fn test_remote_user(&self, alias: &str) -> Result<RemoteUserTestResultDto, ServiceError> {
+        Ok(RemoteUserTestResultDto {
+            alias: alias.to_owned(),
+            reachable: true,
+            latency_ms: Some(12),
+            owner_label: Some(alias.to_owned()),
+            pairing_label: Some("demo-vm".to_owned()),
+            remote_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            transport: Some("tailscale".to_owned()),
+            error: None,
+        })
     }
 }
 
@@ -3929,6 +4280,8 @@ fn build_mock_next_approvals(now_secs: i64) -> Vec<NextPendingApprovalDto> {
             consumer_id: None,
             status: "pending".into(),
             expires_at_unix: now_secs + 300,
+            remote_source: None,
+            remote_return_mode: false,
         },
         NextPendingApprovalDto {
             request_id: "next-req-tier2-02".into(),
@@ -3947,6 +4300,8 @@ fn build_mock_next_approvals(now_secs: i64) -> Vec<NextPendingApprovalDto> {
             consumer_id: None,
             status: "pending".into(),
             expires_at_unix: now_secs + 300,
+            remote_source: None,
+            remote_return_mode: false,
         },
     ]
 }
@@ -4231,6 +4586,10 @@ fn build_default_settings() -> AccessSettingsDto {
         auto_approve_expanded_scoped_actions: false,
         auto_approve_unscoped_edits: false,
         auto_approve_tier2: false,
+        auto_lock_idle_minutes: None,
+        lock_on_sleep: false,
+        allow_owner_prompts: true,
+        autofill_totp: true,
         token_lifespan_days: DEFAULT_TOKEN_LIFESPAN_DAYS,
         retention_days: 30,
         start_on_startup: false,

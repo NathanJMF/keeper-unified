@@ -986,6 +986,18 @@ pub struct AccessSettings {
     /// Opt-in flag allowing auto-approval for Tier 2 Command Runner (strictly `false` by default).
     #[serde(default)]
     pub auto_approve_tier2: bool,
+    /// Optional idle auto-lock timeout in minutes (`None` = disabled by default).
+    #[serde(default)]
+    pub auto_lock_idle_minutes: Option<u32>,
+    /// Whether to lock non-autonomous vaults on OS sleep / desktop lock (`false` by default).
+    #[serde(default)]
+    pub lock_on_sleep: bool,
+    /// Whether agents may prompt the owner for new credentials or one-time secrets (`true` by default).
+    #[serde(default = "default_true")]
+    pub allow_owner_prompts: bool,
+    /// Whether agents may resolve `#totp` codes from allowed entries (`true` by default).
+    #[serde(default = "default_true")]
+    pub autofill_totp: bool,
 }
 
 impl Default for AccessSettings {
@@ -1018,6 +1030,10 @@ impl Default for AccessSettings {
             auto_approve_expanded_scoped_actions: false,
             auto_approve_unscoped_edits: false,
             auto_approve_tier2: false,
+            auto_lock_idle_minutes: None,
+            lock_on_sleep: false,
+            allow_owner_prompts: true,
+            autofill_totp: true,
         }
     }
 }
@@ -1047,6 +1063,11 @@ impl AccessSettings {
         if self.endpoint.is_none() && self.uid.is_some() {
             return Err(PolicyError::Settings(
                 "uid cannot be set without endpoint".to_owned(),
+            ));
+        }
+        if matches!(self.auto_lock_idle_minutes, Some(0)) {
+            return Err(PolicyError::Settings(
+                "auto_lock_idle_minutes must be at least 1 when set".to_owned(),
             ));
         }
         self.review_actions = normalize_review_actions(&self.review_actions)?;
@@ -1397,5 +1418,54 @@ impl DesktopNotificationsStore {
                 desktop_notifications: enabled,
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn access_settings_v050_defaults_and_backward_compat_deserialization() {
+        let defaults = AccessSettings::default();
+        assert_eq!(defaults.auto_lock_idle_minutes, None);
+        assert!(!defaults.lock_on_sleep);
+        assert!(defaults.allow_owner_prompts);
+        assert!(defaults.autofill_totp);
+
+        // Legacy access.json without the 4 v0.5.0 fields deserializes with safe defaults.
+        let legacy_json = r#"{
+            "mode": "Review all",
+            "retention_days": 30,
+            "start_unlocked": true,
+            "agent_paused": false
+        }"#;
+        let mut parsed: AccessSettings = serde_json::from_str(legacy_json).unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(parsed.auto_lock_idle_minutes, None);
+        assert!(!parsed.lock_on_sleep);
+        assert!(parsed.allow_owner_prompts);
+        assert!(parsed.autofill_totp);
+        assert!(!parsed.agent_paused);
+
+        // Explicit values round-trip cleanly.
+        parsed.auto_lock_idle_minutes = Some(15);
+        parsed.lock_on_sleep = true;
+        parsed.allow_owner_prompts = false;
+        parsed.autofill_totp = false;
+        parsed.validate().unwrap();
+        let serialized = serde_json::to_string(&parsed).unwrap();
+        let reparsed: AccessSettings = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(reparsed.auto_lock_idle_minutes, Some(15));
+        assert!(reparsed.lock_on_sleep);
+        assert!(!reparsed.allow_owner_prompts);
+        assert!(!reparsed.autofill_totp);
+
+        // auto_lock_idle_minutes = Some(0) is rejected on validate().
+        let mut invalid = AccessSettings {
+            auto_lock_idle_minutes: Some(0),
+            ..AccessSettings::default()
+        };
+        assert!(invalid.validate().is_err());
     }
 }

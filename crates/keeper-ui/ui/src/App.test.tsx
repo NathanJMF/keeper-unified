@@ -227,7 +227,7 @@ describe("App sidebar 1-level auto-expand QoL", () => {
     expect(within(sidebar).queryByText("SSH & Bastion")).toBeNull();
 
     // (d) Manually collapse the vault via its chevron.
-    const vaultRow = within(sidebar).getByRole("button", { name: /Work Vault/i });
+    const vaultRow = within(sidebar).getByRole("treeitem", { name: /Work Vault/i });
     const vaultChevron = vaultRow.querySelector(".keeper-tree-chevron") as HTMLElement;
     fireEvent.click(vaultChevron);
 
@@ -244,13 +244,13 @@ describe("App sidebar 1-level auto-expand QoL", () => {
     });
     expect(within(sidebar).queryByText("Production")).toBeNull();
 
-    // (e) Lock the vault, refresh, then unlock again -> must re-expand 1 level!
+    // (e) Lock the vault -> calm full-screen lock screen appears; unlock again -> must re-expand 1 level!
     vaultLocked = true;
     await act(async () => {
       emitEvent("workspace:refresh");
     });
     await waitFor(() => {
-      expect(within(sidebar).getByText(/Work Vault · Locked/i)).toBeTruthy();
+      expect(screen.getByRole("heading", { name: "Unlock Keeper" })).toBeTruthy();
     });
 
     vaultLocked = false;
@@ -258,11 +258,12 @@ describe("App sidebar 1-level auto-expand QoL", () => {
       emitEvent("workspace:refresh");
     });
     await waitFor(() => {
-      expect(within(sidebar).getByText("Production")).toBeTruthy();
-      expect(within(sidebar).getByText("Staging")).toBeTruthy();
+      const reopenedSidebar = screen.getByLabelText("Vaults Sidebar");
+      expect(within(reopenedSidebar).getByText("Production")).toBeTruthy();
+      expect(within(reopenedSidebar).getByText("Staging")).toBeTruthy();
+      // Deeper subfolders still stay collapsed after re-unlock.
+      expect(within(reopenedSidebar).queryByText("SSH & Bastion")).toBeNull();
     });
-    // Deeper subfolders still stay collapsed after re-unlock.
-    expect(within(sidebar).queryByText("SSH & Bastion")).toBeNull();
   });
 
   it("auto-expands a vault transitioning from locked -> unlocked", async () => {
@@ -290,14 +291,15 @@ describe("App sidebar 1-level auto-expand QoL", () => {
     ];
 
     apiMocks.listVaults.mockImplementation(async () => [
+      makeVault({ id: "vault-primary", name: "Main Vault", locked: false }),
       makeVault({ id: "vault-sec", name: "Ops Vault", locked: secondaryLocked }),
     ]);
-    apiMocks.listGroups.mockImplementation(async () =>
-      secondaryLocked ? [] : secondaryGroups,
+    apiMocks.listGroups.mockImplementation(async (vaultId: string) =>
+      vaultId === "vault-sec" && !secondaryLocked ? secondaryGroups : [],
     );
 
     render(<App />);
-    const sidebar = screen.getByLabelText("Vaults Sidebar");
+    const sidebar = await screen.findByLabelText("Vaults Sidebar");
 
     await waitFor(() => {
       expect(within(sidebar).getByText(/Ops Vault · Locked/i)).toBeTruthy();
@@ -769,7 +771,9 @@ describe("App standalone ?mode=owner-prompt OS popup window", () => {
     expect(
       within(dialog).getByRole("region", { name: "Approval request for GitHub Release Token" }),
     ).toBeTruthy();
-    expect(within(dialog).getByText(/Tier 1 · Secret Hidden from Process/i)).toBeTruthy();
+    expect(within(dialog).getByText(/Password hidden · Origin-locked/i)).toBeTruthy();
+    expect(within(dialog).queryByText(/Tier 1 · Secret Hidden/i)).toBeNull();
+    expect(within(dialog).queryByText(/Default focus: Deny/i)).toBeNull();
 
     // Approve once via trusted mouse click -> resolves queue and invokes closeOwnerPromptWindow.
     const allowOnceBtn = within(dialog).getByRole("button", { name: "Allow Once" });

@@ -31,7 +31,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
-#[cfg(test)]
+#[cfg(all(test, windows))]
 use uuid::Uuid;
 use zeroize::Zeroizing;
 

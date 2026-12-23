@@ -211,7 +211,7 @@ describe("OwnerPromptModal", () => {
       screen.getByText(/Never saved · Single-use · Discarded 2 min after sending/i),
     ).toBeTruthy();
     expect(screen.getByText("Respond within 4m 55s")).toBeTruthy();
-    expect(otpDialog.querySelector(".keeper-owner-consumer-text")?.textContent).toContain("For fish");
+    expect(otpDialog.querySelector(".keeper-owner-consumer-text")?.textContent).toContain("For Fish");
     expect(
       screen.getByText(
         "If this is a 30s authenticator code, wait for a fresh code before submitting.",
@@ -400,6 +400,136 @@ describe("OwnerPromptModal", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send Once" }));
     await waitFor(() => {
       expect(onSubmit).toHaveBeenCalledWith(otpPrompt.id, { secret: complexSecret });
+    });
+  });
+
+  it("supports MaskedSecretInput inline Paste button and Show/Hide eye toggle", async () => {
+    const readText = vi.fn().mockResolvedValue("914-205");
+    Object.defineProperty(navigator, "clipboard", {
+      value: { readText },
+      configurable: true,
+    });
+
+    render(
+      <OwnerPromptModal
+        prompts={[makeEphemeralPrompt()]}
+        vaults={unlockedVaults}
+        onSubmit={vi.fn().mockResolvedValue(undefined)}
+        onDeny={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    const codeInput = screen.getByLabelText("One-time code") as HTMLInputElement;
+    expect(codeInput.type).toBe("password");
+
+    fireEvent.click(screen.getByRole("button", { name: "Paste from clipboard" }));
+    await waitFor(() => {
+      expect(readText).toHaveBeenCalledTimes(1);
+      expect(codeInput.value).toBe("914-205");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Show secret" }));
+    expect(codeInput.type).toBe("text");
+    fireEvent.click(screen.getByRole("button", { name: "Hide secret" }));
+    expect(codeInput.type).toBe("password");
+  });
+
+  it("handles remote Add Account with zero local unlocked vaults, renders Tailscale badge, enforces 750ms keyboard settle guard, and submits via onSubmitRemote without vault_id", async () => {
+    vi.useFakeTimers();
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    const onSubmitRemote = vi.fn().mockResolvedValue(undefined);
+
+    const remoteVaultPrompt = makeVaultPrompt({
+      vault_credential: {
+        group_path: "Business/Hosting",
+        url: "https://app.example.com",
+        fields: ["username", "password"],
+        preferred_vault_id: null,
+      },
+      remote_return_mode: true,
+      remote_source: {
+        pairing_label: "dev-vm-01",
+        peer_ip: "192.168.50.15",
+        transport: "tailscale",
+        reported_host: "dev-vm-01",
+        reported_agent: "Code Agent",
+      },
+    });
+
+    render(
+      <OwnerPromptModal
+        prompts={[remoteVaultPrompt]}
+        vaults={[{ id: "v-locked", name: "Local Locked", locked: true }]}
+        paused={true}
+        onSubmit={onSubmit}
+        onSubmitRemote={onSubmitRemote}
+        onDeny={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    // Verified Tailscale primary trust badge + clean agent line (no duplicate hostname) rendered
+    const remoteBadge = screen.getByRole("status", { name: "Remote request source" });
+    expect(remoteBadge.textContent).toContain("Remote · Tailscale · dev-vm-01");
+    expect(remoteBadge.textContent).toContain("192.168.50.15");
+    expect(remoteBadge.textContent).toContain("Agent: Code Agent");
+    expect(remoteBadge.textContent).not.toContain("Reported by VM: dev-vm-01");
+
+    // Local vault selector hidden, Vault Locked warning hidden, Save button enabled even with 0 local unlocked vaults & paused
+    expect(screen.queryByLabelText("Target Vault")).toBeNull();
+    expect(screen.queryByText("Vault Locked")).toBeNull();
+    expect(screen.getByText(/Saves directly to dev-vm-01's Keeper vault/i)).toBeTruthy();
+    const saveBtn = screen.getByRole("button", { name: "Save to Keeper" }) as HTMLButtonElement;
+    expect(saveBtn.disabled).toBe(false);
+
+    const usernameInput = screen.getByLabelText("Username") as HTMLInputElement;
+
+    // 750ms remote keyboard settle guard blocks premature keystrokes and Enter
+    const earlyKey = new KeyboardEvent("keydown", {
+      key: "a",
+      bubbles: true,
+      cancelable: true,
+    });
+    usernameInput.dispatchEvent(earlyKey);
+    expect(earlyKey.defaultPrevented).toBe(true);
+
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    const stillEarlyEnter = new KeyboardEvent("keydown", {
+      key: "Enter",
+      bubbles: true,
+      cancelable: true,
+    });
+    usernameInput.dispatchEvent(stillEarlyEnter);
+    expect(stillEarlyEnter.defaultPrevented).toBe(true);
+
+    // After 750ms total elapsed, keyboard input & Enter are allowed
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    const settledKey = new KeyboardEvent("keydown", {
+      key: "a",
+      bubbles: true,
+      cancelable: true,
+    });
+    usernameInput.dispatchEvent(settledKey);
+    expect(settledKey.defaultPrevented).toBe(false);
+
+    fireEvent.change(usernameInput, { target: { value: "alice@example.com" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "R3mote!Secret9" } });
+
+    fireEvent.click(saveBtn);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(onSubmitRemote).toHaveBeenCalledTimes(1);
+    expect(onSubmitRemote).toHaveBeenCalledWith(remoteVaultPrompt.id, {
+      values: {
+        username: "alice@example.com",
+        password: "R3mote!Secret9",
+      },
     });
   });
 });

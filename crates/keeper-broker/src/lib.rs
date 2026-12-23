@@ -8,6 +8,7 @@ pub mod error;
 pub mod guest;
 pub mod next;
 pub mod prompts;
+pub mod remote_users;
 pub mod scoped;
 pub mod secret_ref;
 pub mod server;
@@ -37,15 +38,25 @@ pub use error::{protocol_error_to_json, BrokerError, BrokerResult};
 pub use guest::{GuestAccess, GUEST_JOB_SECONDS, MAX_GUEST_JOBS, MAX_JOBS_PER_TOKEN};
 pub use next::{
     NextApprovalDecision, NextApprovalQueue, NextApprovalStatus, NextPendingApproval,
-    DEFAULT_WAIT_TIMEOUT_SECS, MAX_WAIT_TIMEOUT_SECS, NEXT_APPROVAL_TTL_SECS, NEXT_OPERATIONS,
+    DEFAULT_WAIT_TIMEOUT_SECS, MAX_REMOTE_SESSION_TTL_SECS, MAX_WAIT_TIMEOUT_SECS,
+    NEXT_APPROVAL_TTL_SECS, NEXT_OPERATIONS,
 };
 pub use prompts::{
-    ClaimedOwnerPrompt, EphemeralSecretPromptSpec, OwnerPromptDto, OwnerPromptEphemeralDto,
-    OwnerPromptError, OwnerPromptOutcome, OwnerPromptQueue, OwnerPromptSpec, OwnerPromptState,
+    validate_vault_credential_submission, ClaimedOwnerPrompt, EnqueuedRemotePrompt,
+    EphemeralSecretPromptSpec, OwnerPromptDto, OwnerPromptEphemeralDto, OwnerPromptError,
+    OwnerPromptOutcome, OwnerPromptQueue, OwnerPromptSpec, OwnerPromptState,
     OwnerPromptStatusLookup, OwnerPromptSubmission, OwnerPromptVaultCredentialDto,
-    OwnerPromptVaultDto, OwnerPromptWaitResult, OwnerPromptsListDto, VaultCredentialPromptSpec,
-    MAX_PENDING_OWNER_PROMPTS, OWNER_PROMPT_DEFAULT_WAIT_SECS, OWNER_PROMPT_MAX_WAIT_SECS,
-    OWNER_PROMPT_TTL_SECS,
+    OwnerPromptVaultDto, OwnerPromptWaitResult, OwnerPromptsListDto, RemoteCancelResult,
+    RemoteEnqueueError, RemoteOwnerPromptSubmission, RemotePromptPollResult, RemoteReturnSlots,
+    RemoteSlotTakeResult, VaultCredentialPromptSpec, MAX_PENDING_OWNER_PROMPTS,
+    MAX_PENDING_REMOTE_PROMPTS_GLOBAL, MAX_PENDING_REMOTE_PROMPTS_PER_PAIRING,
+    OWNER_PROMPT_DEFAULT_WAIT_SECS, OWNER_PROMPT_MAX_WAIT_SECS, OWNER_PROMPT_TTL_SECS,
+    REMOTE_RETURN_SLOT_TTL_SECS,
+};
+pub use remote_users::{
+    compute_remote_user_integrity_hash, default_remote_user_keyring, PairedRemoteUserSummary,
+    RemoteReceiverSummary, RemoteUserError, RemoteUserStore, REMOTE_USERS_FILE_NAME,
+    REMOTE_USER_KEYRING_PREFIX,
 };
 pub use scoped::{
     access_details, convert_owner_snapshot, BrokerRequestContext, BrokerState,

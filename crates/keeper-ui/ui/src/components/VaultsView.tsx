@@ -12,24 +12,33 @@ import type {
   UpdateEntryInput,
   VaultSummary,
 } from "../types";
+import { humanizeOrigin } from "../utils/ownerPrompt";
 import { AutonomousModeModal } from "./AutonomousModeModal";
 import { EntryEditorModal } from "./EntryEditorModal";
 import {
-  AlertIcon,
   ArrowRightLeftIcon,
+  ChevronDownIcon,
+  ClockIcon,
   CloseIcon,
   CopyIcon,
+  EditIcon,
+  EntryApiIcon,
+  EntryFileshareIcon,
+  EntryServerIcon,
+  EntryWebsiteIcon,
+  EyeIcon,
+  EyeOffIcon,
   FolderIcon,
-  KeyMarkIcon,
+  KeeperBrandMark,
   LockIcon,
+  PlusIcon,
   SearchIcon,
+  ShieldCheckIcon,
   TrashIcon,
   UnlockIcon,
-  VaultIcon,
+  VaultUnlockedIcon,
 } from "./Icons";
 import { MoveEntryModal, type MoveEntryTarget } from "./MoveEntryModal";
-
-type SortColumn = "title" | "username" | "url" | "created_at" | "modified_at" | "folder";
 
 interface VaultsViewProps {
   vault: VaultSummary | null;
@@ -41,6 +50,7 @@ interface VaultsViewProps {
   refreshVersion?: number;
   searchQuery: string;
   searchInputRef: React.RefObject<HTMLInputElement>;
+  idleAutoLockMinutes?: number | null;
   onSearchChange: (value: string) => void;
   onUnlockVault: (vaultId: string, password: string | null, remember: boolean) => Promise<void>;
   onLockVault: (vaultId: string) => Promise<void>;
@@ -75,6 +85,60 @@ export function formatTableTime(epochSecs: number | null): string {
   return `${hh}:${mm} · ${dd}-${mo}-${yy}`;
 }
 
+export type InferredEntryType = "website" | "api" | "server" | "fileshare";
+
+export function inferEntryType(entry: {
+  title?: string;
+  url?: string;
+  group_path?: string[];
+}): InferredEntryType {
+  const url = (entry.url ?? "").toLowerCase();
+  const title = (entry.title ?? "").toLowerCase();
+  const group = (entry.group_path ?? []).join(" ").toLowerCase();
+  const combined = `${title} ${url} ${group}`;
+
+  if (
+    url.startsWith("ssh://") ||
+    /\b(ssh|bastion|server|runner|host|vm|proxmox)\b/.test(combined)
+  ) {
+    return "server";
+  }
+  if (/\b(file|fileshare|share|smb|nas|storage|drive)\b/.test(combined)) {
+    return "fileshare";
+  }
+  if (
+    url.includes("api.") ||
+    /\b(api|token|pat|key|webhook|secret|ci|deploy)\b/.test(combined)
+  ) {
+    return "api";
+  }
+  return "website";
+}
+
+function renderEntryTypeIcon(type: InferredEntryType, size = 16): React.ReactNode {
+  switch (type) {
+    case "server":
+      return <EntryServerIcon size={size} />;
+    case "api":
+      return <EntryApiIcon size={size} />;
+    case "fileshare":
+      return <EntryFileshareIcon size={size} />;
+    case "website":
+    default:
+      return <EntryWebsiteIcon size={size} />;
+  }
+}
+
+function buildKeeperUri(vaultName: string, groupPath: string[], title: string): string {
+  const vaultSlug = vaultName
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-|-$/g, "") || "vault";
+  const segments = [...groupPath, title || "Untitled"].map((s) => encodeURIComponent(s));
+  return `kp://${vaultSlug}/${segments.join("/")}`;
+}
+
 export const VaultsView: React.FC<VaultsViewProps> = ({
   vault,
   allVaults = [],
@@ -85,6 +149,7 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
   refreshVersion = 0,
   searchQuery,
   searchInputRef,
+  idleAutoLockMinutes = null,
   onSearchChange,
   onUnlockVault,
   onLockVault,
@@ -102,13 +167,11 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
   onMoveEntryToVault,
   onCreateGroup,
 }) => {
-  const [sortCol, setSortCol] = useState<SortColumn | null>(null);
-  const [sortDesc, setSortDesc] = useState(false);
   const [selectedEntryId, setSelectedEntryId] = useState<string | null>(null);
-  const [drawerDetail, setDrawerDetail] = useState<EntryDetail | null>(null);
-  const [drawerFeedback, setDrawerFeedback] = useState<string | null>(null);
-  const [unlockOpen, setUnlockOpen] = useState(false);
+  const [activeDetail, setActiveDetail] = useState<EntryDetail | null>(null);
+  const [detailFeedback, setDetailFeedback] = useState<string | null>(null);
   const [unlockPassword, setUnlockPassword] = useState("");
+  const [unlockShowPw, setUnlockShowPw] = useState(false);
   const [unlockRemember, setUnlockRemember] = useState(true);
   const [unlockError, setUnlockError] = useState<string | null>(null);
   const [unlockBusy, setUnlockBusy] = useState(false);
@@ -122,7 +185,12 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
   const [newGroupName, setNewGroupName] = useState("");
   const [newGroupError, setNewGroupError] = useState<string | null>(null);
   const [autonomousConfirmOpen, setAutonomousConfirmOpen] = useState(false);
-  const drawerRefreshRef = useRef<number>(refreshVersion);
+  const [totpTick, setTotpTick] = useState<number>(() => Math.floor(Date.now() / 1000));
+
+  const detailLoadSeqRef = useRef(0);
+  const detailRefreshRef = useRef<number>(refreshVersion);
+  const loadedKeyRef = useRef<string | null>(null);
+  const freshlyCreatedIdRef = useRef<string | null>(null);
   const unlockSessionRef = useRef<number>(0);
 
   const canMoveAcrossVaults = Boolean(
@@ -131,144 +199,134 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
 
   const vaultId = vault?.id ?? null;
   const vaultLocked = vault?.locked ?? true;
-  const drawerDetailId = drawerDetail?.id ?? null;
-  const drawerDetailVaultId = drawerDetail?.vault_id ?? null;
 
+  // Reset per-vault transient state on vault switch.
   useEffect(() => {
     unlockSessionRef.current += 1;
-    setUnlockOpen(false);
+    freshlyCreatedIdRef.current = null;
+    loadedKeyRef.current = null;
     setUnlockPassword("");
+    setUnlockShowPw(false);
     setUnlockError(null);
     setUnlockBusy(false);
     setVaultActionError(null);
+    setDetailFeedback(null);
     setMovingEntry(null);
   }, [vaultId]);
 
   useEffect(() => {
     if (!vaultId || vaultLocked) {
+      freshlyCreatedIdRef.current = null;
+      loadedKeyRef.current = null;
       setMovingEntry(null);
+      setActiveDetail(null);
+      setSelectedEntryId(null);
     }
   }, [vaultId, vaultLocked]);
 
+  // Live 1s ticker for TOTP remaining seconds ring when viewing an entry with 2FA.
   useEffect(() => {
-    if (!drawerDetailId || !drawerDetailVaultId) return;
-    if (!vaultId || vaultLocked || vaultId !== drawerDetailVaultId) {
-      setDrawerDetail(null);
+    if (!activeDetail?.has_totp) return;
+    const timer = window.setInterval(() => {
+      setTotpTick(Math.floor(Date.now() / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [activeDetail?.has_totp]);
+
+  // Auto-select first entry when switching folder/vault or when entries arrive.
+  useEffect(() => {
+    if (!vaultId || vaultLocked) return;
+    if (entries.length === 0) {
+      freshlyCreatedIdRef.current = null;
+      loadedKeyRef.current = null;
       setSelectedEntryId(null);
+      setActiveDetail(null);
       return;
     }
-    if (refreshVersion === drawerRefreshRef.current) {
+    if (selectedEntryId && selectedEntryId === freshlyCreatedIdRef.current) {
       return;
     }
-    drawerRefreshRef.current = refreshVersion;
+    const stillExists = selectedEntryId && entries.some((e) => e.id === selectedEntryId);
+    if (!stillExists) {
+      setSelectedEntryId(entries[0].id);
+    }
+  }, [vaultId, vaultLocked, entries, selectedEntryId]);
+
+  // Load inline EntryDetail whenever selectedEntryId or refreshVersion changes.
+  useEffect(() => {
+    if (!vaultId || vaultLocked || !selectedEntryId || entries.length === 0) {
+      return;
+    }
+    if (selectedEntryId === freshlyCreatedIdRef.current && !entries.some((e) => e.id === selectedEntryId)) {
+      return;
+    }
+    const loadKey = `${vaultId}:${selectedEntryId}:${refreshVersion}`;
+    if (loadedKeyRef.current === loadKey) {
+      return;
+    }
+    const seq = ++detailLoadSeqRef.current;
+    loadedKeyRef.current = loadKey;
+    detailRefreshRef.current = refreshVersion;
     let cancelled = false;
-    void onLoadDetail(drawerDetailVaultId, drawerDetailId)
+    void Promise.resolve(onLoadDetail(vaultId, selectedEntryId))
       .then((fresh) => {
-        if (!cancelled) {
-          setDrawerDetail(fresh);
+        if (!cancelled && detailLoadSeqRef.current === seq) {
+          setActiveDetail(fresh);
         }
       })
       .catch(() => {
-        if (!cancelled) {
-          setDrawerDetail(null);
-          setSelectedEntryId(null);
+        if (!cancelled && detailLoadSeqRef.current === seq) {
+          setActiveDetail(null);
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [refreshVersion, vaultId, vaultLocked, drawerDetailId, drawerDetailVaultId, onLoadDetail]);
+  }, [vaultId, vaultLocked, selectedEntryId, refreshVersion, entries, onLoadDetail]);
 
-  const handleSort = (col: SortColumn) => {
-    if (sortCol !== col) {
-      setSortCol(col);
-      setSortDesc(false);
-    } else if (!sortDesc) {
-      setSortDesc(true);
-    } else {
-      setSortCol(null);
-      setSortDesc(false);
-    }
-  };
-
-  const sortedEntries = useMemo(() => {
-    if (!sortCol) return entries;
-    const copy = [...entries];
-    copy.sort((a, b) => {
-      const getVal = (row: EntryRow): string | number => {
-        if (sortCol === "folder") return row.group_path.join(" / ").toLowerCase();
-        if (sortCol === "created_at") return row.created_at ?? 0;
-        if (sortCol === "modified_at") return row.modified_at ?? 0;
-        return String(row[sortCol] ?? "").toLowerCase();
-      };
-      const av = getVal(a);
-      const bv = getVal(b);
-      if (av === bv) return 0;
-      const cmp = av < bv ? -1 : 1;
-      return sortDesc ? -cmp : cmp;
-    });
-    return copy;
-  }, [entries, sortCol, sortDesc]);
-
-  const openEntry = async (row: EntryRow) => {
+  const handleSelectEntry = (row: EntryRow) => {
+    freshlyCreatedIdRef.current = null;
     setSelectedEntryId(row.id);
-    setDrawerFeedback(null);
-    drawerRefreshRef.current = refreshVersion;
-    const detail = await onLoadDetail(row.vault_id, row.id);
-    setDrawerDetail(detail);
+    setDetailFeedback(null);
+    const seq = ++detailLoadSeqRef.current;
+    loadedKeyRef.current = `${row.vault_id}:${row.id}:${refreshVersion}`;
+    detailRefreshRef.current = refreshVersion;
+    void Promise.resolve(onLoadDetail(row.vault_id, row.id))
+      .then((detail) => {
+        if (detailLoadSeqRef.current === seq) {
+          setActiveDetail(detail);
+        }
+      })
+      .catch(() => {
+        if (detailLoadSeqRef.current === seq) {
+          setActiveDetail(null);
+        }
+      });
   };
 
-  const isWindowsHost =
-    typeof navigator !== "undefined" &&
-    /\bwin(?:32|64|dows)\b/i.test(navigator.platform || navigator.userAgent);
-
-  const closeUnlockModal = () => {
-    if (unlockBusy) return;
-    unlockSessionRef.current += 1;
-    setUnlockPassword("");
-    setUnlockError(null);
-    setUnlockOpen(false);
-  };
-
-  const handleUnlockClick = async () => {
-    if (!vault || unlockBusy) return;
-    setVaultActionError(null);
-    if (vault.has_saved_password) {
-      const session = unlockSessionRef.current;
-      setUnlockBusy(true);
-      try {
-        await onUnlockVault(vault.id, null, true);
-      } catch (err) {
-        if (unlockSessionRef.current === session) {
-          const msg = err instanceof Error ? err.message : String(err);
-          setVaultActionError(msg);
-          setUnlockError(msg);
-          setUnlockPassword("");
-          setUnlockOpen(true);
-        }
-      } finally {
-        if (unlockSessionRef.current === session) {
-          setUnlockBusy(false);
-        }
+  const handleCopyUsername = async (username: string, title: string) => {
+    if (!username) return;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(username);
       }
-    } else {
-      setUnlockError(null);
-      setUnlockPassword("");
-      setUnlockOpen(true);
+      setDetailFeedback(`Copied username for ${title || "account"}.`);
+    } catch {
+      setDetailFeedback("Unable to copy username to clipboard.");
     }
   };
 
-  const submitUnlock = async (e: React.FormEvent) => {
+  const handleUnlockFormSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!vault || unlockBusy) return;
     const session = unlockSessionRef.current;
     setUnlockError(null);
     setUnlockBusy(true);
     try {
-      await onUnlockVault(vault.id, unlockPassword, unlockRemember);
+      const pw = unlockPassword.length > 0 ? unlockPassword : null;
+      await onUnlockVault(vault.id, pw, unlockRemember);
       if (unlockSessionRef.current === session) {
         setUnlockPassword("");
-        setUnlockOpen(false);
       }
     } catch (err) {
       if (unlockSessionRef.current === session) {
@@ -281,81 +339,144 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
     }
   };
 
-  const breadcrumb = selectedGroup
-    ? [vault?.name, ...selectedGroup.path.slice(0, -1)].filter(Boolean).join(" / ")
-    : "";
-  const headingTitle = !vault
-    ? "Vaults"
-    : vault.locked
-      ? `${vault.name} · Locked`
-      : selectedGroup
-        ? selectedGroup.name
-        : vault.name;
+  const activeHeading = useMemo(() => {
+    if (!vault) return "Vaults";
+    if (selectedGroup) return selectedGroup.name;
+    return vault.name;
+  }, [vault, selectedGroup]);
 
-  const sortArrow = (col: SortColumn) => {
-    if (sortCol !== col) return "";
-    return sortDesc ? " ▼" : " ▲";
-  };
+  const totpRemaining = useMemo(() => {
+    if (!activeDetail?.has_totp) return 30;
+    const remaining = 30 - (totpTick % 30);
+    return remaining > 0 ? remaining : 30;
+  }, [activeDetail?.has_totp, totpTick]);
 
-  return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 16, flex: 1, minHeight: 0 }}>
-      <div className="keeper-section-header">
-        <div className="keeper-section-heading">
-          <div className="keeper-section-icon">
-            {vault?.locked ? <LockIcon size={20} /> : selectedGroup ? <FolderIcon size={20} /> : <VaultIcon size={20} />}
-          </div>
-          <div>
-            <div className="keeper-breadcrumb">{breadcrumb || "\u00a0"}</div>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-              <h1 className="keeper-title">{headingTitle}</h1>
-              {vault?.autonomous_sandbox && (
-                <span
-                  className="keeper-badge autonomous"
-                  title="Autonomous Sandbox Mode enabled for this vault"
-                >
-                  Autonomous
-                </span>
-              )}
-              {vault?.startup_unlock_status === "retrying" && (
-                <span className="keeper-badge warning" role="status">
-                  Waiting for vault file (SMB retry active)...
-                </span>
-              )}
-              {vault?.startup_unlock_status === "failed" && (
-                <span className="keeper-badge failure" role="status">
-                  Startup auto-unlock failed
-                </span>
-              )}
-            </div>
-          </div>
+  // Empty state: no vault registered yet
+  if (!vault) {
+    return (
+      <div className="keeper-lock-view">
+        <div className="keeper-empty-state">
+          <VaultUnlockedIcon size={28} />
+          <h3>Add a KeePass vault</h3>
+          <p>Register a local encrypted .kdbx database to store accounts and control agent access.</p>
+          <button
+            type="button"
+            className="keeper-btn keeper-btn-primary"
+            style={{ marginTop: 6 }}
+            onClick={onOpenAddVault}
+          >
+            <PlusIcon size={14} />
+            Add KeePass Vault...
+          </button>
         </div>
-        {vault && (
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            {vault.locked ? (
-              <button
-                type="button"
-                className="keeper-btn keeper-btn-primary"
+      </div>
+    );
+  }
+
+  // Calm centered lock card when the selected vault is locked
+  if (vault.locked) {
+    return (
+      <div className="keeper-lock-view" aria-label={`Locked ${vault.name}`}>
+        <div className="keeper-lock-card">
+          <div className="keeper-lock-brand">
+            <KeeperBrandMark size={56} />
+          </div>
+          <h2 className="keeper-lock-title">Unlock {vault.name}</h2>
+          <p className="keeper-lock-subtitle">
+            Your passwords stay encrypted on this device and are never shared in chat.
+          </p>
+
+          {vault.startup_unlock_status === "retrying" && (
+            <div className="keeper-notice" role="status" style={{ width: "100%", marginBottom: 12 }}>
+              <span>Waiting for vault file (SMB retry active)...</span>
+            </div>
+          )}
+
+          {vault.startup_unlock_status === "failed" && (
+            <div
+              className="keeper-notice"
+              role="status"
+              style={{ width: "100%", marginBottom: 12, borderColor: "var(--danger-border)" }}
+            >
+              <span>Startup auto-unlock failed. Enter your master password below.</span>
+            </div>
+          )}
+
+          <form className="keeper-lock-form" onSubmit={(e) => void handleUnlockFormSubmit(e)}>
+            {!vault.has_saved_password || unlockError ? (
+              <div>
+                <label className="keeper-field-label" htmlFor="vaultUnlockPassword">
+                  Vault password
+                </label>
+                <div className="keeper-password-wrap">
+                  <input
+                    id="vaultUnlockPassword"
+                    type={unlockShowPw ? "text" : "password"}
+                    className="keeper-input"
+                    value={unlockPassword}
+                    disabled={unlockBusy}
+                    onChange={(e) => setUnlockPassword(e.target.value)}
+                    placeholder="Enter database password"
+                    autoComplete="current-password"
+                  />
+                  <button
+                    type="button"
+                    className="keeper-password-toggle"
+                    aria-label={unlockShowPw ? "Hide password" : "Show password"}
+                    onClick={() => setUnlockShowPw((prev) => !prev)}
+                  >
+                    {unlockShowPw ? <EyeOffIcon size={15} /> : <EyeIcon size={15} />}
+                  </button>
+                </div>
+              </div>
+            ) : null}
+
+            <label className="keeper-checkbox-row">
+              <input
+                type="checkbox"
+                checked={unlockRemember}
                 disabled={unlockBusy}
-                onClick={handleUnlockClick}
-              >
-                <UnlockIcon size={15} />
-                {unlockBusy && vault.has_saved_password ? "Unlocking…" : "Unlock"}
-              </button>
-            ) : (
-              <button type="button" className="keeper-btn" onClick={() => onLockVault(vault.id)}>
-                <LockIcon size={15} />
-                Lock Vault
-              </button>
+                onChange={(e) => setUnlockRemember(e.target.checked)}
+              />
+              <span>Remember password in system keyring</span>
+            </label>
+
+            {unlockError && (
+              <div className="keeper-owner-error" role="alert">
+                <span>{unlockError}</span>
+              </div>
             )}
+
+            <button
+              type="submit"
+              className="keeper-btn keeper-btn-primary"
+              style={{ width: "100%", height: 38 }}
+              disabled={unlockBusy}
+            >
+              <UnlockIcon size={15} />
+              {unlockBusy ? "Unlocking…" : `Unlock ${vault.name}`}
+            </button>
+          </form>
+
+          <div className="keeper-lock-meta">
+            <span>{vault.name}</span>
+            <span>·</span>
+            <span>
+              {idleAutoLockMinutes
+                ? `Auto-locks after ${idleAutoLockMinutes} min idle`
+                : "Stays unlocked until you lock"}
+            </span>
+          </div>
+
+          <div style={{ display: "flex", gap: 6, marginTop: 10 }}>
             {vault.has_saved_password && onForgetSavedPassword && (
               <button
                 type="button"
-                className="keeper-btn"
-                title="Clear saved password from OS keyring"
+                className="keeper-btn keeper-btn-quiet keeper-btn-sm"
                 onClick={() => {
-                  setVaultActionError(null);
+                  setUnlockError(null);
                   void onForgetSavedPassword(vault.id).catch((err) => {
-                    setVaultActionError(err instanceof Error ? err.message : String(err));
+                    setUnlockError(err instanceof Error ? err.message : String(err));
                   });
                 }}
               >
@@ -364,164 +485,125 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
             )}
             <button
               type="button"
-              className="keeper-btn keeper-btn-quiet"
-              title="Remove Vault from Keeper"
-              onClick={() => {
-                setVaultActionError(null);
-                setConfirmRemoveOpen(true);
-              }}
+              className="keeper-btn keeper-btn-quiet keeper-btn-sm"
+              onClick={() => setConfirmRemoveOpen(true)}
             >
-              <TrashIcon size={14} />
               Remove
             </button>
           </div>
-        )}
-      </div>
+        </div>
 
-      {vault?.autonomous_sandbox && (
-        <div className="keeper-autonomous-banner" role="status">
-          <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
-            <AlertIcon size={18} />
-            <div>
-              <div className="keeper-autonomous-banner-title">Autonomous Mode Active</div>
-              <div style={{ marginTop: 2 }}>
-                Tier 1 and Tier 2 (<code>run_command</code>, non-interpreter CLIs) requests
-                targeting <strong>{vault.name}</strong> auto-approve with zero pop-ups and this
-                vault stays unlocked across RDP disconnects. Personal/Guarded vaults remain
-                human-gated; zero-knowledge isolation, <code>agent:deny</code>,{" "}
-                <code>keeper.origins</code>, redaction, and Tier 2 shell/interpreter/LOLBin blocks
-                remain enforced.
+        {confirmRemoveOpen && (
+          <div className="keeper-modal-backdrop" onClick={() => setConfirmRemoveOpen(false)}>
+            <div
+              className="keeper-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-label={`Remove ${vault.name}`}
+              style={{ width: 440 }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="keeper-modal-header">
+                <strong>Remove &ldquo;{vault.name}&rdquo; from Keeper?</strong>
+                <button
+                  type="button"
+                  className="keeper-btn keeper-btn-quiet keeper-btn-icon"
+                  onClick={() => setConfirmRemoveOpen(false)}
+                  aria-label="Cancel remove vault"
+                >
+                  <CloseIcon size={15} />
+                </button>
+              </div>
+              <div className="keeper-modal-body">
+                <div>
+                  Keeper will unregister this vault and clear any saved OS keyring password. Your{" "}
+                  <code>.kdbx</code> file on disk will not be deleted.
+                </div>
+                <div className="keeper-muted" style={{ fontSize: 12, wordBreak: "break-all" }}>
+                  {vault.database_path}
+                </div>
+              </div>
+              <div className="keeper-modal-footer">
+                <button type="button" className="keeper-btn" onClick={() => setConfirmRemoveOpen(false)}>
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="keeper-btn keeper-btn-danger"
+                  onClick={() => {
+                    const id = vault.id;
+                    setConfirmRemoveOpen(false);
+                    void onRemoveVault(id).catch((err) => {
+                      setVaultActionError(err instanceof Error ? err.message : String(err));
+                    });
+                  }}
+                >
+                  Remove Vault
+                </button>
               </div>
             </div>
           </div>
-          {onSetVaultAutonomousMode && (
-            <button
-              type="button"
-              className="keeper-btn"
-              style={{ flexShrink: 0 }}
-              onClick={() => {
-                setVaultActionError(null);
-                void onSetVaultAutonomousMode(vault.id, false, null).catch((err) => {
-                  setVaultActionError(err instanceof Error ? err.message : String(err));
-                });
-              }}
-            >
-              Disable Autonomous Mode
-            </button>
-          )}
-        </div>
-      )}
+        )}
+      </div>
+    );
+  }
 
-      {vault && (onSetVaultAutoUnlock || onSetVaultAutonomousMode) && (
-        <div
-          className="keeper-event-section"
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            flexWrap: "wrap",
-            gap: 16,
-          }}
-        >
-          {onSetVaultAutoUnlock && (
-            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={Boolean(vault.auto_unlock_on_startup)}
-                aria-label="Auto-unlock on startup"
-                className={`keeper-switch ${vault.auto_unlock_on_startup ? "checked" : ""}`}
-                onClick={() => {
-                  setVaultActionError(null);
-                  void onSetVaultAutoUnlock(vault.id, !vault.auto_unlock_on_startup).catch((err) => {
-                    setVaultActionError(err instanceof Error ? err.message : String(err));
-                  });
-                }}
-              >
-                <span className="keeper-switch-thumb" />
-              </button>
-              <div>
-                <div style={{ fontWeight: 600, fontSize: 13 }}>Auto-unlock on startup</div>
-                {!vault.has_saved_password && (
-                  <div className="keeper-muted" style={{ fontSize: 11.5 }}>
-                    No saved keyring password yet — unlock with Remember enabled.
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
+  // Unlocked 2-pane content area (Middle Entry List + Right Inline Detail)
+  const detailType = activeDetail ? inferEntryType(activeDetail) : "website";
+  const detailCrumb = activeDetail
+    ? [vault.name, ...activeDetail.group_path].filter(Boolean).join(" / ")
+    : vault.name;
+  const displayDomain = activeDetail?.url ? humanizeOrigin(activeDetail.url).displayText : "";
 
-          {onSetVaultAutonomousMode && (
-            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={Boolean(vault.autonomous_sandbox)}
-                aria-label="Autonomous Sandbox Mode"
-                className={`keeper-switch amber ${vault.autonomous_sandbox ? "checked" : ""}`}
-                onClick={() => {
-                  setVaultActionError(null);
-                  if (vault.autonomous_sandbox) {
-                    void onSetVaultAutonomousMode(vault.id, false, null).catch((err) => {
-                      setVaultActionError(err instanceof Error ? err.message : String(err));
-                    });
-                  } else {
-                    setAutonomousConfirmOpen(true);
-                  }
-                }}
-              >
-                <span className="keeper-switch-thumb" />
-              </button>
-              <div>
-                <div style={{ fontWeight: 600, fontSize: 13 }}>Autonomous Sandbox Mode</div>
-                <div className="keeper-muted" style={{ fontSize: 11.5 }}>
-                  {vault.autonomous_sandbox
-                    ? "Auto-approves Tier 1 & Tier 2 (run_command) for this sandbox vault only"
-                    : "Requires master password to enable"}
-                </div>
-              </div>
-            </div>
-          )}
-        </div>
-      )}
+  const permissionCard = (() => {
+    if (!activeDetail) return null;
+    if (activeDetail.agent_denied) {
+      return {
+        tone: "muted-tone",
+        title: "Personal only · Hidden from agents",
+        sub: "Tagged agent:deny so assistants cannot discover or request this account.",
+      };
+    }
+    if (vault.autonomous_sandbox) {
+      return {
+        tone: "caution",
+        title: "Autonomous Sandbox · Zero-popup agent access",
+        sub: "Agents can use this account through Keeper's broker with zero popups while secrets stay hidden.",
+      };
+    }
+    if (activeDetail.keeper_origins && activeDetail.keeper_origins.length > 0) {
+      const originLabel = activeDetail.keeper_origins
+        .map((o) => humanizeOrigin(o).displayText)
+        .join(", ");
+      return {
+        tone: "",
+        title: `Origin-locked to ${originLabel}`,
+        sub: "Your assistant can sign in only on approved destinations without ever seeing your password.",
+      };
+    }
+    return {
+      tone: "",
+      title: "Protected in your encrypted vault",
+      sub: "Keeper prompts before an agent uses this login and never exposes passwords to chat.",
+    };
+  })();
 
-      {vaultActionError && (
-        <div className="keeper-notice" style={{ borderColor: "var(--keeper-failure-border)" }}>
-          <span>{vaultActionError}</span>
-          <button
-            type="button"
-            className="keeper-btn keeper-btn-quiet"
-            style={{ minHeight: 22, padding: "2px 8px" }}
-            onClick={() => setVaultActionError(null)}
-          >
-            Dismiss
-          </button>
-        </div>
-      )}
-
-      <div className="keeper-card">
-        {vault && !vault.locked && (
-          <div className="keeper-card-toolbar">
-            <div className="keeper-search-wrap">
-              <SearchIcon size={14} className="keeper-search-icon" />
-              <input
-                ref={searchInputRef}
-                type="search"
-                className="keeper-search"
-                placeholder={selectedGroup ? "Filter the selected group (Ctrl+F)" : "Filter Entries (Ctrl+F)"}
-                value={searchQuery}
-                onChange={(e) => onSearchChange(e.target.value)}
-                aria-label="Filter Entries"
-              />
-            </div>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-              <span className="keeper-muted" style={{ fontSize: 12 }}>
-                {sortedEntries.length} {sortedEntries.length === 1 ? "entry" : "entries"}
-              </span>
+  return (
+    <div className="keeper-vault-workspace">
+      {/* Middle Column: Entry List (256px) */}
+      <section className="keeper-entry-list-col" aria-label="Saved Accounts">
+        <div className="keeper-list-header">
+          <div className="keeper-list-title-row">
+            <h2 className="keeper-list-heading" title={activeHeading}>
+              {activeHeading}
+            </h2>
+            <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
               {onCreateGroup && (
                 <button
                   type="button"
-                  className="keeper-btn"
+                  className="keeper-btn keeper-btn-quiet keeper-btn-icon"
+                  title="New Folder"
+                  aria-label="+ New Folder"
                   onClick={() => {
                     setNewGroupName("");
                     setNewGroupError(null);
@@ -529,528 +611,457 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
                   }}
                 >
                   <FolderIcon size={14} />
-                  + New Folder
                 </button>
               )}
               {onCreateEntry && (
                 <button
                   type="button"
-                  className="keeper-btn keeper-btn-primary"
+                  className="keeper-btn keeper-btn-primary keeper-btn-sm"
                   onClick={() => {
                     setEditingEntry(null);
                     setEditorOpen(true);
                   }}
                 >
-                  <KeyMarkIcon size={14} />
-                  + New Entry
+                  <PlusIcon size={13} />
+                  Add Account
                 </button>
               )}
             </div>
           </div>
-        )}
 
-        {!vault ? (
-          <div className="keeper-empty">
-            <VaultIcon size={30} />
-            <div>Add a KeePass vault to begin.</div>
-            <button type="button" className="keeper-btn keeper-btn-primary" onClick={onOpenAddVault}>
-              <VaultIcon size={15} />
-              Add KeePass Vault...
-            </button>
+          <div className="keeper-search-box">
+            <span className="keeper-search-box-icon">
+              <SearchIcon size={14} />
+            </span>
+            <input
+              ref={searchInputRef}
+              type="search"
+              placeholder="Search accounts or websites..."
+              value={searchQuery}
+              onChange={(e) => onSearchChange(e.target.value)}
+              aria-label="Filter Entries"
+            />
           </div>
-        ) : vault.locked ? (
-          <div className="keeper-empty">
-            <LockIcon size={32} />
-            <div>Unlock this vault to view its groups and entries.</div>
-            {vault.startup_unlock_status === "retrying" && (
-              <div className="keeper-notice" role="status" style={{ maxWidth: 460 }}>
-                <span>
-                  Waiting for vault file (SMB retry active)... Keeper will unlock this vault
-                  automatically once the file becomes reachable.
-                </span>
-              </div>
-            )}
-            {vault.startup_unlock_status === "failed" && (
-              <div
-                className="keeper-notice"
-                role="status"
-                style={{ maxWidth: 460, borderColor: "var(--keeper-failure-border)" }}
-              >
-                <span>
-                  Startup auto-unlock failed. Unlock manually below to verify credentials or file
-                  access.
-                </span>
-              </div>
-            )}
-            <button
-              type="button"
-              className="keeper-btn keeper-btn-primary"
-              disabled={unlockBusy}
-              onClick={handleUnlockClick}
-            >
-              <UnlockIcon size={15} />
-              {unlockBusy && vault.has_saved_password ? "Unlocking…" : `Unlock ${vault.name}`}
-            </button>
-          </div>
-        ) : sortedEntries.length === 0 ? (
-          <div className="keeper-empty">
-            <SearchIcon size={30} />
-            <div>{searchQuery.trim() ? "No entries match this filter." : "This group has no entries."}</div>
-          </div>
-        ) : (
-          <div className="keeper-table-scroll">
-            <table className="keeper-table keeper-vault-table">
-              <thead>
-                <tr>
-                  <th className="sortable" onClick={() => handleSort("created_at")}>
-                    Created{sortArrow("created_at")}
-                  </th>
-                  <th className="sortable" onClick={() => handleSort("modified_at")}>
-                    Modified{sortArrow("modified_at")}
-                  </th>
-                  {!selectedGroup && (
-                    <th className="sortable" onClick={() => handleSort("folder")}>
-                      Folder{sortArrow("folder")}
-                    </th>
-                  )}
-                  <th className="sortable" onClick={() => handleSort("title")}>
-                    Title{sortArrow("title")}
-                  </th>
-                  <th className="sortable" onClick={() => handleSort("username")}>
-                    Username{sortArrow("username")}
-                  </th>
-                  <th className="sortable" onClick={() => handleSort("url")}>
-                    URL{sortArrow("url")}
-                  </th>
-                  {canMoveAcrossVaults && <th style={{ width: 82 }}>Actions</th>}
-                </tr>
-              </thead>
-              <tbody>
-                {sortedEntries.map((row) => (
-                  <tr
-                    key={row.id}
-                    className={selectedEntryId === row.id ? "selected" : undefined}
-                    onClick={() => openEntry(row)}
-                  >
-                    <td className="keeper-muted keeper-col-date">{formatTableTime(row.created_at)}</td>
-                    <td className="keeper-muted keeper-col-date">{formatTableTime(row.modified_at)}</td>
-                    {!selectedGroup && (
-                      <td
-                        className="keeper-muted keeper-col-folder"
-                        title={row.group_path.join(" / ") || "Top Level"}
-                      >
-                        {row.group_path.join(" / ") || "Top Level"}
-                      </td>
-                    )}
-                    <td className="keeper-col-title">
-                      <span className="keeper-col-title-inner">
-                        <KeyMarkIcon size={14} />
-                        <span
-                          className="keeper-col-title-text"
-                          title={row.title || "(Untitled entry)"}
-                        >
-                          {row.title || "(Untitled entry)"}
-                        </span>
-                        {row.has_totp && (
-                          <span className="keeper-badge accent" style={{ fontSize: 10.5, padding: "1px 5px", flexShrink: 0 }}>
-                            TOTP
-                          </span>
-                        )}
-                      </span>
-                    </td>
-                    <td className="keeper-muted keeper-col-user" title={row.username || undefined}>
-                      {row.username || "—"}
-                    </td>
-                    <td className="keeper-muted keeper-col-url" title={row.url || undefined}>
-                      {row.url || "—"}
-                    </td>
-                    {canMoveAcrossVaults && (
-                      <td onClick={(e) => e.stopPropagation()}>
-                        <button
-                          type="button"
-                          className="keeper-btn keeper-btn-quiet"
-                          style={{ minHeight: 26, padding: "3px 8px", fontSize: 12 }}
-                          title={`Move "${row.title || "(Untitled entry)"}" to another vault`}
-                          aria-label={`Move ${row.title || "entry"} to another vault`}
-                          onClick={() =>
-                            setMovingEntry({
-                              id: row.id,
-                              vault_id: row.vault_id,
-                              title: row.title,
-                              username: row.username,
-                            })
-                          }
-                        >
-                          <ArrowRightLeftIcon size={13} />
-                          Move
-                        </button>
-                      </td>
-                    )}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
+        </div>
 
-      {drawerDetail && (
-        <div className="keeper-drawer-backdrop" onClick={() => setDrawerDetail(null)}>
-          <aside
-            className="keeper-drawer"
-            aria-label="Entry Details"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12 }}>
-              <div>
-                <div className="keeper-muted" style={{ fontSize: 12 }}>
-                  {vault?.name}
-                  {drawerDetail.group_path.length > 0 ? ` · ${drawerDetail.group_path.join(" / ")}` : ""}
-                </div>
-                <h2 style={{ margin: "4px 0 0", fontSize: 20, fontWeight: 800 }}>
-                  {drawerDetail.title || "(Untitled entry)"}
-                </h2>
-              </div>
-              <button
-                type="button"
-                className="keeper-btn keeper-btn-quiet"
-                aria-label="Close detail drawer"
-                onClick={() => setDrawerDetail(null)}
-              >
-                <CloseIcon size={16} />
-              </button>
+        <div className="keeper-entry-list" role="listbox" aria-label="Accounts">
+          {entries.length === 0 ? (
+            <div className="keeper-empty-state">
+              <SearchIcon size={22} />
+              <h3>No accounts found</h3>
+              <p>
+                {searchQuery.trim()
+                  ? "Try a different search term or clear your filter."
+                  : "Add your first account to this folder."}
+              </p>
             </div>
-
-            <div className="keeper-event-section">
-              <div className="keeper-facts-grid">
-                <span className="keeper-facts-label">Username</span>
-                <span>{drawerDetail.username || "—"}</span>
-                <span className="keeper-facts-label">URL</span>
-                <span>{drawerDetail.url || "—"}</span>
-                <span className="keeper-facts-label">Password</span>
-                <span>{drawerDetail.has_password ? "Stored in isolated vault worker (hidden)" : "None"}</span>
-                <span className="keeper-facts-label">TOTP</span>
-                <span>
-                  {drawerDetail.has_totp ? (
-                    <span className="keeper-badge accent">
-                      Enabled · {drawerDetail.totp_remaining_seconds ?? 30}s window
+          ) : (
+            entries.map((row) => {
+              const isSelected = row.id === selectedEntryId;
+              const entryType = inferEntryType(row);
+              return (
+                <button
+                  key={row.id}
+                  type="button"
+                  role="option"
+                  aria-selected={isSelected}
+                  className={`keeper-entry-item${isSelected ? " selected" : ""}`}
+                  onClick={() => handleSelectEntry(row)}
+                >
+                  <span className="keeper-entry-avatar">{renderEntryTypeIcon(entryType, 16)}</span>
+                  <span className="keeper-entry-meta">
+                    <span className="keeper-entry-title">
+                      <span className="keeper-entry-title-text">
+                        {row.title || "(Untitled entry)"}
+                      </span>
+                      {row.has_totp && <span className="keeper-quiet-tag">2FA</span>}
                     </span>
-                  ) : (
-                    "Not configured"
-                  )}
-                </span>
-                <span className="keeper-facts-label">Created</span>
-                <span>{formatTableTime(drawerDetail.created_at)}</span>
-                <span className="keeper-facts-label">Modified</span>
-                <span>{formatTableTime(drawerDetail.modified_at)}</span>
-              </div>
-            </div>
+                    <span className="keeper-entry-sub">{row.username || row.url || "No username"}</span>
+                  </span>
+                </button>
+              );
+            })
+          )}
+        </div>
+      </section>
 
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+      {/* Right Column: Inline Entry Detail (max-width: 540px) */}
+      <div className="keeper-detail-col" aria-label="Entry Details">
+        <div className="keeper-detail-inner">
+          {vault.autonomous_sandbox && (
+            <div className="keeper-autonomous-banner" role="status">
+              <div>
+                <div className="keeper-autonomous-banner-title">Autonomous Sandbox Vault</div>
+                <div style={{ marginTop: 2 }}>
+                  Approved Tier 1 and non-interpreter Tier 2 requests targeting{" "}
+                  <strong>{vault.name}</strong> run without pop-ups while secrets stay hidden.
+                </div>
+              </div>
+              {onSetVaultAutonomousMode && (
+                <button
+                  type="button"
+                  className="keeper-btn keeper-btn-sm"
+                  style={{ flexShrink: 0 }}
+                  onClick={() => {
+                    setVaultActionError(null);
+                    void onSetVaultAutonomousMode(vault.id, false, null).catch((err) => {
+                      setVaultActionError(err instanceof Error ? err.message : String(err));
+                    });
+                  }}
+                >
+                  Disable
+                </button>
+              )}
+            </div>
+          )}
+
+          {vaultActionError && (
+            <div className="keeper-owner-error" role="alert">
+              <span style={{ flex: 1 }}>{vaultActionError}</span>
               <button
                 type="button"
-                className="keeper-btn keeper-btn-primary"
-                disabled={!drawerDetail.has_password}
-                onClick={async () => {
-                  try {
-                    const receipt = await onCopyPassword(drawerDetail.vault_id, drawerDetail.id);
-                    setDrawerFeedback(receipt.message);
-                  } catch (err) {
-                    setDrawerFeedback(err instanceof Error ? err.message : String(err));
-                  }
-                }}
+                className="keeper-btn keeper-btn-quiet keeper-btn-sm"
+                onClick={() => setVaultActionError(null)}
               >
-                <CopyIcon size={14} />
-                Copy Password
+                Dismiss
               </button>
-              {drawerDetail.has_totp && (
-                <button
-                  type="button"
-                  className="keeper-btn keeper-btn-accent"
-                  onClick={async () => {
-                    try {
-                      const receipt = await onCopyTotp(drawerDetail.vault_id, drawerDetail.id);
-                      setDrawerFeedback(receipt.message);
-                    } catch (err) {
-                      setDrawerFeedback(err instanceof Error ? err.message : String(err));
-                    }
-                  }}
-                >
-                  <CopyIcon size={14} />
-                  Copy TOTP
-                </button>
-              )}
-              {onUpdateEntry && (
-                <button
-                  type="button"
-                  className="keeper-btn"
-                  onClick={() => {
-                    setEditingEntry(drawerDetail);
-                    setEditorOpen(true);
-                  }}
-                >
-                  Edit Entry
-                </button>
-              )}
-              {canMoveAcrossVaults && (
-                <button
-                  type="button"
-                  className="keeper-btn"
-                  onClick={() =>
-                    setMovingEntry({
-                      id: drawerDetail.id,
-                      vault_id: drawerDetail.vault_id,
-                      title: drawerDetail.title,
-                      username: drawerDetail.username,
-                    })
-                  }
-                >
-                  <ArrowRightLeftIcon size={14} />
-                  Move to Vault…
-                </button>
-              )}
-              {onDeleteEntry && (
-                <button
-                  type="button"
-                  className="keeper-btn keeper-btn-danger"
-                  onClick={() => setConfirmDeleteEntry(drawerDetail)}
-                >
-                  <TrashIcon size={14} />
-                  Delete
-                </button>
-              )}
             </div>
+          )}
 
-            {drawerFeedback && <div className="keeper-notice">{drawerFeedback}</div>}
+          {activeDetail ? (
+            <>
+              <div className="keeper-detail-header">
+                <div className="keeper-detail-crumb" title={detailCrumb}>
+                  {detailCrumb}
+                </div>
+                <div className="keeper-detail-header-row">
+                  <div className="keeper-detail-identity">
+                    <div className="keeper-detail-avatar">{renderEntryTypeIcon(detailType, 20)}</div>
+                    <h2 className="keeper-detail-name">
+                      {activeDetail.title || "(Untitled entry)"}
+                    </h2>
+                  </div>
 
-            {drawerDetail.notes && (
-              <div className="keeper-event-section">
-                <strong style={{ fontSize: 12.5 }}>Notes</strong>
-                <div>{drawerDetail.notes}</div>
-              </div>
-            )}
-
-            {(drawerDetail.agent_denied ||
-              (drawerDetail.keeper_origins && drawerDetail.keeper_origins.length > 0) ||
-              drawerDetail.keeper_tier ||
-              (drawerDetail.keeper_env_map && Object.keys(drawerDetail.keeper_env_map).length > 0)) && (
-              <div className="keeper-event-section">
-                <strong style={{ fontSize: 12.5 }}>Agent Policy</strong>
-                <div className="keeper-facts-grid">
-                  <span className="keeper-facts-label">Visibility</span>
-                  <span>
-                    {drawerDetail.agent_denied ? (
-                      <span className="keeper-badge failure">Hidden (agent:deny)</span>
-                    ) : (
-                      <span className="keeper-badge success">Agent-accessible</span>
+                  <div className="keeper-detail-quick-actions">
+                    {activeDetail.username && (
+                      <button
+                        type="button"
+                        className="keeper-btn keeper-btn-sm"
+                        onClick={() =>
+                          void handleCopyUsername(activeDetail.username, activeDetail.title)
+                        }
+                      >
+                        <CopyIcon size={13} />
+                        Copy Login
+                      </button>
                     )}
+                    {onUpdateEntry && (
+                      <button
+                        type="button"
+                        className="keeper-btn keeper-btn-quiet keeper-btn-sm"
+                        aria-label="Edit Entry"
+                        onClick={() => {
+                          setEditingEntry(activeDetail);
+                          setEditorOpen(true);
+                        }}
+                      >
+                        <EditIcon size={13} />
+                        Edit
+                      </button>
+                    )}
+                    {canMoveAcrossVaults && (
+                      <button
+                        type="button"
+                        className="keeper-btn keeper-btn-quiet keeper-btn-sm"
+                        aria-label={`Move ${activeDetail.title || "entry"} to another vault`}
+                        onClick={() =>
+                          setMovingEntry({
+                            id: activeDetail.id,
+                            vault_id: activeDetail.vault_id,
+                            title: activeDetail.title,
+                            username: activeDetail.username,
+                          })
+                        }
+                      >
+                        <ArrowRightLeftIcon size={13} />
+                        Move
+                      </button>
+                    )}
+                    {onDeleteEntry && (
+                      <button
+                        type="button"
+                        className="keeper-btn keeper-btn-deny keeper-btn-sm"
+                        aria-label="Delete"
+                        onClick={() => setConfirmDeleteEntry(activeDetail)}
+                      >
+                        <TrashIcon size={13} />
+                        Delete
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {detailFeedback && (
+                <div className="keeper-notice" role="status">
+                  <span>{detailFeedback}</span>
+                  <button
+                    type="button"
+                    className="keeper-btn keeper-btn-quiet keeper-btn-sm"
+                    onClick={() => setDetailFeedback(null)}
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              )}
+
+              <div className="keeper-detail-card">
+                <div className="keeper-field-row">
+                  <div className="keeper-field-info">
+                    <div className="keeper-field-k">Username or email</div>
+                    <div className="keeper-field-v">{activeDetail.username || "—"}</div>
+                  </div>
+                  {activeDetail.username && (
+                    <div className="keeper-field-actions">
+                      <button
+                        type="button"
+                        className="keeper-btn keeper-btn-quiet keeper-btn-sm"
+                        onClick={() =>
+                          void handleCopyUsername(activeDetail.username, activeDetail.title)
+                        }
+                      >
+                        <CopyIcon size={13} />
+                        Copy
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {/* STRICT ZERO-PLAINTEXT-IN-WEBVIEW INVARIANT: Password stays masked with native Rust copy */}
+                <div className="keeper-field-row">
+                  <div className="keeper-field-info">
+                    <div className="keeper-field-k">Password</div>
+                    <div className="keeper-field-v mono" data-testid="masked-password-value">
+                      {activeDetail.has_password ? "••••••••••••" : "Not set"}
+                    </div>
+                  </div>
+                  <div className="keeper-field-actions">
+                    <button
+                      type="button"
+                      className="keeper-btn keeper-btn-quiet keeper-btn-sm"
+                      aria-label="Copy Password"
+                      disabled={!activeDetail.has_password}
+                      onClick={async () => {
+                        try {
+                          const receipt = await onCopyPassword(
+                            activeDetail.vault_id,
+                            activeDetail.id,
+                          );
+                          setDetailFeedback(receipt.message);
+                        } catch (err) {
+                          setDetailFeedback(err instanceof Error ? err.message : String(err));
+                        }
+                      }}
+                    >
+                      <CopyIcon size={13} />
+                      Copy
+                    </button>
+                  </div>
+                </div>
+
+                {activeDetail.has_totp && (
+                  <div className="keeper-field-row">
+                    <div className="keeper-field-info">
+                      <div className="keeper-field-k">One-time verification code (2FA)</div>
+                      <div className="keeper-field-v mono">••• •••</div>
+                    </div>
+                    <div className="keeper-field-actions">
+                      <span className="keeper-otp-ring">
+                        <ClockIcon size={12} />
+                        <span>{totpRemaining}s</span>
+                      </span>
+                      <button
+                        type="button"
+                        className="keeper-btn keeper-btn-quiet keeper-btn-sm"
+                        aria-label="Copy TOTP"
+                        onClick={async () => {
+                          try {
+                            const receipt = await onCopyTotp(
+                              activeDetail.vault_id,
+                              activeDetail.id,
+                            );
+                            setDetailFeedback(receipt.message);
+                          } catch (err) {
+                            setDetailFeedback(err instanceof Error ? err.message : String(err));
+                          }
+                        }}
+                      >
+                        <CopyIcon size={13} />
+                        Copy
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {activeDetail.url && (
+                  <div className="keeper-field-row">
+                    <div className="keeper-field-info">
+                      <div className="keeper-field-k">Website</div>
+                      <div className="keeper-field-v" title={activeDetail.url}>
+                        {displayDomain || activeDetail.url}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {activeDetail.notes && (
+                  <div className="keeper-field-row">
+                    <div className="keeper-field-info">
+                      <div className="keeper-field-k">Notes</div>
+                      <div className="keeper-field-v multiline">{activeDetail.notes}</div>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {permissionCard && (
+                <div className={`keeper-permission-card ${permissionCard.tone}`}>
+                  <div className="keeper-permission-icon">
+                    {activeDetail.agent_denied ? (
+                      <LockIcon size={15} />
+                    ) : (
+                      <ShieldCheckIcon size={15} />
+                    )}
+                  </div>
+                  <div>
+                    <div className="keeper-permission-title">{permissionCard.title}</div>
+                    <div className="keeper-permission-sub">{permissionCard.sub}</div>
+                  </div>
+                </div>
+              )}
+
+              <details className="keeper-tech-disclosure">
+                <summary>
+                  <span>Technical details</span>
+                  <ChevronDownIcon size={13} />
+                </summary>
+                <div className="keeper-tech-body">
+                  <span className="keeper-tech-k">Keeper URI</span>
+                  <span className="keeper-tech-v">
+                    {buildKeeperUri(vault.name, activeDetail.group_path, activeDetail.title)}
                   </span>
-                  {drawerDetail.keeper_tier && (
-                    <>
-                      <span className="keeper-facts-label">Preferred Tier</span>
-                      <span>
-                        <code>{drawerDetail.keeper_tier}</code>
-                      </span>
-                    </>
-                  )}
-                  {drawerDetail.keeper_origins && drawerDetail.keeper_origins.length > 0 && (
-                    <>
-                      <span className="keeper-facts-label">Origins</span>
-                      <span style={{ wordBreak: "break-word" }}>
-                        {drawerDetail.keeper_origins.join(", ")}
-                      </span>
-                    </>
-                  )}
-                  {drawerDetail.keeper_env_map &&
-                    Object.keys(drawerDetail.keeper_env_map).length > 0 && (
+
+                  <span className="keeper-tech-k">Entry ID</span>
+                  <span className="keeper-tech-v">{activeDetail.id}</span>
+
+                  <span className="keeper-tech-k">Origin lock</span>
+                  <span className="keeper-tech-v">
+                    {activeDetail.keeper_origins && activeDetail.keeper_origins.length > 0
+                      ? activeDetail.keeper_origins.join(", ")
+                      : activeDetail.url || "None"}
+                  </span>
+
+                  <span className="keeper-tech-k">Last used</span>
+                  <span className="keeper-tech-v">
+                    {formatTableTime(activeDetail.modified_at ?? activeDetail.created_at)}
+                  </span>
+
+                  <span className="keeper-tech-k">Agent Policy</span>
+                  <span className="keeper-tech-v">
+                    {activeDetail.agent_denied
+                      ? "agent:deny (hidden)"
+                      : activeDetail.keeper_tier
+                        ? `tier=${activeDetail.keeper_tier}`
+                        : "Auto"}
+                  </span>
+
+                  {activeDetail.keeper_env_map &&
+                    Object.keys(activeDetail.keeper_env_map).length > 0 && (
                       <>
-                        <span className="keeper-facts-label">Env Map</span>
-                        <span>
-                          {Object.entries(drawerDetail.keeper_env_map)
+                        <span className="keeper-tech-k">Env Map</span>
+                        <span className="keeper-tech-v">
+                          {Object.entries(activeDetail.keeper_env_map)
                             .map(([k, v]) => `${k}=${v}`)
                             .join(", ")}
                         </span>
                       </>
                     )}
-                </div>
-              </div>
-            )}
 
-            {(drawerDetail.custom_attribute_keys.length > 0 || drawerDetail.attachments.length > 0) && (
-              <div className="keeper-event-section">
-                <strong style={{ fontSize: 12.5 }}>Attributes & Attachments</strong>
-                <div className="keeper-facts-grid">
-                  <span className="keeper-facts-label">Custom Keys</span>
-                  <span>{drawerDetail.custom_attribute_keys.join(", ") || "—"}</span>
-                  <span className="keeper-facts-label">Attachments</span>
-                  <span>{drawerDetail.attachments.join(", ") || "—"}</span>
-                </div>
-              </div>
-            )}
-
-            <div className="keeper-event-section">
-              <strong style={{ fontSize: 12.5 }}>Credential Actions</strong>
-              {drawerDetail.actions.length === 0 ? (
-                <span className="keeper-muted">No bound actions on this entry.</span>
-              ) : (
-                drawerDetail.actions.map((act) => (
-                  <div
-                    key={act.id}
-                    style={{
-                      padding: "8px 10px",
-                      borderRadius: 8,
-                      border: "1px solid var(--keeper-line)",
-                      background: "var(--keeper-surface)",
-                    }}
-                  >
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                      <strong>{act.name}</strong>
-                      <span className={`keeper-badge ${act.enabled ? "success" : "muted"}`}>
-                        {act.enabled ? "Enabled" : "Disabled"}
+                  {activeDetail.custom_attribute_keys.length > 0 && (
+                    <>
+                      <span className="keeper-tech-k">Attributes</span>
+                      <span className="keeper-tech-v">
+                        {activeDetail.custom_attribute_keys.join(", ")}
                       </span>
-                    </div>
-                    <div className="keeper-muted" style={{ fontSize: 12 }}>
-                      {act.kind_label} · {act.destination}
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
-          </aside>
-        </div>
-      )}
+                    </>
+                  )}
 
-      {confirmRemoveOpen && vault && (
-        <div className="keeper-modal-backdrop" onClick={() => setConfirmRemoveOpen(false)}>
-          <div
-            className="keeper-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-label={`Remove ${vault.name}`}
-            style={{ width: 440 }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="keeper-modal-header">
-              <strong>Remove &ldquo;{vault.name}&rdquo; from Keeper?</strong>
+                  {activeDetail.attachments.length > 0 && (
+                    <>
+                      <span className="keeper-tech-k">Attachments</span>
+                      <span className="keeper-tech-v">{activeDetail.attachments.join(", ")}</span>
+                    </>
+                  )}
+
+                  {activeDetail.actions.length > 0 && (
+                    <>
+                      <span className="keeper-tech-k">Actions</span>
+                      <span className="keeper-tech-v">
+                        {activeDetail.actions.map((a) => `${a.name} (${a.kind_label})`).join("; ")}
+                      </span>
+                    </>
+                  )}
+                </div>
+              </details>
+            </>
+          ) : (
+            <div className="keeper-empty-state">
+              <VaultUnlockedIcon size={28} />
+              <h3>Select an account</h3>
+              <p>Choose an account from the list to copy credentials or inspect agent permissions.</p>
+            </div>
+          )}
+
+          {/* Subtle vault lifecycle footer row only when lock/auto-unlock/sandbox controls are passed */}
+          <div className="keeper-detail-vault-footer">
+            {onSetVaultAutoUnlock && (
               <button
                 type="button"
-                className="keeper-btn keeper-btn-quiet"
-                onClick={() => setConfirmRemoveOpen(false)}
-                aria-label="Cancel remove vault"
-              >
-                <CloseIcon size={15} />
-              </button>
-            </div>
-            <div className="keeper-modal-body">
-              <div>
-                Keeper will unregister this vault and clear any saved OS keyring password. Your{" "}
-                <code>.kdbx</code> file on disk will not be deleted.
-              </div>
-              <div className="keeper-muted" style={{ fontSize: 12, wordBreak: "break-all" }}>
-                {vault.database_path}
-              </div>
-            </div>
-            <div className="keeper-modal-footer">
-              <button type="button" className="keeper-btn" onClick={() => setConfirmRemoveOpen(false)}>
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="keeper-btn keeper-btn-danger"
+                className="keeper-btn keeper-btn-quiet keeper-btn-sm"
                 onClick={() => {
-                  const id = vault.id;
-                  setConfirmRemoveOpen(false);
-                  void onRemoveVault(id).catch((err) => {
+                  setVaultActionError(null);
+                  void onSetVaultAutoUnlock(vault.id, !vault.auto_unlock_on_startup).catch((err) => {
                     setVaultActionError(err instanceof Error ? err.message : String(err));
                   });
                 }}
               >
-                Remove Vault
+                {vault.auto_unlock_on_startup ? "Auto-unlock: On" : "Auto-unlock: Off"}
               </button>
-            </div>
+            )}
+            <button
+              type="button"
+              className="keeper-btn keeper-btn-quiet keeper-btn-sm"
+              onClick={() => void onLockVault(vault.id)}
+            >
+              <LockIcon size={13} />
+              Lock Vault
+            </button>
           </div>
         </div>
-      )}
+      </div>
 
-      {autonomousConfirmOpen && vault && onSetVaultAutonomousMode && (
+      {autonomousConfirmOpen && onSetVaultAutonomousMode && (
         <AutonomousModeModal
           vault={vault}
           onCancel={() => setAutonomousConfirmOpen(false)}
-          onConfirm={async (vaultId, password, interaction) => {
-            await onSetVaultAutonomousMode(vaultId, true, password, interaction);
+          onConfirm={async (id, password, interaction) => {
+            await onSetVaultAutonomousMode(id, true, password, interaction);
             setAutonomousConfirmOpen(false);
           }}
         />
       )}
 
-      {unlockOpen && vault && (
-        <div className="keeper-modal-backdrop" onClick={closeUnlockModal}>
-          <form
-            className="keeper-modal"
-            style={{ width: 420 }}
-            onClick={(e) => e.stopPropagation()}
-            onSubmit={submitUnlock}
-          >
-            <div className="keeper-modal-header">
-              <strong>Unlock {vault.name}</strong>
-              <button
-                type="button"
-                className="keeper-btn keeper-btn-quiet"
-                disabled={unlockBusy}
-                onClick={closeUnlockModal}
-              >
-                <CloseIcon size={15} />
-              </button>
-            </div>
-            <div className="keeper-modal-body">
-              <label style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                <span className="keeper-muted">Database Password</span>
-                <input
-                  type="password"
-                  autoFocus
-                  className="keeper-input"
-                  value={unlockPassword}
-                  disabled={unlockBusy}
-                  onChange={(e) => setUnlockPassword(e.target.value)}
-                  placeholder="Enter database password"
-                />
-              </label>
-              <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
-                <input
-                  type="checkbox"
-                  checked={unlockRemember}
-                  disabled={unlockBusy}
-                  onChange={(e) => setUnlockRemember(e.target.checked)}
-                />
-                <span>
-                  {isWindowsHost
-                    ? "Remember in Windows Credential Manager (DPAPI)"
-                    : "Remember in OS Keyring"}
-                </span>
-              </label>
-              {unlockError && (
-                <div className="keeper-notice" style={{ borderColor: "var(--keeper-failure-border)" }}>
-                  {unlockError}
-                </div>
-              )}
-            </div>
-            <div className="keeper-modal-footer">
-              <button
-                type="button"
-                className="keeper-btn"
-                disabled={unlockBusy}
-                onClick={closeUnlockModal}
-              >
-                Cancel
-              </button>
-              <button type="submit" className="keeper-btn keeper-btn-primary" disabled={unlockBusy}>
-                {unlockBusy ? "Unlocking…" : "Unlock"}
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
-      {editorOpen && vault && !vault.locked && onCreateEntry && onUpdateEntry && (
+      {editorOpen && onCreateEntry && onUpdateEntry && (
         <EntryEditorModal
           vaultId={vault.id}
           vaultName={vault.name}
@@ -1063,21 +1074,24 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
           }}
           onCreate={async (input) => {
             const created = await onCreateEntry(input);
-            drawerRefreshRef.current = refreshVersion;
+            freshlyCreatedIdRef.current = created.id;
+            loadedKeyRef.current = `${created.vault_id}:${created.id}:${refreshVersion}`;
+            detailRefreshRef.current = refreshVersion;
             setSelectedEntryId(created.id);
-            setDrawerDetail(created);
-            setDrawerFeedback("Entry created and saved to KDBX4.");
+            setActiveDetail(created);
+            setDetailFeedback("Account created and saved to vault.");
           }}
           onUpdate={async (input) => {
             const updated = await onUpdateEntry(input);
-            drawerRefreshRef.current = refreshVersion;
-            setDrawerDetail(updated);
-            setDrawerFeedback("Entry updated and saved to KDBX4.");
+            loadedKeyRef.current = `${updated.vault_id}:${updated.id}:${refreshVersion}`;
+            detailRefreshRef.current = refreshVersion;
+            setActiveDetail(updated);
+            setDetailFeedback("Changes saved to vault.");
           }}
         />
       )}
 
-      {movingEntry && vault && !vault.locked && onMoveEntryToVault && (
+      {movingEntry && onMoveEntryToVault && (
         <MoveEntryModal
           entry={movingEntry}
           sourceVault={vault}
@@ -1088,15 +1102,10 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
             const outcome = await onMoveEntryToVault(input);
             setMovingEntry((curr) => (curr?.id === input.entry_id ? null : curr));
             if (outcome.source_deleted) {
-              setDrawerDetail((curr) => (curr?.id === input.entry_id ? null : curr));
+              setActiveDetail((curr) => (curr?.id === input.entry_id ? null : curr));
               setSelectedEntryId((curr) => (curr === input.entry_id ? null : curr));
             } else {
-              setDrawerDetail((curr) => {
-                if (curr?.id === input.entry_id) {
-                  setDrawerFeedback(outcome.message);
-                }
-                return curr;
-              });
+              setDetailFeedback(outcome.message);
             }
           }}
         />
@@ -1116,7 +1125,7 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
               <strong>Delete &ldquo;{confirmDeleteEntry.title}&rdquo;?</strong>
               <button
                 type="button"
-                className="keeper-btn keeper-btn-quiet"
+                className="keeper-btn keeper-btn-quiet keeper-btn-icon"
                 onClick={() => setConfirmDeleteEntry(null)}
                 aria-label="Cancel delete entry"
               >
@@ -1125,11 +1134,16 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
             </div>
             <div className="keeper-modal-body">
               <div>
-                This permanently deletes the entry from the vault and saves the database. This action cannot be undone.
+                This permanently deletes the entry from the vault and saves the database. This
+                action cannot be undone.
               </div>
             </div>
             <div className="keeper-modal-footer">
-              <button type="button" className="keeper-btn" onClick={() => setConfirmDeleteEntry(null)}>
+              <button
+                type="button"
+                className="keeper-btn"
+                onClick={() => setConfirmDeleteEntry(null)}
+              >
                 Cancel
               </button>
               <button
@@ -1140,7 +1154,7 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
                   setConfirmDeleteEntry(null);
                   void onDeleteEntry(target.vault_id, target.id)
                     .then(() => {
-                      setDrawerDetail(null);
+                      setActiveDetail(null);
                       setSelectedEntryId(null);
                     })
                     .catch((err) => {
@@ -1155,7 +1169,7 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
         </div>
       )}
 
-      {newGroupOpen && vault && !vault.locked && onCreateGroup && (
+      {newGroupOpen && onCreateGroup && (
         <div className="keeper-modal-backdrop" onClick={() => setNewGroupOpen(false)}>
           <form
             className="keeper-modal"
@@ -1187,7 +1201,7 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
               <strong>New Folder{selectedGroup ? ` in ${selectedGroup.name}` : ""}</strong>
               <button
                 type="button"
-                className="keeper-btn keeper-btn-quiet"
+                className="keeper-btn keeper-btn-quiet keeper-btn-icon"
                 onClick={() => setNewGroupOpen(false)}
                 aria-label="Close New Folder"
               >
@@ -1196,7 +1210,9 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
             </div>
             <div className="keeper-modal-body">
               <label style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                <span className="keeper-muted">Folder Name</span>
+                <span className="keeper-field-label" style={{ marginBottom: 0 }}>
+                  Folder Name
+                </span>
                 <input
                   type="text"
                   autoFocus
@@ -1207,7 +1223,7 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
                 />
               </label>
               {newGroupError && (
-                <div className="keeper-notice" style={{ borderColor: "var(--keeper-failure-border)" }}>
+                <div className="keeper-owner-error" role="alert">
                   {newGroupError}
                 </div>
               )}

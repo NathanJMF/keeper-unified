@@ -208,9 +208,11 @@ describe("AccessView status badges", () => {
       />,
     );
 
-    // Tier 1 & Tier 2 badges and rule preview rendered; first Deny button has default focus!
-    expect(screen.getByText(/Tier 1 · Secret Hidden from Process/i)).toBeTruthy();
-    expect(screen.getByText(/Tier 2 · Process Receives Raw Secret/i)).toBeTruthy();
+    // Plain-English protection summaries and rule preview rendered; first Deny button has default focus!
+    expect(screen.getByText(/Password hidden · Origin-locked/i)).toBeTruthy();
+    expect(screen.getByText(/Process receives secret · Output redacted/i)).toBeTruthy();
+    expect(screen.getByText("Extra caution")).toBeTruthy();
+    expect(screen.queryByText(/Default focus: Deny/i)).toBeNull();
     expect(screen.getByText(/Allow Proxy-only \(secret hidden\) use of 'GitHub Token'/i)).toBeTruthy();
     const denyButtons = screen.getAllByRole("button", { name: "Deny" });
     expect(document.activeElement).toBe(denyButtons[0]);
@@ -450,5 +452,63 @@ describe("AccessView status badges", () => {
     fireEvent.click(screen.getByRole("tab", { name: /Activity & Alerts/i }));
     const autoPill = screen.getByText("Autonomous");
     expect(autoPill.className).toContain("autonomous");
+  });
+
+  it("renders Remote Tailscale badge and hides Always Allow Rule for remote JIT approvals", () => {
+    const remoteJit: NextPendingApprovalDto = {
+      request_id: "req-remote-jit-1",
+      tier: "tier1_ssh",
+      tier_group: "tier1",
+      tier_label: "SSH broker (secret hidden)",
+      summary: "Connect to Production Web Server",
+      rule_preview: "Allow SSH broker use of 'Production Web Server'",
+      can_always_allow: false,
+      always_allow_blocked_reason: "Remote approvals allow once or for this session only.",
+      vault_id: "v1",
+      entry_id: "e1",
+      entry_title: "Production Web Server",
+      origins: ["ssh://web01.example.com:22"],
+      executable_name: null,
+      status: "pending",
+      expires_at_unix: Math.floor(Date.now() / 1000) + 180,
+      remote_return_mode: true,
+      remote_source: {
+        pairing_label: "dev-vm-01",
+        peer_ip: "192.168.50.15",
+        transport: "tailscale",
+        reported_host: "dev-vm-01",
+        reported_agent: "Code Agent",
+      },
+    };
+
+    render(
+      <AccessView
+        agentPaused={false}
+        grants={[]}
+        pendingReviews={[]}
+        nextPendingApprovals={[remoteJit]}
+        savedRules={[]}
+        securityAlerts={[]}
+        recentActivity={[]}
+        searchQuery=""
+        onSearchChange={vi.fn()}
+        onResumeAgentAccess={vi.fn().mockResolvedValue(undefined)}
+        onOpenReview={vi.fn().mockResolvedValue(undefined)}
+        onDecideNextApproval={vi.fn().mockResolvedValue(undefined)}
+        onExtendGrant={vi.fn().mockResolvedValue(makeGrant())}
+        onSetGrantStatus={vi.fn().mockResolvedValue(undefined)}
+        onReapproveCredentials={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    const remoteBadge = screen.getByRole("status", { name: "Remote request source" });
+    expect(remoteBadge.textContent).toContain("Remote · Tailscale · dev-vm-01");
+    expect(remoteBadge.textContent).toContain("192.168.50.15");
+    expect(remoteBadge.textContent).toContain("Agent: Code Agent");
+    expect(remoteBadge.textContent).not.toContain("Reported by VM: dev-vm-01");
+    expect(screen.queryByRole("button", { name: "Always Allow Rule" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Allow Once" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Allow Session" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Deny" })).toBeTruthy();
   });
 });

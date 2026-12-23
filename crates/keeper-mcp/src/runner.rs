@@ -26,6 +26,7 @@ use keeper_core::protocol::{
     MAX_MESSAGE, MAX_SSH_REUSE_MINUTES, MAX_SSH_TIMEOUT, MAX_TOKEN_LIFESPAN_DAYS, MAX_WAIT_SECONDS,
     MCP_PROTOCOLS, PROTOCOL_VERSION, REQUEST_LIMIT, SSH_OPERATIONS, UPLOAD_LIMIT,
 };
+use keeper_core::remote::validate_remote_alias;
 use keeper_core::uri::{
     validate_credential_field_name, validate_group_path, validate_prompt_origin, Tier1SecretUri,
 };
@@ -1189,6 +1190,20 @@ fn find_unexpected_keys(obj: &Map<String, Value>, allowed: &[&str]) -> Vec<Strin
     unexpected
 }
 
+fn parse_optional_target_user(args: &Map<String, Value>) -> Result<Option<String>, String> {
+    let Some(val) = args.get("target_user") else {
+        return Ok(None);
+    };
+    let raw = val.as_str().ok_or_else(|| {
+        "target_user must be a paired remote user alias string (e.g. 'alice'), not a URL."
+            .to_owned()
+    })?;
+    let normalized = validate_remote_alias(raw).map_err(|err| {
+        format!("Invalid target_user: {err} (pass a paired alias like 'alice', never a URL).")
+    })?;
+    Ok(Some(normalized))
+}
+
 fn build_next_invocation(
     name: &str,
     arguments: &Value,
@@ -1319,10 +1334,14 @@ fn build_next_invocation(
                     .map_err(|e| format!("Invalid sudo_secret_uri: {e}"))?;
             }
 
+            if let Some(target_user) = parse_optional_target_user(args)? {
+                payload.insert("target_user".to_owned(), Value::String(target_user));
+            }
+
             for (k, v) in args {
                 if matches!(
                     k.as_str(),
-                    "note" | "profile" | "vault" | "entry" | "sudo_entry"
+                    "note" | "profile" | "vault" | "entry" | "sudo_entry" | "target_user"
                 ) {
                     continue;
                 }
@@ -1360,6 +1379,9 @@ fn build_next_invocation(
             payload.insert("version".to_owned(), Value::from(PROTOCOL_VERSION));
             payload.insert("vault".to_owned(), Value::String(vault_norm));
             payload.insert("entry".to_owned(), Value::String(entry_norm));
+            if let Some(target_user) = parse_optional_target_user(args)? {
+                payload.insert("target_user".to_owned(), Value::String(target_user));
+            }
 
             let mut upload_bytes_out: Option<Vec<u8>> = None;
             match mode {
@@ -1381,7 +1403,9 @@ fn build_next_invocation(
                     );
                     for (k, v) in args {
                         match k.as_str() {
-                            "mode" | "note" | "profile" | "vault" | "entry" => continue,
+                            "mode" | "note" | "profile" | "vault" | "entry" | "target_user" => {
+                                continue
+                            }
                             "mode_octal" => {
                                 payload.insert("mode".to_owned(), v.clone());
                             }
@@ -1440,7 +1464,10 @@ fn build_next_invocation(
                         Value::String("next_ssh_download".to_owned()),
                     );
                     for (k, v) in args {
-                        if matches!(k.as_str(), "mode" | "note" | "profile" | "vault" | "entry") {
+                        if matches!(
+                            k.as_str(),
+                            "mode" | "note" | "profile" | "vault" | "entry" | "target_user"
+                        ) {
                             continue;
                         }
                         payload.insert(k.clone(), v.clone());
@@ -1550,8 +1577,9 @@ fn build_next_invocation(
                 Some(v) => v
                     .as_u64()
                     .ok_or_else(|| "wait_timeout_sec must be a non-negative integer.".to_owned())?
-                    .clamp(1, 300),
+                    .clamp(0, 300),
             };
+            let target_user = parse_optional_target_user(args)?;
 
             let mut payload = Map::new();
             payload.insert("version".to_owned(), Value::from(PROTOCOL_VERSION));
@@ -1588,14 +1616,17 @@ fn build_next_invocation(
                     })?;
                 payload.insert("vault".to_owned(), Value::String(s.to_owned()));
             }
-            if let Some(wt) = args.get("wait_timeout_sec") {
-                payload.insert("wait_timeout_sec".to_owned(), wt.clone());
+            if args.contains_key("wait_timeout_sec") {
+                payload.insert("wait_timeout_sec".to_owned(), Value::from(wait_secs));
             }
             if let Some(rid) = args.get("request_id") {
                 payload.insert(
                     "request_id".to_owned(),
                     Value::String(parse_uuid_arg(rid, "request_id")?),
                 );
+            }
+            if let Some(target_user) = target_user {
+                payload.insert("target_user".to_owned(), Value::String(target_user));
             }
 
             Ok(BuiltInvocation {
@@ -1648,8 +1679,9 @@ fn build_next_invocation(
                 Some(v) => v
                     .as_u64()
                     .ok_or_else(|| "wait_timeout_sec must be a non-negative integer.".to_owned())?
-                    .clamp(1, 300),
+                    .clamp(0, 300),
             };
+            let target_user = parse_optional_target_user(args)?;
 
             let mut payload = Map::new();
             payload.insert("version".to_owned(), Value::from(PROTOCOL_VERSION));
@@ -1675,14 +1707,17 @@ fn build_next_invocation(
                     })?;
                 payload.insert("consumer_id".to_owned(), Value::String(s.to_owned()));
             }
-            if let Some(wt) = args.get("wait_timeout_sec") {
-                payload.insert("wait_timeout_sec".to_owned(), wt.clone());
+            if args.contains_key("wait_timeout_sec") {
+                payload.insert("wait_timeout_sec".to_owned(), Value::from(wait_secs));
             }
             if let Some(rid) = args.get("request_id") {
                 payload.insert(
                     "request_id".to_owned(),
                     Value::String(parse_uuid_arg(rid, "request_id")?),
                 );
+            }
+            if let Some(target_user) = target_user {
+                payload.insert("target_user".to_owned(), Value::String(target_user));
             }
 
             Ok(BuiltInvocation {
@@ -1720,6 +1755,9 @@ fn build_next_invocation(
             }
             if let Some(wt) = args.get("wait_timeout_sec") {
                 payload.insert("wait_timeout_sec".to_owned(), wt.clone());
+            }
+            if let Some(target_user) = parse_optional_target_user(args)? {
+                payload.insert("target_user".to_owned(), Value::String(target_user));
             }
 
             let timeout_secs = args
@@ -1793,8 +1831,11 @@ fn build_next_invocation(
             let mut payload = Map::new();
             payload.insert("version".to_owned(), Value::from(PROTOCOL_VERSION));
             payload.insert("operation".to_owned(), Value::String(op.to_owned()));
+            if let Some(target_user) = parse_optional_target_user(args)? {
+                payload.insert("target_user".to_owned(), Value::String(target_user));
+            }
             for (k, v) in args {
-                if k == "note" || k == "profile" {
+                if k == "note" || k == "profile" || k == "target_user" {
                     continue;
                 }
                 payload.insert(k.clone(), v.clone());

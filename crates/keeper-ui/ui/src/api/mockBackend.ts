@@ -2,9 +2,11 @@ import type {
   AccessSettingsDto,
   ActivityFilter,
   ActivityRow,
+  AddPairedRemoteUserInput,
   AgentStatusDto,
   ClientIntegrationInstallResult,
   ClipboardCopyReceipt,
+  CreatedRemotePairingDto,
   CreateEntryInput,
   CreateGroupInput,
   DenyOwnerPromptPayload,
@@ -22,16 +24,22 @@ import type {
   OwnerPromptsSnapshotDto,
   PairConsumerResponse,
   PairedConsumer,
+  PairedRemoteUserDto,
   PendingReviewItem,
+  RemotePromptSourceDto,
+  RemoteReceiverStatusDto,
+  RemoteUserTestResultDto,
   ReviewDecisionInput,
   ReviewDecisionOutcome,
   SavedRuleDto,
   SettingsUpdateDto,
   SubmitOwnerPromptPayload,
+  SubmitRemoteOwnerPromptPayload,
   TrustedUiInteraction,
   UpdateApplyOutcome,
   UpdateCheckOutcome,
   UpdateEntryInput,
+  UpdateRemoteReceiverInput,
   VaultSummary,
 } from "../types";
 import { generateStrongPassword24 } from "../utils/ownerPrompt";
@@ -41,44 +49,84 @@ function getDemoQueryParams(): URLSearchParams | null {
   return new URLSearchParams(window.location.search);
 }
 
-function makeDemoVaultPrompt(nowMs: number): OwnerPromptDto {
+function makeDemoTailscaleSource(): RemotePromptSourceDto {
+  return {
+    pairing_label: "dev-vm-01",
+    peer_ip: "192.168.50.15",
+    transport: "tailscale",
+    reported_host: "dev-vm-01",
+    reported_agent: "Code Agent",
+  };
+}
+
+function makeDemoVaultPrompt(nowMs: number, remoteTailscale = false): OwnerPromptDto {
   return {
     id: "550e8400-e29b-41d4-a716-446655440000",
     kind: "vault_credential",
     title: "Cloud Hosting Account",
     reason: "Needed to deploy the staging server via API.",
-    caller_label: "MCP Agent",
-    allowed_origins: ["https://api.example.com:443/"],
+    caller_label: remoteTailscale ? "Code Agent" : "MCP Agent",
+    allowed_origins: ["https://app.example.com:443/"],
     created_at_epoch_ms: nowMs - 5_000,
     expires_at_epoch_ms: nowMs + 295_000,
     remaining_sec: 295,
     vault_credential: {
       group_path: "Business/Hosting",
-      url: "https://api.example.com",
+      url: "https://app.example.com",
       fields: ["username", "password", "totp"],
-      preferred_vault_id: "vault-work",
+      preferred_vault_id: "vault-main",
     },
     ephemeral: null,
+    remote_source: remoteTailscale ? makeDemoTailscaleSource() : null,
+    remote_return_mode: remoteTailscale,
   };
 }
 
-function makeDemoEphemeralPrompt(nowMs: number): OwnerPromptDto {
+function makeDemoEphemeralPrompt(nowMs: number, remoteTailscale = false): OwnerPromptDto {
   return {
     id: "660e8400-e29b-41d4-a716-446655440001",
     kind: "ephemeral_secret",
-    title: "Authenticator Verification Code",
-    reason: "Complete 2FA sign-in for the staging dashboard.",
-    caller_label: "MCP Agent",
-    allowed_origins: ["https://dash.example.com:443/"],
+    title: "Logging into Cloud Hosting",
+    reason: "Enter the verification code, PIN, sudo password, recovery code, or temporary token needed to finish signing in.",
+    caller_label: remoteTailscale ? "Code Agent" : "MCP Agent",
+    allowed_origins: ["https://app.example.com:443/"],
     created_at_epoch_ms: nowMs - 5_000,
-    expires_at_epoch_ms: nowMs + 295_000,
-    remaining_sec: 295,
+    expires_at_epoch_ms: nowMs + 178_000,
+    remaining_sec: 178,
     vault_credential: null,
     ephemeral: {
       secret_kind: "otp",
       ttl_sec: 120,
       consumer_id: "fish",
     },
+    remote_source: remoteTailscale ? makeDemoTailscaleSource() : null,
+    remote_return_mode: remoteTailscale,
+  };
+}
+
+function makeDemoRemoteJitApproval(remoteTailscale = false): NextPendingApprovalDto {
+  return {
+    request_id: "next-req-ssh-01",
+    tier: "tier1_ssh",
+    tier_group: "tier1",
+    tier_label: "SSH broker (secret hidden)",
+    summary: "Connect to Production Web Server on web01.example.com",
+    rule_preview:
+      "Allow SSH broker (secret hidden) use of 'Production Web Server' to ssh://web01.example.com:22",
+    can_always_allow: !remoteTailscale,
+    always_allow_blocked_reason: remoteTailscale
+      ? "Remote approvals allow once or for this session only."
+      : null,
+    vault_id: "vault-main",
+    entry_id: "ent-prod-server",
+    entry_title: "Production Web Server",
+    origins: ["ssh://web01.example.com:22"],
+    executable_name: null,
+    consumer_id: null,
+    status: "pending",
+    expires_at_unix: Math.floor(Date.now() / 1000) + 180,
+    remote_source: remoteTailscale ? makeDemoTailscaleSource() : null,
+    remote_return_mode: remoteTailscale,
   };
 }
 
@@ -92,6 +140,47 @@ export class BrowserMockBackend {
   private ownerPrompts: OwnerPromptDto[] = [];
   private demoConflictMode = false;
 
+  private remoteReceiver: RemoteReceiverStatusDto = {
+    enabled: true,
+    running: true,
+    paused: false,
+    owner_label: "alice",
+    bind_addr: "192.168.50.10:49321",
+    advertise_host: "192.168.50.10",
+    port: 49321,
+    allow_loopback: false,
+    cert_sha256: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+    pairings: [
+      {
+        id: "pair-vm-01",
+        label: "dev-vm-01",
+        created_at: "2026-12-20T14:30:00Z",
+      },
+    ],
+    last_error: null,
+  };
+
+  private remoteUsers: PairedRemoteUserDto[] = [
+    {
+      alias: "alice",
+      display_name: "Alice Desktop",
+      endpoint_url: "https://192.168.50.10:49321",
+      cert_sha256: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      is_default: true,
+      allow_loopback: false,
+      created_at: "2026-12-20T14:32:00Z",
+    },
+    {
+      alias: "bob",
+      display_name: "Bob Workstation",
+      endpoint_url: "https://192.168.50.12:49321",
+      cert_sha256: "4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a",
+      is_default: false,
+      allow_loopback: false,
+      created_at: "2026-12-21T09:15:00Z",
+    },
+  ];
+
   constructor() {
     this.applyDemoQueryFixtures();
   }
@@ -100,9 +189,20 @@ export class BrowserMockBackend {
     const params = getDemoQueryParams();
     if (!params) return;
 
+    const demoView = params.get("view");
+    if (demoView === "locked") {
+      for (const v of this.vaults) {
+        v.locked = true;
+      }
+    } else if (demoView === "unlocked") {
+      for (const v of this.vaults) {
+        v.locked = false;
+      }
+    }
+
     const demoSidebar = params.get("demoSidebar");
     if (demoSidebar === "wrapper") {
-      const existing = this.groupsByVault["vault-work"] ?? [];
+      const existing = this.groupsByVault["vault-main"] ?? [];
       const rewrap = (nodes: GroupNode[], parentId: string, prefix: string[]): GroupNode[] =>
         nodes.map((node) => {
           const nextPath = [...prefix, node.name];
@@ -113,38 +213,42 @@ export class BrowserMockBackend {
             children: rewrap(node.children, node.id, nextPath),
           };
         });
-      this.groupsByVault["vault-work"] = [
+      this.groupsByVault["vault-main"] = [
         {
-          id: "grp-work-root-wrapper",
-          vault_id: "vault-work",
+          id: "grp-main-root-wrapper",
+          vault_id: "vault-main",
           parent_id: null,
           name: "Root",
           path: ["Root"],
           entry_count: 0,
-          children: rewrap(existing, "grp-work-root-wrapper", ["Root"]),
+          children: rewrap(existing, "grp-main-root-wrapper", ["Root"]),
         },
       ];
     }
 
     const demoPrompt = params.get("demoPrompt");
+    const demoRemote = params.get("demoRemote") === "tailscale";
     const nowMs = Date.now();
     if (demoPrompt === "vault" || demoPrompt === "validation") {
-      this.ownerPrompts = [makeDemoVaultPrompt(nowMs)];
+      this.ownerPrompts = [makeDemoVaultPrompt(nowMs, demoRemote)];
     } else if (demoPrompt === "ephemeral") {
-      this.ownerPrompts = [makeDemoEphemeralPrompt(nowMs)];
+      this.ownerPrompts = [makeDemoEphemeralPrompt(nowMs, demoRemote)];
+    } else if (demoPrompt === "approve") {
+      this.ownerPrompts = [];
+      this.nextPendingApprovals = [makeDemoRemoteJitApproval(demoRemote)];
     } else if (demoPrompt === "conflict") {
       this.demoConflictMode = true;
-      this.ownerPrompts = [makeDemoEphemeralPrompt(nowMs)];
+      this.ownerPrompts = [makeDemoEphemeralPrompt(nowMs, demoRemote)];
     } else if (demoPrompt === "multi") {
       this.ownerPrompts = [
-        makeDemoEphemeralPrompt(nowMs),
-        makeDemoVaultPrompt(nowMs),
+        makeDemoEphemeralPrompt(nowMs, demoRemote),
+        makeDemoVaultPrompt(nowMs, demoRemote),
       ];
     } else if (demoPrompt === "locked") {
       for (const v of this.vaults) {
         v.locked = true;
       }
-      this.ownerPrompts = [makeDemoVaultPrompt(nowMs)];
+      this.ownerPrompts = [makeDemoVaultPrompt(nowMs, demoRemote)];
     }
   }
 
@@ -159,13 +263,15 @@ export class BrowserMockBackend {
         "Allow Proxy-only (secret hidden) use of 'GitHub Release Token' to https://api.github.com via 'git'",
       can_always_allow: true,
       always_allow_blocked_reason: null,
-      vault_id: "vault-work",
+      vault_id: "vault-main",
       entry_id: "ent-github-pat",
       entry_title: "GitHub Release Token",
       origins: ["https://api.github.com"],
       executable_name: "git",
       status: "pending",
       expires_at_unix: Math.floor(Date.now() / 1000) + 300,
+      remote_source: null,
+      remote_return_mode: false,
     },
     {
       request_id: "next-req-tier2-02",
@@ -177,20 +283,22 @@ export class BrowserMockBackend {
         "Allow Command Runner (process receives secret, output redacted) use of 'Staging Postgres Admin' via 'psql'",
       can_always_allow: true,
       always_allow_blocked_reason: null,
-      vault_id: "vault-work",
-      entry_id: "ent-staging-db",
-      entry_title: "Staging Postgres Admin",
+      vault_id: "vault-sandbox",
+      entry_id: "ent-sb-api",
+      entry_title: "Staging API Token",
       origins: [],
       executable_name: "psql",
       status: "pending",
       expires_at_unix: Math.floor(Date.now() / 1000) + 300,
+      remote_source: null,
+      remote_return_mode: false,
     },
   ];
 
   private savedRules: SavedRuleDto[] = [
     {
       id: "rule-demo-01",
-      vault_uuid: "vault-work",
+      vault_uuid: "vault-main",
       entry_uuid: "ent-github-pat",
       entry_title: "GitHub Release Token",
       tier: "tier1_http",
@@ -216,18 +324,18 @@ export class BrowserMockBackend {
       action: "exfil_blocked",
       outcome: "Alert",
       outcome_tone: "failure",
-      identity: "codex-runner",
+      identity: "code-agent",
       project: "Keeper",
-      model: "gpt-5",
+      model: "assistant",
       chat: "Release Check",
       chat_id: "chat-sec-1",
-      vault_id: "vault-work",
-      vault_name: "Work Vault",
-      group_id: "grp-api",
-      group_name: "Production / Cloud APIs",
+      vault_id: "vault-main",
+      vault_name: "Main Vault",
+      group_id: "grp-business",
+      group_name: "Business",
       entry_id: "ent-github-pat",
       entry_title: "GitHub Release Token",
-      destination: "https://evil.example/leak",
+      destination: "https://unapproved.example/leak",
       decision: "Security Alert",
       detail: "Blocked placeholder exfiltration attempt to unapproved origin (403 Forbidden).",
       note: null,
@@ -248,17 +356,17 @@ export class BrowserMockBackend {
       action: "redaction_triggered",
       outcome: "Alert",
       outcome_tone: "warning",
-      identity: "antigravity",
+      identity: "code-agent",
       project: "Keeper",
-      model: "claude-opus",
-      chat: "DB Migration",
+      model: "assistant",
+      chat: "Staging Deploy",
       chat_id: "chat-sec-2",
-      vault_id: "vault-work",
-      vault_name: "Work Vault",
-      group_id: "grp-staging",
-      group_name: "Staging",
-      entry_id: "ent-staging-db",
-      entry_title: "Staging Postgres Admin",
+      vault_id: "vault-sandbox",
+      vault_name: "Agent Sandbox",
+      group_id: "grp-sb-apis",
+      group_name: "Cloud & APIs",
+      entry_id: "ent-sb-api",
+      entry_title: "Staging API Token",
       destination: "psql",
       decision: "Security Alert",
       detail: "Streaming redactor scrubbed 1 secret match from Tier 2 stdout.",
@@ -274,90 +382,100 @@ export class BrowserMockBackend {
 
   private consumers: PairedConsumer[] = [
     {
-      consumer_id: "fishtank",
-      allowed_exe_path: "C:\\Program Files\\Fishtank\\Fishtank.exe",
+      consumer_id: "fish",
+      allowed_exe_path: "C:\\Program Files\\Fish\\fish.exe",
       created_at: Math.floor(Date.now() / 1000) - 7200,
+      scope: "all_vaults",
     },
   ];
 
   private vaults: VaultSummary[] = [
     {
-      id: "vault-work",
-      name: "Work Vault",
-      database_path: "C:\\Users\\demo\\Documents\\Keeper\\Work.kdbx",
+      id: "vault-main",
+      name: "Main Vault",
+      database_path: "C:\\Users\\alice\\Documents\\Keeper\\Main.kdbx",
       key_file_path: null,
       locked: false,
       has_saved_password: true,
-      entry_count: 4,
-      group_count: 4,
+      entry_count: 6,
+      group_count: 5,
       recycle_bin_enabled: true,
       auto_unlock_on_startup: true,
       autonomous_sandbox: false,
       startup_unlock_status: "unlocked",
     },
     {
-      id: "vault-recovery",
-      name: "Recovery Archive",
-      database_path: "C:\\Users\\demo\\Documents\\Keeper\\Recovery.kdbx",
-      key_file_path: "C:\\Users\\demo\\Documents\\Keeper\\Recovery.keyx",
-      locked: true,
-      has_saved_password: false,
-      entry_count: 1,
-      group_count: 1,
+      id: "vault-sandbox",
+      name: "Agent Sandbox",
+      database_path: "C:\\Users\\alice\\Documents\\Keeper\\Sandbox.kdbx",
+      key_file_path: null,
+      locked: false,
+      has_saved_password: true,
+      entry_count: 2,
+      group_count: 2,
       recycle_bin_enabled: true,
-      auto_unlock_on_startup: false,
-      autonomous_sandbox: false,
-      startup_unlock_status: "idle",
+      auto_unlock_on_startup: true,
+      autonomous_sandbox: true,
+      startup_unlock_status: "unlocked",
     },
   ];
 
   private groupsByVault: Record<string, GroupNode[]> = {
-    "vault-work": [
+    "vault-main": [
       {
-        id: "grp-prod",
-        vault_id: "vault-work",
+        id: "grp-business",
+        vault_id: "vault-main",
         parent_id: null,
-        name: "Production",
-        path: ["Production"],
-        entry_count: 0,
+        name: "Business",
+        path: ["Business"],
+        entry_count: 1,
         children: [
           {
-            id: "grp-ssh",
-            vault_id: "vault-work",
-            parent_id: "grp-prod",
-            name: "SSH & Bastion",
-            path: ["Production", "SSH & Bastion"],
+            id: "grp-business-clients",
+            vault_id: "vault-main",
+            parent_id: "grp-business",
+            name: "Client Sites",
+            path: ["Business", "Client Sites"],
             entry_count: 1,
-            children: [],
-          },
-          {
-            id: "grp-api",
-            vault_id: "vault-work",
-            parent_id: "grp-prod",
-            name: "Cloud APIs",
-            path: ["Production", "Cloud APIs"],
-            entry_count: 2,
             children: [],
           },
         ],
       },
       {
-        id: "grp-staging",
-        vault_id: "vault-work",
+        id: "grp-domains",
+        vault_id: "vault-main",
         parent_id: null,
-        name: "Staging",
-        path: ["Staging"],
+        name: "Domains & Hosting",
+        path: ["Domains & Hosting"],
+        entry_count: 3,
+        children: [],
+      },
+      {
+        id: "grp-family",
+        vault_id: "vault-main",
+        parent_id: null,
+        name: "Family",
+        path: ["Family"],
         entry_count: 1,
         children: [],
       },
     ],
-    "vault-recovery": [
+    "vault-sandbox": [
       {
-        id: "grp-rec-root",
-        vault_id: "vault-recovery",
+        id: "grp-sb-apis",
+        vault_id: "vault-sandbox",
         parent_id: null,
-        name: "Break-Glass",
-        path: ["Break-Glass"],
+        name: "Cloud & APIs",
+        path: ["Cloud & APIs"],
+        entry_count: 1,
+        children: [],
+      },
+      {
+        id: "grp-sb-deploy",
+        vault_id: "vault-sandbox",
+        parent_id: null,
+        name: "Deploy Keys",
+        path: ["Deploy Keys"],
         entry_count: 1,
         children: [],
       },
@@ -365,78 +483,158 @@ export class BrowserMockBackend {
   };
 
   private entryDetails: Record<string, EntryDetail> = {
+    "ent-cloud-host": {
+      id: "ent-cloud-host",
+      vault_id: "vault-main",
+      group_id: "grp-domains",
+      group_path: ["Domains & Hosting"],
+      title: "Cloud Hosting",
+      username: "ops@app.example.com",
+      url: "https://app.example.com",
+      notes: "Primary production cloud console account.",
+      created_at: this.nowSecs - 86400 * 42,
+      modified_at: this.nowSecs - 3600 * 2,
+      has_password: true,
+      has_totp: true,
+      totp_remaining_seconds: 24,
+      custom_attribute_keys: ["environment"],
+      attachments: [],
+      actions: [],
+      keeper_origins: ["https://app.example.com"],
+      keeper_tier: "broker",
+    },
     "ent-github-pat": {
       id: "ent-github-pat",
-      vault_id: "vault-work",
-      group_id: "grp-api",
-      group_path: ["Production", "Cloud APIs"],
+      vault_id: "vault-main",
+      group_id: "grp-business",
+      group_path: ["Business"],
       title: "GitHub Release Token",
       username: "release-bot",
       url: "https://api.github.com",
-      notes: "Scoped release publishing credential for KeeperWindows CI.",
+      notes: "Scoped release publishing credential for CI builds.",
       created_at: this.nowSecs - 86400 * 42,
       modified_at: this.nowSecs - 3600 * 5,
       has_password: true,
       has_totp: true,
-      totp_remaining_seconds: 24,
+      totp_remaining_seconds: 19,
       custom_attribute_keys: ["org", "scope_tier"],
       attachments: ["release-policy.json"],
       actions: [
         {
           id: "publish-release",
-          name: "Publish GitHub Release",
+          name: "Publish Release",
           kind_label: "HTTPS Bearer Token",
           destination: "https://api.github.com/repos/example-org/example-app/releases",
           enabled: true,
         },
       ],
+      keeper_origins: ["https://api.github.com"],
+      keeper_tier: "proxy",
     },
-    "ent-bastion-ssh": {
-      id: "ent-bastion-ssh",
-      vault_id: "vault-work",
-      group_id: "grp-ssh",
-      group_path: ["Production", "SSH & Bastion"],
-      title: "Bastion Host (Prod-01)",
-      username: "keeper-ops",
-      url: "ssh://bastion.prod.internal:22",
-      notes: "Primary Windows/Linux build jump host.",
+    "ent-client-portal": {
+      id: "ent-client-portal",
+      vault_id: "vault-main",
+      group_id: "grp-business-clients",
+      group_path: ["Business", "Client Sites"],
+      title: "Acme Client Portal",
+      username: "admin@portal.example.com",
+      url: "https://portal.example.com",
+      notes: "Client staging administration login.",
+      created_at: this.nowSecs - 86400 * 20,
+      modified_at: this.nowSecs - 86400 * 4,
+      has_password: true,
+      has_totp: false,
+      totp_remaining_seconds: null,
+      custom_attribute_keys: [],
+      attachments: [],
+      actions: [],
+    },
+    "ent-dns-panel": {
+      id: "ent-dns-panel",
+      vault_id: "vault-main",
+      group_id: "grp-domains",
+      group_path: ["Domains & Hosting"],
+      title: "Cloudflare DNS",
+      username: "domains@example.com",
+      url: "https://dash.cloudflare.com",
+      notes: "DNS zone administration.",
+      created_at: this.nowSecs - 86400 * 60,
+      modified_at: this.nowSecs - 86400 * 3,
+      has_password: true,
+      has_totp: true,
+      totp_remaining_seconds: 17,
+      custom_attribute_keys: [],
+      attachments: [],
+      actions: [],
+      keeper_origins: ["https://dash.cloudflare.com"],
+    },
+    "ent-prod-server": {
+      id: "ent-prod-server",
+      vault_id: "vault-main",
+      group_id: "grp-domains",
+      group_path: ["Domains & Hosting"],
+      title: "Production Web Server",
+      username: "deploy",
+      url: "ssh://web01.example.com:22",
+      notes: "Primary production web server SSH login.",
       created_at: this.nowSecs - 86400 * 90,
       modified_at: this.nowSecs - 86400 * 2,
       has_password: true,
       has_totp: false,
       totp_remaining_seconds: null,
       custom_attribute_keys: ["environment"],
-      attachments: ["bastion_ed25519.pub"],
+      attachments: ["web01_ed25519.pub"],
       actions: [],
     },
-    "ent-forgejo-admin": {
-      id: "ent-forgejo-admin",
-      vault_id: "vault-work",
-      group_id: "grp-api",
-      group_path: ["Production", "Cloud APIs"],
-      title: "Forgejo Mirror API",
-      username: "ci-mirror",
-      url: "https://git.internal.example",
-      notes: "Internal Forgejo repository mirror token.",
-      created_at: this.nowSecs - 86400 * 30,
-      modified_at: this.nowSecs - 86400,
+    "ent-file-share": {
+      id: "ent-file-share",
+      vault_id: "vault-main",
+      group_id: "grp-family",
+      group_path: ["Family"],
+      title: "Family File Share",
+      username: "family-admin",
+      url: "https://files.example.com",
+      notes: "Protected personal family document share.",
+      created_at: this.nowSecs - 86400 * 120,
+      modified_at: this.nowSecs - 86400 * 10,
       has_password: true,
-      has_totp: true,
-      totp_remaining_seconds: 19,
-      custom_attribute_keys: ["runner_role"],
+      has_totp: false,
+      totp_remaining_seconds: null,
+      custom_attribute_keys: [],
       attachments: [],
       actions: [],
+      agent_denied: true,
     },
-    "ent-staging-db": {
-      id: "ent-staging-db",
-      vault_id: "vault-work",
-      group_id: "grp-staging",
-      group_path: ["Staging"],
-      title: "Staging Postgres Admin",
-      username: "pg_staging",
-      url: "https://db-admin.staging.internal",
-      notes: "Staging validation cluster credentials.",
+    "ent-sb-api": {
+      id: "ent-sb-api",
+      vault_id: "vault-sandbox",
+      group_id: "grp-sb-apis",
+      group_path: ["Cloud & APIs"],
+      title: "Staging API Token",
+      username: "ci-bot",
+      url: "https://api.staging.example.com",
+      notes: "Isolated staging token for autonomous agent tests.",
       created_at: this.nowSecs - 86400 * 14,
+      modified_at: this.nowSecs - 3600,
+      has_password: true,
+      has_totp: false,
+      totp_remaining_seconds: null,
+      custom_attribute_keys: ["environment"],
+      attachments: [],
+      actions: [],
+      keeper_origins: ["https://api.staging.example.com"],
+      keeper_tier: "broker",
+    },
+    "ent-sb-ssh": {
+      id: "ent-sb-ssh",
+      vault_id: "vault-sandbox",
+      group_id: "grp-sb-deploy",
+      group_path: ["Deploy Keys"],
+      title: "Build Runner SSH Key",
+      username: "runner",
+      url: "ssh://runner.staging.example.com:22",
+      notes: "Isolated staging runner SSH credential.",
+      created_at: this.nowSecs - 86400 * 10,
       modified_at: this.nowSecs - 7200,
       has_password: true,
       has_totp: false,
@@ -445,69 +643,16 @@ export class BrowserMockBackend {
       attachments: [],
       actions: [],
     },
-    "ent-root-ca": {
-      id: "ent-root-ca",
-      vault_id: "vault-recovery",
-      group_id: "grp-rec-root",
-      group_path: ["Break-Glass"],
-      title: "Offline Signing Key",
-      username: "release-authority",
-      url: "https://pki.internal.example",
-      notes: "Keep locked unless signing MSI installers.",
-      created_at: this.nowSecs - 86400 * 180,
-      modified_at: this.nowSecs - 86400 * 60,
-      has_password: true,
-      has_totp: true,
-      totp_remaining_seconds: 12,
-      custom_attribute_keys: [],
-      attachments: [],
-      actions: [],
-    },
   };
 
   private grants: GrantRow[] = [
     {
-      id: "grant-pending-01",
-      status: "pending",
-      display_status: "Pending",
-      identity: "antigravity",
-      project: "KeeperWindows",
-      model: "claude-opus-5-5",
-      chat: "M1 Desktop UI & Review Modal",
-      requested_at: this.nowSecs - 95,
-      last_used_at: null,
-      expires_at: null,
-      lifespan_label: "—",
-      expiring_soon: false,
-      credential_changed: false,
-      workflow_name: null,
-      can_extend: false,
-      pending_review_id: "grant:grant-pending-01",
-      pending_review_kind: "access_request",
-      scopes: [
-        {
-          id: "scope-p-1",
-          vault_id: "vault-work",
-          vault_name: "Work Vault",
-          vault_locked: false,
-          target_kind: "entry",
-          target_id: "ent-bastion-ssh",
-          resource_path: ["Work Vault", "Production", "SSH & Bastion", "Bastion Host (Prod-01)"],
-          permissions: ["Entry Metadata", "Username", "Run SSH Commands", "Transfer Files Over SSH"],
-          uses: ["ssh_exec", "ssh_sftp"],
-          origins: ["ssh://bastion.prod.internal:22"],
-          edits: [],
-          credential_changed: false,
-        },
-      ],
-    },
-    {
       id: "grant-active-01",
       status: "active",
       display_status: "Active",
-      identity: "codex-runner",
-      project: "KeeperWindows",
-      model: "gpt-6.2-sol",
+      identity: "code-agent",
+      project: "Keeper",
+      model: "assistant",
       chat: "Release Verification",
       requested_at: this.nowSecs - 14400,
       last_used_at: this.nowSecs - 320,
@@ -522,108 +667,19 @@ export class BrowserMockBackend {
       scopes: [
         {
           id: "scope-a-1",
-          vault_id: "vault-work",
-          vault_name: "Work Vault",
+          vault_id: "vault-main",
+          vault_name: "Main Vault",
           vault_locked: false,
           target_kind: "entry",
           target_id: "ent-github-pat",
-          resource_path: ["Work Vault", "Production", "Cloud APIs", "GitHub Release Token"],
+          resource_path: ["Main Vault", "Business", "GitHub Release Token"],
           permissions: [
             "Entry Metadata",
             "Username",
             "Use Password in HTTPS Requests",
-            "Read Selected HTTPS Results",
-          ],
-          uses: ["https", "https_results"],
-          origins: ["https://api.github.com:443/"],
-          edits: [],
-          credential_changed: false,
-        },
-        {
-          id: "scope-a-2",
-          vault_id: "vault-work",
-          vault_name: "Work Vault",
-          vault_locked: false,
-          target_kind: "group",
-          target_id: "grp-staging",
-          resource_path: ["Work Vault", "Staging"],
-          permissions: ["Entry Metadata", "Update Entry Details"],
-          uses: [],
-          origins: [],
-          edits: ["update_entry"],
-          credential_changed: false,
-        },
-      ],
-    },
-    {
-      id: "grant-stale-01",
-      status: "active",
-      display_status: "Credentials Changed",
-      identity: "claude-code",
-      project: "Infra-Automation",
-      model: "claude-sonnet-5-5",
-      chat: "Mirror Sync Check",
-      requested_at: this.nowSecs - 86400 * 2,
-      last_used_at: this.nowSecs - 3900,
-      expires_at: this.nowSecs + 3600 * 7,
-      lifespan_label: "7h",
-      expiring_soon: true,
-      credential_changed: true,
-      workflow_name: null,
-      can_extend: true,
-      pending_review_id: null,
-      pending_review_kind: null,
-      scopes: [
-        {
-          id: "scope-s-1",
-          vault_id: "vault-work",
-          vault_name: "Work Vault",
-          vault_locked: false,
-          target_kind: "entry",
-          target_id: "ent-forgejo-admin",
-          resource_path: ["Work Vault", "Production", "Cloud APIs", "Forgejo Mirror API"],
-          permissions: [
-            "Entry Metadata",
-            "Use Password in HTTPS Requests",
-            "Credential Changed — Owner Review Required",
           ],
           uses: ["https"],
-          origins: ["https://git.internal.example:443/"],
-          edits: [],
-          credential_changed: true,
-        },
-      ],
-    },
-    {
-      id: "grant-disabled-01",
-      status: "disabled",
-      display_status: "Disabled",
-      identity: "nightly-auditor",
-      project: "Vault-Backup",
-      model: "gemini-4-neon",
-      chat: "Scheduled Check",
-      requested_at: this.nowSecs - 86400 * 3,
-      last_used_at: this.nowSecs - 86400,
-      expires_at: this.nowSecs + 86400,
-      lifespan_label: "1d",
-      expiring_soon: false,
-      credential_changed: false,
-      workflow_name: null,
-      can_extend: true,
-      pending_review_id: null,
-      pending_review_kind: null,
-      scopes: [
-        {
-          id: "scope-d-1",
-          vault_id: "vault-recovery",
-          vault_name: "Recovery Archive",
-          vault_locked: true,
-          target_kind: "entry",
-          target_id: "ent-root-ca",
-          resource_path: ["Recovery Archive", "Entry 1"],
-          permissions: ["Entry Metadata"],
-          uses: [],
-          origins: [],
+          origins: ["https://api.github.com:443/"],
           edits: [],
           credential_changed: false,
         },
@@ -631,105 +687,7 @@ export class BrowserMockBackend {
     },
   ];
 
-  private pendingReviews: PendingReviewItem[] = [
-    {
-      request_id: "grant:grant-pending-01",
-      grant_id: "grant-pending-01",
-      kind: "access_request",
-      title: "Review Access Request",
-      subtitle: null,
-      identity: "antigravity",
-      project: "KeeperWindows",
-      model: "claude-opus-5-5",
-      chat: "M1 Desktop UI & Review Modal",
-      note: "Need SSH access to staging VM and release status read on GitHub.",
-      requested_at: this.nowSecs - 95,
-      expires_at_ms: null,
-      approve_label: "Approve",
-      agent_paused: false,
-      can_resume: true,
-      locked_vaults: [],
-      resources: [
-        {
-          id: "res-1",
-          label: "Bastion Host (Prod-01)",
-          target_kind: "entry",
-          selected_candidate_id: "ent-bastion-ssh",
-          candidates: [
-            {
-              id: "ent-bastion-ssh",
-              vault_id: "vault-work",
-              vault_name: "Work Vault",
-              path: ["Production", "SSH & Bastion", "Bastion Host (Prod-01)"],
-              username: "keeper-ops",
-              url: "ssh://bastion.prod.internal:22",
-            },
-          ],
-          permissions: [
-            { title: "Read Entry Details", detail: "Entry ID, title and group path" },
-            { title: "Read Username", detail: "keeper-ops" },
-            {
-              title: "Run SSH Commands",
-              detail: "Can run SSH commands on ssh://bastion.prod.internal:22 using this entry's credentials.",
-            },
-            {
-              title: "Transfer Files Over SSH",
-              detail: "Can upload and download bounded files over SFTP at ssh://bastion.prod.internal:22.",
-            },
-          ],
-          requires_owner_review_notice: true,
-        },
-      ],
-      diff: null,
-      extension_summary: null,
-      edit_summary: null,
-      usage_summary: null,
-      technical_details: [
-        ["Agent Account", "SID S-1-5-21-...-1001 (verified)"],
-        ["Project", "KeeperWindows (reported)"],
-        ["Model", "claude-opus-5-5 (reported)"],
-        ["Token Record", "grant-pending-01"],
-      ],
-    },
-    {
-      request_id: "usage:usage-pending-01",
-      grant_id: "grant-active-01",
-      kind: "usage_approval",
-      title: "Review HTTPS Write",
-      subtitle: "This request changes data on the destination. Review the method, path and request body below.",
-      identity: "codex-runner",
-      project: "KeeperWindows",
-      model: "gpt-6.2-sol",
-      chat: "Release Verification",
-      note: "Create draft release v0.1.0-rc1 after M1 verification.",
-      requested_at: this.nowSecs - 12,
-      expires_at_ms: Date.now() + 48000,
-      approve_label: "Approve Write Once",
-      agent_paused: false,
-      can_resume: true,
-      locked_vaults: [],
-      resources: [],
-      diff: null,
-      extension_summary: null,
-      edit_summary: null,
-      usage_summary: {
-        action: "Use password · Publish GitHub Release",
-        destination: "POST https://api.github.com/repos/example-org/example-app/releases",
-        scope: ["Work Vault > Production > Cloud APIs > GitHub Release Token"],
-        caption: "Approval applies to this operation only.",
-        trusts_certificate: false,
-        write_once: true,
-        ssh_operation: false,
-        reuse_minutes: null,
-        expires_in_seconds: 48,
-      },
-      technical_details: [
-        ["Token Record", "grant-active-01"],
-        ["Entry ID", "ent-github-pat"],
-        ["Receipt ID", "9e81c440-7d13-4b92-a812-30f4c011229a"],
-      ],
-    },
-  ];
+  private pendingReviews: PendingReviewItem[] = [];
 
   private activity: ActivityRow[] = [
     {
@@ -742,150 +700,58 @@ export class BrowserMockBackend {
       action: "Use password · HTTPS Bearer Token",
       outcome: "Succeeded",
       outcome_tone: "success",
-      identity: "codex-runner",
-      project: "KeeperWindows",
-      model: "gpt-6.2-sol",
+      identity: "code-agent",
+      project: "Keeper",
+      model: "assistant",
       chat: "Release Verification",
       chat_id: "chat-991a",
-      vault_id: "vault-work",
-      vault_name: "Work Vault",
-      group_id: "grp-api",
-      group_name: "Production / Cloud APIs",
+      vault_id: "vault-main",
+      vault_name: "Main Vault",
+      group_id: "grp-business",
+      group_name: "Business",
       entry_id: "ent-github-pat",
       entry_title: "GitHub Release Token",
       destination: "https://api.github.com/repos/example-org/example-app/releases",
       decision: "Auto-approved by token scope",
       detail: null,
-      note: "Checking latest release tag before drafting M1 bundle.",
+      note: "Checking latest release tag.",
       token_id: "grant-active-01",
-      scope: "https, https_results",
+      scope: "https",
       http_status: 200,
       workflow_step: null,
       edit_request_id: null,
     },
     {
       id: 104,
-      group_key: "use:grant-active-01:github",
-      group_title: "Use password · GitHub Release Token",
+      group_key: "auto:sb-api",
+      group_title: "Autonomous HTTPS · Staging API Token",
       requested_at: this.nowSecs - 980,
       decided_at: this.nowSecs - 975,
       completed_at: this.nowSecs - 974,
-      action: "Use password · HTTPS Bearer Token",
+      action: "Use password · HTTPS API",
       outcome: "Succeeded",
       outcome_tone: "success",
-      identity: "codex-runner",
-      project: "KeeperWindows",
-      model: "gpt-6.2-sol",
-      chat: "Release Verification",
-      chat_id: "chat-991a",
-      vault_id: "vault-work",
-      vault_name: "Work Vault",
-      group_id: "grp-api",
-      group_name: "Production / Cloud APIs",
-      entry_id: "ent-github-pat",
-      entry_title: "GitHub Release Token",
-      destination: "https://api.github.com/repos/example-org/example-app",
-      decision: "Auto-approved by token scope",
+      identity: "code-agent",
+      project: "Keeper",
+      model: "assistant",
+      chat: "Staging Smoke Test",
+      chat_id: "chat-992b",
+      vault_id: "vault-sandbox",
+      vault_name: "Agent Sandbox",
+      group_id: "grp-sb-apis",
+      group_name: "Cloud & APIs",
+      entry_id: "ent-sb-api",
+      entry_title: "Staging API Token",
+      destination: "https://api.staging.example.com/health",
+      decision: "Allowed by Autonomous Sandbox Vault",
       detail: null,
-      note: "Reading repository metadata.",
-      token_id: "grant-active-01",
-      scope: "https_results",
+      note: "Verifying staging API health.",
+      token_id: null,
+      scope: "tier1_http",
       http_status: 200,
       workflow_step: null,
       edit_request_id: null,
-    },
-    {
-      id: 103,
-      group_key: "token:grant-active-01",
-      group_title: "Access token",
-      requested_at: this.nowSecs - 14400,
-      decided_at: this.nowSecs - 14385,
-      completed_at: this.nowSecs - 14385,
-      action: "Approve token",
-      outcome: "Approved",
-      outcome_tone: "success",
-      identity: "codex-runner",
-      project: "KeeperWindows",
-      model: "gpt-6.2-sol",
-      chat: "Release Verification",
-      chat_id: "chat-991a",
-      vault_id: "vault-work",
-      vault_name: "Work Vault",
-      group_id: "grp-api",
-      group_name: "Production / Cloud APIs",
-      entry_id: "ent-github-pat",
-      entry_title: "GitHub Release Token",
-      destination: null,
-      decision: "Owner mouse approval",
-      detail: null,
-      note: "Granting scoped release verification token for 3 days.",
-      token_id: "grant-active-01",
-      scope: "GitHub Release Token (https, https_results), Staging (update_entry)",
-      http_status: null,
-      workflow_step: null,
-      edit_request_id: null,
-    },
-    {
-      id: 102,
-      group_key: "token:grant-active-01",
-      group_title: "Access token",
-      requested_at: this.nowSecs - 14405,
-      decided_at: null,
-      completed_at: null,
-      action: "Request token",
-      outcome: "Approved",
-      outcome_tone: "success",
-      identity: "codex-runner",
-      project: "KeeperWindows",
-      model: "gpt-6.2-sol",
-      chat: "Release Verification",
-      chat_id: "chat-991a",
-      vault_id: "vault-work",
-      vault_name: "Work Vault",
-      group_id: null,
-      group_name: null,
-      entry_id: null,
-      entry_title: null,
-      destination: null,
-      decision: null,
-      detail: null,
-      note: "Need read/write release API access for KeeperWindows.",
-      token_id: "grant-active-01",
-      scope: null,
-      http_status: null,
-      workflow_step: null,
-      edit_request_id: null,
-    },
-    {
-      id: 101,
-      group_key: "event:101",
-      group_title: "Run SSH Command",
-      requested_at: this.nowSecs - 28800,
-      decided_at: this.nowSecs - 28799,
-      completed_at: this.nowSecs - 28799,
-      action: "Run SSH Command",
-      outcome: "Denied",
-      outcome_tone: "failure",
-      identity: "claude-code",
-      project: "Infra-Automation",
-      model: "claude-sonnet-5-5",
-      chat: "Mirror Sync Check",
-      chat_id: "chat-441b",
-      vault_id: "vault-work",
-      vault_name: "Work Vault",
-      group_id: "grp-ssh",
-      group_name: "Production / SSH & Bastion",
-      entry_id: "ent-bastion-ssh",
-      entry_title: "Bastion Host (Prod-01)",
-      destination: "ssh://bastion.prod.internal:22",
-      decision: "Denied by owner",
-      detail: "Host key verification requested unexpected fingerprint.",
-      note: "Checking remote Windows runner service status.",
-      token_id: "grant-stale-01",
-      scope: "ssh_exec",
-      http_status: null,
-      workflow_step: null,
-      edit_request_id: null,
+      autonomous: true,
     },
   ];
 
@@ -897,7 +763,7 @@ export class BrowserMockBackend {
       request_popups: true,
       agent_paused: false,
       review_usage: false,
-      review_actions: [],
+      review_actions: ["use_ssh", "use_ssh_sftp"],
       review_results: true,
       auto_approve_guest_actions: [],
       auto_approve_scoped_actions: [],
@@ -912,12 +778,16 @@ export class BrowserMockBackend {
       auto_approve_expanded_scoped_actions: false,
       auto_approve_unscoped_edits: false,
       auto_approve_tier2: false,
+      auto_lock_idle_minutes: null,
+      lock_on_sleep: false,
+      allow_owner_prompts: true,
+      autofill_totp: true,
       token_lifespan_days: 3,
       retention_days: 30,
-      start_on_startup: false,
+      start_on_startup: true,
       start_unlocked: true,
       unlock_on_desktop_unlock: false,
-      resume_on_desktop_unlock: false,
+      resume_on_desktop_unlock: true,
       action_options: [],
       guest_options: [],
       scoped_options: [],
@@ -1092,7 +962,7 @@ export class BrowserMockBackend {
       desktop_locked: this.desktopLocked,
       session_lock_state: this.desktopLocked ? "locked" : "unlocked",
       session_lock_unavailable: false,
-      idle_auto_lock_minutes: null,
+      idle_auto_lock_minutes: this.settings.auto_lock_idle_minutes ?? null,
       auto_approve_enabled: !this.settings.review_usage,
       pending_count: this.pendingReviews.length + this.nextPendingApprovals.length,
       next_pending_count: this.nextPendingApprovals.length,
@@ -1120,9 +990,22 @@ export class BrowserMockBackend {
     const v = this.vaults.find((item) => item.id === vaultId);
     if (!v || v.locked) return [];
     const needle = (query ?? "").trim().toLowerCase();
+    const matchGroupIds = new Set<string>();
+    if (groupId) {
+      const collectIds = (nodes: GroupNode[], inside: boolean) => {
+        for (const n of nodes) {
+          const hit = inside || n.id === groupId;
+          if (hit) matchGroupIds.add(n.id);
+          if (n.children.length > 0) collectIds(n.children, hit);
+        }
+      };
+      collectIds(this.groupsByVault[vaultId] ?? [], false);
+      if (matchGroupIds.size === 0) matchGroupIds.add(groupId);
+    }
+
     return Object.values(this.entryDetails)
       .filter((e) => e.vault_id === vaultId)
-      .filter((e) => (!groupId ? true : e.group_id === groupId))
+      .filter((e) => (!groupId ? true : matchGroupIds.has(e.group_id)))
       .filter((e) => {
         if (!needle) return true;
         return (
@@ -1158,13 +1041,13 @@ export class BrowserMockBackend {
   async copyEntryPassword(vaultId: string, entryId: string): Promise<ClipboardCopyReceipt> {
     await this.getEntryDetail(vaultId, entryId);
     this.clipboardClearAt = Math.floor(Date.now() / 1000) + 30;
-    this.notice = "Password copied to secure clipboard (excluded from Windows Clipboard History).";
+    this.notice = "Password copied to secure clipboard (clears in 30s).";
     return {
       vault_id: vaultId,
       entry_id: entryId,
       kind: "password",
       ttl_seconds: 30,
-      message: "Password copied. Auto-clears in 30s.",
+      message: "Password copied (clears in 30s).",
     };
   }
 
@@ -1172,13 +1055,13 @@ export class BrowserMockBackend {
     const detail = await this.getEntryDetail(vaultId, entryId);
     if (!detail.has_totp) throw new Error("This entry has no TOTP configured.");
     this.clipboardClearAt = Math.floor(Date.now() / 1000) + 30;
-    this.notice = "TOTP code copied to secure clipboard.";
+    this.notice = "Verification code copied to secure clipboard.";
     return {
       vault_id: vaultId,
       entry_id: entryId,
       kind: "totp",
       ttl_seconds: 30,
-      message: "TOTP code copied. Auto-clears in 30s.",
+      message: "Verification code copied (clears in 30s).",
     };
   }
 
@@ -1190,13 +1073,13 @@ export class BrowserMockBackend {
       throw new Error("Secret cannot be empty.");
     }
     this.clipboardClearAt = Math.floor(Date.now() / 1000) + 30;
-    this.notice = "Secret copied to secure clipboard (excluded from Windows Clipboard History).";
+    this.notice = "Secret copied to secure clipboard (clears in 30s).";
     return {
       vault_id: "",
       entry_id: "",
       kind: "protected_secret",
       ttl_seconds: 30,
-      message: "Secret copied. Auto-clears in 30s.",
+      message: "Secret copied (clears in 30s).",
     };
   }
 
@@ -1236,7 +1119,7 @@ export class BrowserMockBackend {
     const v = this.vaults.find((item) => item.id === vaultId);
     if (!v) throw new Error("Vault not found.");
     v.has_saved_password = false;
-    this.notice = `Cleared saved DPAPI password for ${v.name}.`;
+    this.notice = `Cleared saved keyring password for ${v.name}.`;
     return { ...v };
   }
 
@@ -1290,6 +1173,7 @@ export class BrowserMockBackend {
 
   async setAgentPaused(paused: boolean): Promise<AgentStatusDto> {
     this.settings.agent_paused = paused;
+    this.remoteReceiver.paused = paused;
     for (const r of this.pendingReviews) r.agent_paused = paused;
     return this.getStatus();
   }
@@ -1525,6 +1409,18 @@ export class BrowserMockBackend {
     if (patch.auto_approve_tier2 !== undefined) {
       s.auto_approve_tier2 = patch.auto_approve_tier2;
     }
+    if ("auto_lock_idle_minutes" in patch) {
+      s.auto_lock_idle_minutes = patch.auto_lock_idle_minutes ?? null;
+    }
+    if (patch.lock_on_sleep !== undefined) {
+      s.lock_on_sleep = patch.lock_on_sleep;
+    }
+    if (patch.allow_owner_prompts !== undefined) {
+      s.allow_owner_prompts = patch.allow_owner_prompts;
+    }
+    if (patch.autofill_totp !== undefined) {
+      s.autofill_totp = patch.autofill_totp;
+    }
     if (patch.toggle_token_danger) {
       const [key, enabled] = patch.toggle_token_danger;
       if (enabled && !s.token_auto_approval_acknowledged) {
@@ -1554,15 +1450,14 @@ export class BrowserMockBackend {
       }
       return null;
     };
-    const grp = findNode(groups);
-    if (!grp) throw new Error(`Group ${input.group_id} not found.`);
+    const grp = input.group_id ? findNode(groups) : groups[0] ?? null;
     const id = `ent-${Math.random().toString(36).slice(2, 10)}`;
     const now = Math.floor(Date.now() / 1000);
     const detail: EntryDetail = {
       id,
       vault_id: input.vault_id,
-      group_id: grp.id,
-      group_path: [...grp.path],
+      group_id: grp?.id ?? "",
+      group_path: grp ? [...grp.path] : [],
       title,
       username: input.username,
       url: input.url,
@@ -1581,7 +1476,7 @@ export class BrowserMockBackend {
       keeper_env_map: input.keeper_env_map ?? {},
     };
     this.entryDetails[id] = detail;
-    grp.entry_count += 1;
+    if (grp) grp.entry_count += 1;
     const vault = this.vaults.find((v) => v.id === input.vault_id);
     if (vault) vault.entry_count += 1;
     return structuredClone(detail);
@@ -1788,7 +1683,7 @@ export class BrowserMockBackend {
       throw new Error(item.always_allow_blocked_reason ?? "Always allow rule is blocked.");
     }
     this.nextPendingApprovals.splice(idx, 1);
-    if (input.decision === "always_allow_rule") {
+    if (input.decision === "always_allow_rule" && !item.remote_return_mode) {
       this.savedRules.unshift({
         id: `rule-${Math.random().toString(36).slice(2, 10)}`,
         vault_uuid: item.vault_id,
@@ -1904,6 +1799,7 @@ export class BrowserMockBackend {
       consumer_id: cleanId,
       allowed_exe_path: cleanExe,
       created_at: now,
+      scope: "all_vaults",
     };
     this.consumers = [entry, ...this.consumers.filter((c) => c.consumer_id !== cleanId)];
     const secretBytes = Array.from({ length: 32 }, () =>
@@ -1939,14 +1835,14 @@ export class BrowserMockBackend {
 
   async checkForUpdates(): Promise<UpdateCheckOutcome> {
     return {
-      current_version: "0.1.0",
-      latest_version: "0.1.0",
+      current_version: "0.5.0",
+      latest_version: "0.5.0",
       status: "up_to_date",
       repository_url: "https://github.com/example-org/keeper.git",
       release_url: "https://github.com/example-org/keeper/releases/latest",
       checked_at: Math.floor(Date.now() / 1000),
       non_destructive: true,
-      notes: "KeeperWindows 0.1.0 is up to date (browser preview mode).",
+      notes: "Keeper 0.5.0 is up to date (browser preview mode).",
       msi_download_url: null,
       msi_sha256: null,
     };
@@ -1993,6 +1889,9 @@ export class BrowserMockBackend {
       throw new Error("409 conflict: Already handled on another device.");
     }
     const prompt = this.ownerPrompts[idx];
+    if (prompt.remote_return_mode) {
+      throw new Error("400 invalid_state: Remote prompts must use submit_remote_owner_prompt.");
+    }
     if (this.settings.agent_paused) {
       throw new Error("503 paused: Agent access is currently paused.");
     }
@@ -2077,6 +1976,28 @@ export class BrowserMockBackend {
     this.ownerPrompts.splice(idx, 1);
   }
 
+  async submitRemoteOwnerPrompt(
+    promptId: string,
+    payload: SubmitRemoteOwnerPromptPayload,
+  ): Promise<void> {
+    const idx = this.ownerPrompts.findIndex((p) => p.id === promptId);
+    if (idx < 0) {
+      throw new Error("410 expired: This request has expired or was already handled.");
+    }
+    const prompt = this.ownerPrompts[idx];
+    if (!prompt.remote_return_mode) {
+      throw new Error("400 invalid_state: Local prompts must use submit_owner_prompt.");
+    }
+    if (prompt.kind === "vault_credential") {
+      if (!("values" in payload) || Object.keys(payload.values).length === 0) {
+        throw new Error("400 invalid_request: At least one field value is required.");
+      }
+    } else if (!("secret" in payload) || !payload.secret.trim()) {
+      throw new Error("400 invalid_request: Secret value is required.");
+    }
+    this.ownerPrompts.splice(idx, 1);
+  }
+
   async denyOwnerPrompt(
     promptId: string,
     _payload: DenyOwnerPromptPayload,
@@ -2094,5 +2015,159 @@ export class BrowserMockBackend {
 
   async closeOwnerPromptWindow(): Promise<void> {
     // No-op in browser preview mode.
+  }
+
+  async getRemoteReceiverStatus(): Promise<RemoteReceiverStatusDto> {
+    return structuredClone(this.remoteReceiver);
+  }
+
+  async updateRemoteReceiver(
+    input: UpdateRemoteReceiverInput,
+  ): Promise<RemoteReceiverStatusDto> {
+    const label = input.owner_label.trim().toLowerCase();
+    if (!/^[a-z0-9._-]{1,64}$/.test(label)) {
+      throw new Error("Owner label must use 1-64 lowercase letters, digits, dots, dashes, or underscores.");
+    }
+    const bind = input.bind_addr.trim();
+    if (!bind) {
+      throw new Error("Bind address is required.");
+    }
+    const portMatch = bind.match(/:(\d+)$/);
+    const port = portMatch ? Number(portMatch[1]) : this.remoteReceiver.port;
+    const hostPart = bind.replace(/:\d+$/, "").replace(/^\[|\]$/g, "");
+    this.remoteReceiver = {
+      ...this.remoteReceiver,
+      enabled: input.enabled,
+      running: input.enabled,
+      owner_label: label,
+      bind_addr: bind,
+      advertise_host: (input.advertise_host?.trim() || hostPart || "192.168.50.10"),
+      port,
+      allow_loopback: Boolean(input.allow_loopback),
+      last_error: null,
+    };
+    return structuredClone(this.remoteReceiver);
+  }
+
+  async createRemoteReceiverPairing(label: string): Promise<CreatedRemotePairingDto> {
+    const cleanLabel = label.trim().toLowerCase();
+    if (!/^[a-z0-9._-]{1,64}$/.test(cleanLabel)) {
+      throw new Error("VM label must use 1-64 lowercase letters, digits, dots, dashes, or underscores.");
+    }
+    const pairing = {
+      id: `pair-${Date.now()}`,
+      label: cleanLabel,
+      created_at: new Date().toISOString(),
+    };
+    this.remoteReceiver.pairings = [pairing, ...this.remoteReceiver.pairings];
+    const token = `kp_rt_${Array.from({ length: 24 }, () => Math.floor(Math.random() * 16).toString(16)).join("")}`;
+    const url = `https://${this.remoteReceiver.advertise_host}:${this.remoteReceiver.port}`;
+    const pairingUri =
+      `keeper-pair://v1?user=${encodeURIComponent(this.remoteReceiver.owner_label)}` +
+      `&url=${encodeURIComponent(url)}` +
+      `&pin=${this.remoteReceiver.cert_sha256}` +
+      `&token=${token}`;
+    return { pairing, pairing_uri: pairingUri };
+  }
+
+  async copyPairingUriProtected(uri: string): Promise<void> {
+    if (!uri.startsWith("keeper-pair://v1?")) {
+      throw new Error("Invalid pairing URI.");
+    }
+    this.clipboardClearAt = Math.floor(Date.now() / 1000) + 60;
+    this.notice = "Pairing URI copied to protected clipboard (clears in 60s).";
+  }
+
+  async revokeRemoteReceiverPairing(id: string): Promise<RemoteReceiverStatusDto> {
+    this.remoteReceiver.pairings = this.remoteReceiver.pairings.filter((p) => p.id !== id);
+    return structuredClone(this.remoteReceiver);
+  }
+
+  async listRemoteUsers(): Promise<PairedRemoteUserDto[]> {
+    return structuredClone(this.remoteUsers);
+  }
+
+  async addRemoteUser(input: AddPairedRemoteUserInput): Promise<PairedRemoteUserDto> {
+    let alias = (input.alias ?? "").trim().toLowerCase();
+    let endpointUrl = (input.endpoint_url ?? "").trim();
+    let certSha = (input.cert_sha256 ?? "").trim().toLowerCase();
+    let token = (input.token ?? "").trim();
+
+    if (input.pairing_uri && input.pairing_uri.trim()) {
+      const raw = input.pairing_uri.trim();
+      if (!raw.startsWith("keeper-pair://v1?")) {
+        throw new Error("Pairing URI must start with keeper-pair://v1?");
+      }
+      const query = new URLSearchParams(raw.slice("keeper-pair://v1?".length));
+      alias = alias || (query.get("user") ?? "").trim().toLowerCase();
+      endpointUrl = endpointUrl || (query.get("url") ?? "").trim();
+      certSha = certSha || (query.get("pin") ?? "").trim().toLowerCase();
+      token = token || (query.get("token") ?? "").trim();
+    }
+
+    if (!/^[a-z0-9._-]{1,64}$/.test(alias)) {
+      throw new Error("User alias must use 1-64 lowercase letters, digits, dots, dashes, or underscores.");
+    }
+    if (!endpointUrl.startsWith("https://")) {
+      throw new Error("Endpoint URL must be an https:// origin.");
+    }
+    if (!/^[0-9a-f]{64}$/.test(certSha)) {
+      throw new Error("Certificate SHA-256 pin must be 64 lowercase hex characters.");
+    }
+    if (!token) {
+      throw new Error("Pairing token is required.");
+    }
+
+    const isDefault = Boolean(input.set_default) || this.remoteUsers.length === 0;
+    if (isDefault) {
+      for (const u of this.remoteUsers) u.is_default = false;
+    }
+    const created: PairedRemoteUserDto = {
+      alias,
+      display_name: (input.display_name ?? "").trim() || alias,
+      endpoint_url: endpointUrl.replace(/\/+$/, ""),
+      cert_sha256: certSha,
+      is_default: isDefault,
+      allow_loopback: Boolean(input.allow_loopback),
+      created_at: new Date().toISOString(),
+    };
+    this.remoteUsers = [created, ...this.remoteUsers.filter((u) => u.alias !== alias)];
+    return structuredClone(created);
+  }
+
+  async removeRemoteUser(alias: string): Promise<void> {
+    this.remoteUsers = this.remoteUsers.filter((u) => u.alias !== alias);
+  }
+
+  async setDefaultRemoteUser(alias: string | null): Promise<void> {
+    for (const u of this.remoteUsers) {
+      u.is_default = alias !== null && u.alias === alias;
+    }
+  }
+
+  async testRemoteUser(alias: string): Promise<RemoteUserTestResultDto> {
+    const user = this.remoteUsers.find((u) => u.alias === alias);
+    if (!user) {
+      return {
+        alias,
+        reachable: false,
+        latency_ms: null,
+        owner_label: null,
+        pairing_label: null,
+        remote_version: null,
+        transport: null,
+        error: `Remote user '${alias}' not found.`,
+      };
+    }
+    return {
+      alias: user.alias,
+      reachable: true,
+      latency_ms: 14,
+      owner_label: user.alias,
+      pairing_label: "dev-vm-01",
+      remote_version: "0.5.0",
+      transport: user.endpoint_url.includes(".ts.net") ? "tailscale" : "lan",
+      error: null,
+    };
   }
 }

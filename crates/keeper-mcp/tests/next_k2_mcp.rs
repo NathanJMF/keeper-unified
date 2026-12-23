@@ -1029,7 +1029,7 @@ async fn v0_4_0_owner_prompt_schemas_timeouts_and_ssh_ephemeral_validation() {
         .get("sudo_secret_uri")
         .is_none());
 
-    // 2. request_vault_credential invocation routing & timeouts (default 180+30=210s, max 300+30=330s, min 1+30=31s)
+    // 2. request_vault_credential invocation routing & timeouts (default 180+30=210s, max 300+30=330s, min 0+30=30s)
     let r1 = runner
         .call_tool(&json!({
             "name": "request_vault_credential",
@@ -1201,11 +1201,13 @@ async fn v0_4_0_owner_prompt_schemas_timeouts_and_ssh_ephemeral_validation() {
     assert_eq!(calls[1].0["operation"], "next_request_vault_credential");
     assert_eq!(calls[1].1, Duration::from_secs(330));
     assert_eq!(calls[2].0["operation"], "next_request_vault_credential");
-    assert_eq!(calls[2].1, Duration::from_secs(31));
+    assert_eq!(calls[2].0["wait_timeout_sec"], 0);
+    assert_eq!(calls[2].1, Duration::from_secs(30));
     assert_eq!(calls[3].0["operation"], "next_prompt_ephemeral_secret");
     assert_eq!(calls[3].0["consumer_id"], "fish");
     assert_eq!(calls[3].1, Duration::from_secs(210));
     assert_eq!(calls[4].0["operation"], "next_prompt_ephemeral_secret");
+    assert_eq!(calls[4].0["wait_timeout_sec"], 300);
     assert_eq!(calls[4].1, Duration::from_secs(330));
     assert_eq!(calls[5].0["operation"], "next_ssh_exec");
     assert_eq!(calls[5].0["username"], "deploy");
@@ -1213,4 +1215,271 @@ async fn v0_4_0_owner_prompt_schemas_timeouts_and_ssh_ephemeral_validation() {
     assert_eq!(calls[5].0["sudo_secret_uri"], sudo_eph_uri);
     assert!(calls[5].0.get("vault").is_none());
     assert!(calls[5].0.get("entry").is_none());
+}
+
+#[tokio::test]
+async fn v0_5_0_remote_target_user_schemas_validation_wait_zero_and_response_fields() {
+    #[derive(Default)]
+    struct RemoteRecordingBroker {
+        calls: Mutex<Vec<(Value, Duration)>>,
+    }
+
+    impl BrokerTransport for RemoteRecordingBroker {
+        fn call<'a>(
+            &'a self,
+            request: Value,
+            _upload: Option<&'a [u8]>,
+            timeout: Duration,
+        ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
+            Box::pin(async move {
+                self.calls.lock().push((request.clone(), timeout));
+                let op = request
+                    .get("operation")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                match op {
+                    "next_request_vault_credential" => Ok(json!({
+                        "status": "approved",
+                        "uri": "kp://id/11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222",
+                        "routed_to": request.get("target_user").cloned().unwrap_or(json!("local")),
+                        "fallback_notice": "Remote user 'alice' is offline; fell back to local prompt."
+                    })),
+                    "next_prompt_ephemeral_secret" => Ok(json!({
+                        "status": "pending_approval",
+                        "request_id": "33333333-3333-4333-8333-333333333333",
+                        "routed_to": request.get("target_user").cloned().unwrap_or(json!("local"))
+                    })),
+                    _ => Ok(
+                        json!({"ok": true, "routed_to": request.get("target_user").cloned().unwrap_or(Value::Null)}),
+                    ),
+                }
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let broker = Arc::new(RemoteRecordingBroker::default());
+    let mut runner = McpRunner::new(
+        broker.clone(),
+        RunnerMode::FixedProfile {
+            profile_dir: dir.path().to_path_buf(),
+        },
+        RunnerAttribution::default(),
+    )
+    .unwrap();
+
+    // 1. Verify target_user schema exists (and is optional) on prompt + JIT tools, and is absent on non-prompt tools.
+    let list = runner
+        .dispatch_message(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+            "params": {}
+        }))
+        .await
+        .unwrap();
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let find_tool = |name: &str| {
+        tools
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("missing tool schema: {name}"))
+    };
+
+    for tool_name in [
+        "request_vault_credential",
+        "prompt_ephemeral_secret",
+        "http_request",
+        "proxy_run",
+        "run_command",
+        "ssh_exec",
+        "ssh_transfer",
+        "mint_secret_ref",
+        "vault_edit",
+    ] {
+        let tool = find_tool(tool_name);
+        let prop = tool["inputSchema"]["properties"]
+            .get("target_user")
+            .unwrap_or_else(|| panic!("{tool_name} missing optional target_user property"));
+        assert_eq!(prop["type"], "string");
+        assert_eq!(prop["minLength"], 1);
+        assert_eq!(prop["maxLength"], 64);
+        let req = tool["inputSchema"]["required"].as_array().unwrap();
+        assert!(
+            !req.iter().any(|v| v.as_str() == Some("target_user")),
+            "{tool_name} must keep target_user optional"
+        );
+        assert!(serde_json::to_string(tool).unwrap().is_ascii());
+    }
+
+    for non_target_tool in [
+        "search_secrets",
+        "resolve_check",
+        "approval_status",
+        "pair_consumer",
+    ] {
+        let tool = find_tool(non_target_tool);
+        assert!(
+            tool["inputSchema"]["properties"]
+                .get("target_user")
+                .is_none(),
+            "{non_target_tool} should not expose target_user"
+        );
+    }
+
+    // 2. Valid target_user normalizes to lowercase, preserves routed_to + fallback_notice, and honors wait_timeout_sec=0.
+    let cred_res = runner
+        .call_tool(&json!({
+            "name": "request_vault_credential",
+            "arguments": {
+                "title": "Staging Account",
+                "reason": "Need staging credentials.",
+                "group_path": "Business/Staging",
+                "url": "https://staging.example.com",
+                "fields": ["username", "password"],
+                "target_user": "Alice",
+                "wait_timeout_sec": 0
+            }
+        }))
+        .await;
+    assert_eq!(cred_res["isError"], false, "cred_res failed: {cred_res}");
+    let cred_body: Value =
+        serde_json::from_str(cred_res["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(cred_body["routed_to"], "alice");
+    assert_eq!(
+        cred_body["fallback_notice"],
+        "Remote user 'alice' is offline; fell back to local prompt."
+    );
+
+    let eph_res = runner
+        .call_tool(&json!({
+            "name": "prompt_ephemeral_secret",
+            "arguments": {
+                "title": "2FA Code",
+                "reason": "Complete staging login.",
+                "kind": "otp",
+                "allowed_origins": ["https://staging.example.com"],
+                "target_user": "Bob.Ops-1",
+                "wait_timeout_sec": 0
+            }
+        }))
+        .await;
+    assert_eq!(eph_res["isError"], false, "eph_res failed: {eph_res}");
+    let eph_body: Value =
+        serde_json::from_str(eph_res["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(eph_body["status"], "pending_approval");
+    assert_eq!(eph_body["routed_to"], "bob.ops-1");
+
+    // 3. JIT-gated tools forward validated target_user cleanly.
+    let jit_http = runner
+        .call_tool(&json!({
+            "name": "http_request",
+            "arguments": {
+                "uri": "kp://sandbox/API",
+                "method": "GET",
+                "url": "https://api.example.com/v1/me",
+                "target_user": "Alice"
+            }
+        }))
+        .await;
+    assert_eq!(jit_http["isError"], false, "jit_http failed: {jit_http}");
+
+    let jit_edit = runner
+        .call_tool(&json!({
+            "name": "vault_edit",
+            "arguments": {
+                "edit": {
+                    "operation": "create_group",
+                    "vault": "11111111-1111-4111-8111-111111111111",
+                    "fields": {"name": "NewGroup"}
+                },
+                "target_user": "Alice"
+            }
+        }))
+        .await;
+    assert_eq!(jit_edit["isError"], false, "jit_edit failed: {jit_edit}");
+
+    // 4. Reject URLs, whitespace, and invalid aliases BEFORE hitting the broker.
+    for bad_alias in [
+        "https://192.168.50.10:18444",
+        "http://alice.local",
+        "alice bob",
+        "alice:18444",
+        "",
+        "..",
+    ] {
+        let bad_cred = runner
+            .call_tool(&json!({
+                "name": "request_vault_credential",
+                "arguments": {
+                    "title": "Staging Account",
+                    "reason": "Need staging credentials.",
+                    "group_path": "Business/Staging",
+                    "url": "https://staging.example.com",
+                    "fields": ["password"],
+                    "target_user": bad_alias
+                }
+            }))
+            .await;
+        assert_eq!(
+            bad_cred["isError"], true,
+            "expected invalid target_user '{bad_alias}' to fail on request_vault_credential"
+        );
+
+        let bad_eph = runner
+            .call_tool(&json!({
+                "name": "prompt_ephemeral_secret",
+                "arguments": {
+                    "title": "2FA Code",
+                    "reason": "Need OTP.",
+                    "kind": "otp",
+                    "allowed_origins": ["https://staging.example.com"],
+                    "target_user": bad_alias
+                }
+            }))
+            .await;
+        assert_eq!(
+            bad_eph["isError"], true,
+            "expected invalid target_user '{bad_alias}' to fail on prompt_ephemeral_secret"
+        );
+
+        let bad_http = runner
+            .call_tool(&json!({
+                "name": "http_request",
+                "arguments": {
+                    "uri": "kp://sandbox/API",
+                    "method": "GET",
+                    "url": "https://api.example.com/v1/me",
+                    "target_user": bad_alias
+                }
+            }))
+            .await;
+        assert_eq!(
+            bad_http["isError"], true,
+            "expected invalid target_user '{bad_alias}' to fail on http_request"
+        );
+    }
+
+    let calls = broker.calls.lock();
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[0].0["operation"], "next_request_vault_credential");
+    assert_eq!(calls[0].0["target_user"], "alice");
+    assert_eq!(calls[0].0["wait_timeout_sec"], 0);
+    assert_eq!(calls[0].1, Duration::from_secs(30));
+
+    assert_eq!(calls[1].0["operation"], "next_prompt_ephemeral_secret");
+    assert_eq!(calls[1].0["target_user"], "bob.ops-1");
+    assert_eq!(calls[1].0["wait_timeout_sec"], 0);
+    assert_eq!(calls[1].1, Duration::from_secs(30));
+
+    assert_eq!(calls[2].0["operation"], "next_http_request");
+    assert_eq!(calls[2].0["target_user"], "alice");
+
+    assert_eq!(calls[3].0["operation"], "next_vault_edit");
+    assert_eq!(calls[3].0["target_user"], "alice");
 }

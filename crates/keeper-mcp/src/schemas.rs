@@ -1300,6 +1300,15 @@ fn build_all_tools() -> Vec<Value> {
     ]
 }
 
+fn target_user_schema() -> Value {
+    json!({
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 64,
+        "description": "Optional paired remote user alias (e.g. 'alice') to ping over private LAN/Tailscale instead of prompting locally."
+    })
+}
+
 fn build_next_tool(
     name: &str,
     description: &str,
@@ -1443,6 +1452,7 @@ fn build_next_tools() -> Vec<Value> {
                 ("request_id", uuid_ref_with_desc("Optional pending JIT approval request_id to re-attach without duplicating prompts.")),
                 ("wait_timeout_sec", json!({"type": "integer", "minimum": 0, "maximum": 120})),
                 ("session_token", json!({"type": "string"})),
+                ("target_user", target_user_schema()),
             ]),
             &["uri", "method", "url"],
             false,
@@ -1503,6 +1513,7 @@ fn build_next_tools() -> Vec<Value> {
                 ("request_id", uuid_ref_with_desc("Optional pending JIT approval request_id.")),
                 ("wait_timeout_sec", json!({"type": "integer", "minimum": 0, "maximum": 120})),
                 ("session_token", json!({"type": "string"})),
+                ("target_user", target_user_schema()),
             ]),
             &["secrets", "command"],
             false,
@@ -1556,6 +1567,7 @@ fn build_next_tools() -> Vec<Value> {
                 ("request_id", uuid_ref_with_desc("Optional pending JIT approval request_id.")),
                 ("wait_timeout_sec", json!({"type": "integer", "minimum": 0, "maximum": 120})),
                 ("session_token", json!({"type": "string"})),
+                ("target_user", target_user_schema()),
             ]),
             &["command"],
             false,
@@ -1581,6 +1593,7 @@ fn build_next_tools() -> Vec<Value> {
                 ("request_id", uuid_ref_with_desc("Optional pending JIT approval request_id.")),
                 ("wait_timeout_sec", json!({"type": "integer", "minimum": 0, "maximum": 120})),
                 ("session_token", json!({"type": "string"})),
+                ("target_user", target_user_schema()),
                 ("profile", json!({"type": "string", "pattern": PROFILE_NAME_PATTERN})),
             ]),
             &["origin", "command"],
@@ -1608,6 +1621,7 @@ fn build_next_tools() -> Vec<Value> {
                 ("request_id", uuid_ref_with_desc("Optional pending JIT approval request_id.")),
                 ("wait_timeout_sec", json!({"type": "integer", "minimum": 0, "maximum": 120})),
                 ("session_token", json!({"type": "string"})),
+                ("target_user", target_user_schema()),
                 ("profile", json!({"type": "string", "pattern": PROFILE_NAME_PATTERN})),
             ]),
             &["mode", "vault", "entry", "origin", "remote_path"],
@@ -1640,6 +1654,7 @@ fn build_next_tools() -> Vec<Value> {
                 ("request_id", uuid_ref_with_desc("Optional pending JIT approval request_id.")),
                 ("wait_timeout_sec", json!({"type": "integer", "minimum": 0, "maximum": 120})),
                 ("session_token", json!({"type": "string"})),
+                ("target_user", target_user_schema()),
             ]),
             &["uri", "consumer_id", "origin"],
             false,
@@ -1651,6 +1666,7 @@ fn build_next_tools() -> Vec<Value> {
             props_from(vec![
                 ("request_id", uuid_ref_with_desc("Optional pending JIT approval or idempotent retry UUID.")),
                 ("wait_timeout_sec", json!({"type": "integer", "minimum": 0, "maximum": 120})),
+                ("target_user", target_user_schema()),
                 (
                     "edit",
                     json!({
@@ -1816,6 +1832,7 @@ fn build_next_tools() -> Vec<Value> {
                     "request_id",
                     uuid_ref_with_desc("Optional pending owner prompt request_id UUID for caller-bound idempotent re-attach."),
                 ),
+                ("target_user", target_user_schema()),
             ]),
             &["title", "reason", "group_path", "fields"],
             false,
@@ -1883,6 +1900,7 @@ fn build_next_tools() -> Vec<Value> {
                     "request_id",
                     uuid_ref_with_desc("Optional pending owner prompt request_id UUID for caller-bound idempotent re-attach."),
                 ),
+                ("target_user", target_user_schema()),
             ]),
             &["title", "reason", "kind", "allowed_origins"],
             false,

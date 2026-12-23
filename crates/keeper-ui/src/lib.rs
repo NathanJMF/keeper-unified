@@ -5,6 +5,8 @@
 pub mod daemon;
 pub mod live;
 pub mod owner_plane;
+pub mod remote_cli;
+pub mod remote_receiver;
 pub mod security;
 pub mod service;
 pub mod setup;
@@ -18,7 +20,9 @@ pub use daemon::{
 pub use keeper_broker::{
     ConsumerScope, OwnerPromptDto, OwnerPromptEphemeralDto, OwnerPromptError, OwnerPromptOutcome,
     OwnerPromptSubmission, OwnerPromptVaultCredentialDto, OwnerPromptVaultDto, OwnerPromptsListDto,
+    RemoteOwnerPromptSubmission,
 };
+pub use keeper_core::remote::RemotePromptSource;
 pub use owner_plane::{
     generate_bootstrap_token, hash_owner_passphrase, load_auth_file, run_set_owner_passphrase_cli,
     set_owner_passphrase_with_proof, start_owner_plane_server, verify_owner_passphrase,
@@ -26,6 +30,16 @@ pub use owner_plane::{
     OwnerPlaneStartOutcome, PassphraseRotationProof, RunningOwnerPlaneServer,
     DEFAULT_OWNER_PLANE_BIND, OWNER_PLANE_AUTH_FILENAME, OWNER_PLANE_CERT_FILENAME,
     OWNER_PLANE_KEY_FILENAME, OWNER_PLANE_META_FILENAME,
+};
+pub use remote_cli::{
+    attach_parent_console, is_remote_cli_subcommand, reject_secret_argv_tokens, run_remote_cli,
+    run_remote_cli_with_io,
+};
+pub use remote_receiver::{
+    create_pairing, load_or_generate_receiver_tls, load_remote_receiver_config, revoke_pairing,
+    save_remote_receiver_config, RemotePairingRecord, RemoteReceiverConfig, RemoteReceiverHandle,
+    DEFAULT_REMOTE_RECEIVER_PORT, REMOTE_RECEIVER_CERT_FILENAME, REMOTE_RECEIVER_CONFIG_FILENAME,
+    REMOTE_RECEIVER_KEY_FILENAME,
 };
 
 pub use live::{
@@ -44,17 +58,20 @@ pub use security::{
 pub use service::{
     generate_unambiguous_owner_password, validate_next_decision_interaction,
     validate_next_decision_interaction_with_server_elapsed, validate_trusted_ui_interaction,
-    AccessSettingsDto, ActivityFilter, ActivityRow, AgentClientSnippetDto, AgentStatusDto,
-    ClientIntegrationInstallResult, ClipboardCopyReceipt, CreateEntryInput, CreateGroupInput,
-    CredentialActionSummary, EditFieldDiffDto, EditSummaryDto, EntryDetail, EntryRow,
-    ExtensionSummaryDto, GrantRow, GrantStatus, GroupNode, MockWorkspaceService, MoveEntryOutcome,
-    MoveEntryToVaultInput, NextApprovalDecisionChoice, NextApprovalDecisionInput,
-    NextApprovalDecisionOutcome, NextPendingApprovalDto, PairConsumerResponseDto,
-    PairedConsumerDto, PendingReviewItem, PermissionDiffDto, ReviewCandidateDto,
-    ReviewDecisionOutcome, ReviewPermissionDetailDto, ReviewResourceDto, SavedRuleDto, ScopeRow,
-    ServiceError, SettingsUpdateDto, ToggleOptionMeta, TrustedUiInteractionDto, UpdateEntryInput,
-    UsageSummaryDto, VaultSummary, WorkspaceService, DEFAULT_TOKEN_LIFESPAN_DAYS, MAX_DAYS_SETTING,
-    MIN_DAYS_SETTING, OWNER_GENERATED_PASSWORD_LEN, PASSWORD_CLIPBOARD_TTL_SECS, TOKEN_DANGER_KEYS,
+    AccessSettingsDto, ActivityFilter, ActivityRow, AddPairedRemoteUserInput,
+    AgentClientSnippetDto, AgentStatusDto, ClientIntegrationInstallResult, ClipboardCopyReceipt,
+    CreateEntryInput, CreateGroupInput, CreatedRemotePairingDto, CredentialActionSummary,
+    EditFieldDiffDto, EditSummaryDto, EntryDetail, EntryRow, ExtensionSummaryDto, GrantRow,
+    GrantStatus, GroupNode, MockWorkspaceService, MoveEntryOutcome, MoveEntryToVaultInput,
+    NextApprovalDecisionChoice, NextApprovalDecisionInput, NextApprovalDecisionOutcome,
+    NextPendingApprovalDto, PairConsumerResponseDto, PairedConsumerDto, PairedRemoteUserDto,
+    PendingReviewItem, PermissionDiffDto, RemotePairingSummaryDto, RemoteReceiverStatusDto,
+    RemoteUserTestResultDto, ReviewCandidateDto, ReviewDecisionOutcome, ReviewPermissionDetailDto,
+    ReviewResourceDto, SavedRuleDto, ScopeRow, ServiceError, SettingsUpdateDto, ToggleOptionMeta,
+    TrustedUiInteractionDto, UpdateEntryInput, UpdateRemoteReceiverInput, UsageSummaryDto,
+    VaultSummary, WorkspaceService, DEFAULT_TOKEN_LIFESPAN_DAYS, MAX_DAYS_SETTING,
+    MIN_DAYS_SETTING, OWNER_GENERATED_PASSWORD_LEN, PAIRING_CLIPBOARD_TTL_SECS,
+    PASSWORD_CLIPBOARD_TTL_SECS, TOKEN_DANGER_KEYS,
 };
 pub use setup::{
     build_windows_client_setup, client_integration_snippet, expand_windows_path_vars,

@@ -129,12 +129,21 @@ impl KeyringBackend for InMemoryKeyring {
 #[cfg(windows)]
 pub mod windows_keyring {
     //! Windows DPAPI (`CryptProtectData`/`CryptUnprotectData` with `CRYPTPROTECT_UI_FORBIDDEN`)
-    //! wrapped in Windows Credential Manager (`CRED_TYPE_GENERIC`, `CRED_PERSIST_LOCAL_MACHINE`).
+    //! wrapped in Windows Credential Manager (`CRED_TYPE_GENERIC`, `CRED_PERSIST_LOCAL_MACHINE`),
+    //! with an optional DPAPI-encrypted `<fallback_dir>/keyring-fallback/*.dpapi` file fallback
+    //! for headless / non-interactive logon sessions where Credential Manager returns
+    //! `ERROR_NO_SUCH_LOGON_SESSION` (1312).
 
     use std::ffi::c_void;
+    use std::fs;
+    use std::path::{Path, PathBuf};
 
-    use windows::core::{PCWSTR, PWSTR};
-    use windows::Win32::Foundation::{LocalFree, ERROR_NOT_FOUND, HLOCAL, WIN32_ERROR};
+    use sha2::{Digest, Sha256};
+    use windows::core::{Error as WinError, PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{
+        LocalFree, ERROR_LOGON_FAILURE, ERROR_NOT_FOUND, ERROR_NOT_LOGGED_ON,
+        ERROR_NO_LOGON_SERVERS, ERROR_NO_SUCH_LOGON_SESSION, HLOCAL, WIN32_ERROR,
+    };
     use windows::Win32::Security::Credentials::{
         CredDeleteW, CredEnumerateW, CredFree, CredReadW, CredWriteW, CREDENTIALW,
         CRED_ENUMERATE_FLAGS, CRED_FLAGS, CRED_MAX_CREDENTIAL_BLOB_SIZE,
@@ -146,13 +155,138 @@ pub mod windows_keyring {
     use zeroize::{Zeroize, Zeroizing};
 
     use super::{
-        credential_target_name, dpapi_entropy_bytes, KeyringBackend, CRED_ENUM_FILTER,
-        CRED_TARGET_PREFIX,
+        credential_target_name, dpapi_entropy_bytes, validate_item_id, KeyringBackend,
+        CRED_ENUM_FILTER, CRED_TARGET_PREFIX,
     };
+    use crate::acl::{ensure_private_dir, shred_and_remove_file, write_private_file_atomic};
     use crate::{Result, SandboxError};
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn is_logon_session_error(err: &WinError) -> bool {
+        matches!(
+            WIN32_ERROR::from_error(err),
+            Some(
+                ERROR_NO_SUCH_LOGON_SESSION
+                    | ERROR_LOGON_FAILURE
+                    | ERROR_NOT_LOGGED_ON
+                    | ERROR_NO_LOGON_SERVERS
+            )
+        )
+    }
+
+    fn fallback_subdir(base_dir: &Path) -> PathBuf {
+        base_dir.join("keyring-fallback")
+    }
+
+    fn fallback_file_path(base_dir: &Path, item_id: &str) -> Result<PathBuf> {
+        let id = validate_item_id(item_id)?;
+        let canonical = fs::canonicalize(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
+        let dir_norm = canonical.to_string_lossy().to_ascii_lowercase();
+        let dir_digest = Sha256::digest(dir_norm.as_bytes());
+        let dir_prefix = hex::encode(&dir_digest[..8]);
+        let item_hash = hex::encode(Sha256::digest(id.as_bytes()));
+        Ok(fallback_subdir(base_dir).join(format!("{dir_prefix}-{item_hash}.dpapi")))
+    }
+
+    fn dpapi_protect(item_id: &str, password: &str) -> Result<Vec<u8>> {
+        let entropy = dpapi_entropy_bytes(item_id)?;
+        let mut plain_bytes = Zeroizing::new(password.as_bytes().to_vec());
+
+        let data_in = CRYPT_INTEGER_BLOB {
+            cbData: u32::try_from(plain_bytes.len())
+                .map_err(|_| SandboxError::Keyring("password exceeds DPAPI size limit".into()))?,
+            pbData: plain_bytes.as_mut_ptr(),
+        };
+        let entropy_blob = CRYPT_INTEGER_BLOB {
+            cbData: entropy.len() as u32,
+            pbData: entropy.as_ptr() as *mut u8,
+        };
+        let descr_w = to_wide_null("Keeper vault password");
+        let mut cipher_blob = CRYPT_INTEGER_BLOB::default();
+
+        if let Err(err) = unsafe {
+            CryptProtectData(
+                &data_in,
+                PCWSTR(descr_w.as_ptr()),
+                Some(&entropy_blob),
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut cipher_blob,
+            )
+        } {
+            tracing::warn!(error_code = err.code().0, "CryptProtectData failed");
+            return Err(SandboxError::Keyring(
+                "The password was not saved. Retry or finish without remembering it.".into(),
+            ));
+        }
+        let _cipher_guard = CryptBlobGuard {
+            blob: cipher_blob,
+            zeroize_on_drop: false,
+        };
+        if cipher_blob.cbData == 0 || cipher_blob.pbData.is_null() {
+            return Err(SandboxError::Keyring(
+                "The password was not saved. Retry or finish without remembering it.".into(),
+            ));
+        }
+        let slice =
+            unsafe { std::slice::from_raw_parts(cipher_blob.pbData, cipher_blob.cbData as usize) };
+        Ok(slice.to_vec())
+    }
+
+    fn dpapi_unprotect(item_id: &str, cipher_bytes: &[u8]) -> Result<Zeroizing<String>> {
+        let entropy = dpapi_entropy_bytes(item_id)?;
+        let cipher_len = u32::try_from(cipher_bytes.len()).map_err(|_| {
+            SandboxError::Keyring(
+                "The saved password is unavailable. Retry or enter it manually.".into(),
+            )
+        })?;
+        let cipher_blob = CRYPT_INTEGER_BLOB {
+            cbData: cipher_len,
+            pbData: cipher_bytes.as_ptr() as *mut u8,
+        };
+        let entropy_blob = CRYPT_INTEGER_BLOB {
+            cbData: entropy.len() as u32,
+            pbData: entropy.as_ptr() as *mut u8,
+        };
+        let mut plain_blob = CRYPT_INTEGER_BLOB::default();
+
+        if let Err(err) = unsafe {
+            CryptUnprotectData(
+                &cipher_blob,
+                None,
+                Some(&entropy_blob),
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut plain_blob,
+            )
+        } {
+            tracing::warn!(error_code = err.code().0, "CryptUnprotectData failed");
+            return Err(SandboxError::Keyring(
+                "The saved password is unavailable. Retry or enter it manually.".into(),
+            ));
+        }
+        let _plain_guard = CryptBlobGuard {
+            blob: plain_blob,
+            zeroize_on_drop: true,
+        };
+
+        let raw_slice = if plain_blob.cbData == 0 || plain_blob.pbData.is_null() {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(plain_blob.pbData, plain_blob.cbData as usize) }
+        };
+        let raw_copy = Zeroizing::new(raw_slice.to_vec());
+        let decoded = std::str::from_utf8(&raw_copy).map_err(|_| {
+            SandboxError::Keyring(
+                "The saved password is unavailable. Retry or enter it manually.".into(),
+            )
+        })?;
+        Ok(Zeroizing::new(decoded.to_owned()))
     }
 
     struct CryptBlobGuard {
@@ -188,58 +322,79 @@ pub mod windows_keyring {
         }
     }
 
-    /// Keyring backed by Windows DPAPI + Credential Manager (`CRED_PERSIST_LOCAL_MACHINE`).
-    #[derive(Debug, Default, Clone, Copy)]
-    pub struct WinCredDpapiKeyring;
+    /// Keyring backed by Windows DPAPI + Credential Manager (`CRED_PERSIST_LOCAL_MACHINE`),
+    /// with an optional DPAPI-encrypted `<dir>/keyring-fallback/*.dpapi` fallback for
+    /// non-interactive logon sessions without a Credential Manager session.
+    #[derive(Debug, Default, Clone)]
+    pub struct WinCredDpapiKeyring {
+        fallback_dir: Option<PathBuf>,
+    }
 
     impl WinCredDpapiKeyring {
         /// Creates a new Windows DPAPI + Credential Manager keyring handle.
         pub fn new() -> Self {
-            Self
+            Self { fallback_dir: None }
+        }
+
+        /// Creates a Windows DPAPI + Credential Manager keyring handle with an explicit
+        /// DPAPI-encrypted `<dir>/keyring-fallback/` fallback directory.
+        pub fn with_fallback_dir(dir: impl Into<PathBuf>) -> Self {
+            Self {
+                fallback_dir: Some(dir.into()),
+            }
+        }
+
+        pub(crate) fn write_fallback_cipher(
+            base_dir: &Path,
+            item_id: &str,
+            cipher_bytes: &[u8],
+        ) -> Result<PathBuf> {
+            ensure_private_dir(base_dir)?;
+            let path = fallback_file_path(base_dir, item_id)?;
+            write_private_file_atomic(&path, cipher_bytes)?;
+            Ok(path)
+        }
+
+        pub(crate) fn read_fallback_secret(
+            base_dir: &Path,
+            item_id: &str,
+        ) -> Result<Zeroizing<String>> {
+            let path = fallback_file_path(base_dir, item_id)?;
+            let meta = fs::symlink_metadata(&path).map_err(|_| {
+                SandboxError::Keyring(
+                    "The saved password is unavailable. Retry or enter it manually.".into(),
+                )
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(SandboxError::Keyring(
+                    "The saved password is unavailable. Retry or enter it manually.".into(),
+                ));
+            }
+            let cipher_bytes = fs::read(&path).map_err(|_| {
+                SandboxError::Keyring(
+                    "The saved password is unavailable. Retry or enter it manually.".into(),
+                )
+            })?;
+            dpapi_unprotect(item_id, &cipher_bytes)
+        }
+
+        fn remove_fallback_file(base_dir: &Path, item_id: &str) -> Result<()> {
+            let path = fallback_file_path(base_dir, item_id)?;
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                if meta.is_file() && !meta.file_type().is_symlink() {
+                    shred_and_remove_file(&path);
+                }
+            }
+            Ok(())
         }
     }
 
     impl KeyringBackend for WinCredDpapiKeyring {
         fn remember(&self, item_id: &str, password: &str) -> Result<()> {
             let target = credential_target_name(item_id)?;
-            let entropy = dpapi_entropy_bytes(item_id)?;
-            let mut plain_bytes = Zeroizing::new(password.as_bytes().to_vec());
+            let mut cipher = dpapi_protect(item_id, password)?;
 
-            let data_in = CRYPT_INTEGER_BLOB {
-                cbData: u32::try_from(plain_bytes.len()).map_err(|_| {
-                    SandboxError::Keyring("password exceeds DPAPI size limit".into())
-                })?,
-                pbData: plain_bytes.as_mut_ptr(),
-            };
-            let entropy_blob = CRYPT_INTEGER_BLOB {
-                cbData: entropy.len() as u32,
-                pbData: entropy.as_ptr() as *mut u8,
-            };
-            let descr_w = to_wide_null("Keeper vault password");
-            let mut cipher_blob = CRYPT_INTEGER_BLOB::default();
-
-            if let Err(err) = unsafe {
-                CryptProtectData(
-                    &data_in,
-                    PCWSTR(descr_w.as_ptr()),
-                    Some(&entropy_blob),
-                    None,
-                    None,
-                    CRYPTPROTECT_UI_FORBIDDEN,
-                    &mut cipher_blob,
-                )
-            } {
-                tracing::warn!(error_code = err.code().0, "CryptProtectData failed");
-                return Err(SandboxError::Keyring(
-                    "The password was not saved. Retry or finish without remembering it.".into(),
-                ));
-            }
-            let _cipher_guard = CryptBlobGuard {
-                blob: cipher_blob,
-                zeroize_on_drop: false,
-            };
-
-            if cipher_blob.cbData > CRED_MAX_CREDENTIAL_BLOB_SIZE {
+            if cipher.len() > CRED_MAX_CREDENTIAL_BLOB_SIZE as usize {
                 return Err(SandboxError::Keyring(
                     "The password was not saved. Encrypted payload exceeds Credential Manager limit."
                         .into(),
@@ -254,8 +409,8 @@ pub mod windows_keyring {
                 TargetName: PWSTR(target_w.as_mut_ptr()),
                 Comment: PWSTR::null(),
                 LastWritten: Default::default(),
-                CredentialBlobSize: cipher_blob.cbData,
-                CredentialBlob: cipher_blob.pbData,
+                CredentialBlobSize: cipher.len() as u32,
+                CredentialBlob: cipher.as_mut_ptr(),
                 Persist: CRED_PERSIST_LOCAL_MACHINE,
                 AttributeCount: 0,
                 Attributes: std::ptr::null_mut(),
@@ -263,22 +418,38 @@ pub mod windows_keyring {
                 UserName: PWSTR(user_w.as_mut_ptr()),
             };
 
-            if let Err(err) = unsafe { CredWriteW(&cred, 0) } {
-                tracing::warn!(error_code = err.code().0, "CredWriteW failed");
-                return Err(SandboxError::Keyring(
-                    "The password was not saved. Retry or finish without remembering it.".into(),
-                ));
+            match unsafe { CredWriteW(&cred, 0) } {
+                Ok(()) => {
+                    if let Some(ref dir) = self.fallback_dir {
+                        let _ = Self::remove_fallback_file(dir, item_id);
+                    }
+                    Ok(())
+                }
+                Err(err) if self.fallback_dir.is_some() && is_logon_session_error(&err) => {
+                    let dir = self.fallback_dir.as_deref().expect("checked is_some");
+                    tracing::debug!(
+                        error_code = err.code().0,
+                        "CredWriteW logon session unavailable; storing DPAPI-encrypted fallback file"
+                    );
+                    Self::write_fallback_cipher(dir, item_id, &cipher)?;
+                    Ok(())
+                }
+                Err(err) => {
+                    tracing::warn!(error_code = err.code().0, "CredWriteW failed");
+                    Err(SandboxError::Keyring(
+                        "The password was not saved. Retry or finish without remembering it."
+                            .into(),
+                    ))
+                }
             }
-            Ok(())
         }
 
         fn retrieve(&self, item_id: &str) -> Result<Zeroizing<String>> {
             let target = credential_target_name(item_id)?;
-            let entropy = dpapi_entropy_bytes(item_id)?;
             let target_w = to_wide_null(&target);
 
             let mut cred_ptr: *mut CREDENTIALW = std::ptr::null_mut();
-            if let Err(err) = unsafe {
+            match unsafe {
                 CredReadW(
                     PCWSTR(target_w.as_ptr()),
                     CRED_TYPE_GENERIC,
@@ -286,81 +457,66 @@ pub mod windows_keyring {
                     &mut cred_ptr,
                 )
             } {
-                tracing::warn!(error_code = err.code().0, "CredReadW failed");
-                return Err(SandboxError::Keyring(
-                    "The saved password is unavailable. Retry or enter it manually.".into(),
-                ));
+                Ok(()) => {
+                    let _cred_guard = CredFreeGuard(cred_ptr.cast::<c_void>());
+                    let cred = unsafe { &*cred_ptr };
+                    if cred.CredentialBlob.is_null() {
+                        return Err(SandboxError::Keyring(
+                            "The saved password is unavailable. Retry or enter it manually.".into(),
+                        ));
+                    }
+                    let cipher_slice = unsafe {
+                        std::slice::from_raw_parts(
+                            cred.CredentialBlob,
+                            cred.CredentialBlobSize as usize,
+                        )
+                    };
+                    dpapi_unprotect(item_id, cipher_slice)
+                }
+                Err(err)
+                    if self.fallback_dir.is_some()
+                        && (WIN32_ERROR::from_error(&err) == Some(ERROR_NOT_FOUND)
+                            || is_logon_session_error(&err)) =>
+                {
+                    let dir = self.fallback_dir.as_deref().expect("checked is_some");
+                    Self::read_fallback_secret(dir, item_id)
+                }
+                Err(err) => {
+                    tracing::warn!(error_code = err.code().0, "CredReadW failed");
+                    Err(SandboxError::Keyring(
+                        "The saved password is unavailable. Retry or enter it manually.".into(),
+                    ))
+                }
             }
-            let _cred_guard = CredFreeGuard(cred_ptr.cast::<c_void>());
-            let cred = unsafe { &*cred_ptr };
-            if cred.CredentialBlob.is_null() {
-                return Err(SandboxError::Keyring(
-                    "The saved password is unavailable. Retry or enter it manually.".into(),
-                ));
-            }
-
-            let cipher_blob = CRYPT_INTEGER_BLOB {
-                cbData: cred.CredentialBlobSize,
-                pbData: cred.CredentialBlob,
-            };
-            let entropy_blob = CRYPT_INTEGER_BLOB {
-                cbData: entropy.len() as u32,
-                pbData: entropy.as_ptr() as *mut u8,
-            };
-            let mut plain_blob = CRYPT_INTEGER_BLOB::default();
-
-            if let Err(err) = unsafe {
-                CryptUnprotectData(
-                    &cipher_blob,
-                    None,
-                    Some(&entropy_blob),
-                    None,
-                    None,
-                    CRYPTPROTECT_UI_FORBIDDEN,
-                    &mut plain_blob,
-                )
-            } {
-                tracing::warn!(error_code = err.code().0, "CryptUnprotectData failed");
-                return Err(SandboxError::Keyring(
-                    "The saved password is unavailable. Retry or enter it manually.".into(),
-                ));
-            }
-            let _plain_guard = CryptBlobGuard {
-                blob: plain_blob,
-                zeroize_on_drop: true,
-            };
-
-            let raw_slice = if plain_blob.cbData == 0 || plain_blob.pbData.is_null() {
-                &[]
-            } else {
-                unsafe { std::slice::from_raw_parts(plain_blob.pbData, plain_blob.cbData as usize) }
-            };
-            let raw_copy = Zeroizing::new(raw_slice.to_vec());
-            let decoded = std::str::from_utf8(&raw_copy).map_err(|_| {
-                SandboxError::Keyring(
-                    "The saved password is unavailable. Retry or enter it manually.".into(),
-                )
-            })?;
-            Ok(Zeroizing::new(decoded.to_owned()))
         }
 
         fn remove(&self, item_id: &str) -> Result<()> {
             let target = credential_target_name(item_id)?;
             let target_w = to_wide_null(&target);
-            match unsafe { CredDeleteW(PCWSTR(target_w.as_ptr()), CRED_TYPE_GENERIC, 0) } {
+            let cred_res = match unsafe {
+                CredDeleteW(PCWSTR(target_w.as_ptr()), CRED_TYPE_GENERIC, 0)
+            } {
                 Ok(()) => Ok(()),
                 Err(err) if WIN32_ERROR::from_error(&err) == Some(ERROR_NOT_FOUND) => Ok(()),
+                Err(err) if self.fallback_dir.is_some() && is_logon_session_error(&err) => Ok(()),
                 Err(err) => {
                     tracing::warn!(error_code = err.code().0, "CredDeleteW failed");
                     Err(SandboxError::Keyring("Keyring cleanup is pending.".into()))
                 }
+            };
+
+            if let Some(ref dir) = self.fallback_dir {
+                Self::remove_fallback_file(dir, item_id)?;
             }
+
+            cred_res
         }
 
         fn remove_all(&self) -> Result<usize> {
             let filter_w = to_wide_null(CRED_ENUM_FILTER);
             let mut count: u32 = 0;
             let mut creds_ptr: *mut *mut CREDENTIALW = std::ptr::null_mut();
+            let mut removed = 0usize;
 
             match unsafe {
                 CredEnumerateW(
@@ -370,46 +526,142 @@ pub mod windows_keyring {
                     &mut creds_ptr,
                 )
             } {
-                Ok(()) => {}
-                Err(err) if WIN32_ERROR::from_error(&err) == Some(ERROR_NOT_FOUND) => {
-                    return Ok(0);
+                Ok(()) => {
+                    let _enum_guard = CredFreeGuard(creds_ptr.cast::<c_void>());
+                    for idx in 0..count as usize {
+                        let item_ptr = unsafe { *creds_ptr.add(idx) };
+                        if item_ptr.is_null() {
+                            continue;
+                        }
+                        let cred = unsafe { &*item_ptr };
+                        if cred.Type != CRED_TYPE_GENERIC || cred.TargetName.is_null() {
+                            continue;
+                        }
+                        let Ok(name) = (unsafe { cred.TargetName.to_string() }) else {
+                            continue;
+                        };
+                        if !name.starts_with(CRED_TARGET_PREFIX) {
+                            continue;
+                        }
+                        match unsafe {
+                            CredDeleteW(PCWSTR(cred.TargetName.0), CRED_TYPE_GENERIC, 0)
+                        } {
+                            Ok(()) => removed += 1,
+                            Err(err) if WIN32_ERROR::from_error(&err) == Some(ERROR_NOT_FOUND) => {}
+                            Err(err) => {
+                                tracing::warn!(
+                                    error_code = err.code().0,
+                                    "CredDeleteW failed during remove_all"
+                                );
+                                return Err(SandboxError::Keyring(
+                                    "Keyring cleanup is pending.".into(),
+                                ));
+                            }
+                        }
+                    }
                 }
+                Err(err) if WIN32_ERROR::from_error(&err) == Some(ERROR_NOT_FOUND) => {}
+                Err(err) if self.fallback_dir.is_some() && is_logon_session_error(&err) => {}
                 Err(err) => {
                     tracing::warn!(error_code = err.code().0, "CredEnumerateW failed");
                     return Err(SandboxError::Keyring("Keyring cleanup is pending.".into()));
                 }
             }
-            let _enum_guard = CredFreeGuard(creds_ptr.cast::<c_void>());
 
-            let mut removed = 0usize;
-            for idx in 0..count as usize {
-                let item_ptr = unsafe { *creds_ptr.add(idx) };
-                if item_ptr.is_null() {
-                    continue;
-                }
-                let cred = unsafe { &*item_ptr };
-                if cred.Type != CRED_TYPE_GENERIC || cred.TargetName.is_null() {
-                    continue;
-                }
-                let Ok(name) = (unsafe { cred.TargetName.to_string() }) else {
-                    continue;
-                };
-                if !name.starts_with(CRED_TARGET_PREFIX) {
-                    continue;
-                }
-                match unsafe { CredDeleteW(PCWSTR(cred.TargetName.0), CRED_TYPE_GENERIC, 0) } {
-                    Ok(()) => removed += 1,
-                    Err(err) if WIN32_ERROR::from_error(&err) == Some(ERROR_NOT_FOUND) => {}
-                    Err(err) => {
-                        tracing::warn!(
-                            error_code = err.code().0,
-                            "CredDeleteW failed during remove_all"
-                        );
-                        return Err(SandboxError::Keyring("Keyring cleanup is pending.".into()));
+            if let Some(ref dir) = self.fallback_dir {
+                let subdir = fallback_subdir(dir);
+                if let Ok(entries) = fs::read_dir(&subdir) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        let is_dpapi = path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("dpapi"));
+                        if is_dpapi {
+                            if let Ok(meta) = fs::symlink_metadata(&path) {
+                                if meta.is_file() && !meta.file_type().is_symlink() {
+                                    shred_and_remove_file(&path);
+                                    removed += 1;
+                                }
+                            }
+                        }
                     }
                 }
             }
+
             Ok(removed)
+        }
+    }
+
+    #[cfg(test)]
+    mod win_tests {
+        use super::*;
+        use tempfile::tempdir;
+        use uuid::Uuid;
+
+        #[test]
+        fn dpapi_with_fallback_dir_remember_retrieve_and_remove_round_trip() {
+            let dir = tempdir().unwrap();
+            let keyring = WinCredDpapiKeyring::with_fallback_dir(dir.path());
+            let item_id = format!("test-dpapi-roundtrip-{}", Uuid::new_v4());
+            let secret = "kp_rt_dpapi_windows_fallback_roundtrip_secret_0123456789";
+
+            keyring.remember(&item_id, secret).unwrap();
+            let recalled = keyring.retrieve(&item_id).unwrap();
+            assert_eq!(recalled.as_str(), secret);
+
+            // Overwrite with rotated secret.
+            let rotated = "kp_rt_dpapi_windows_fallback_rotated_secret_9876543210";
+            keyring.remember(&item_id, rotated).unwrap();
+            assert_eq!(keyring.retrieve(&item_id).unwrap().as_str(), rotated);
+
+            // Forget is idempotent and prevents subsequent retrieval.
+            keyring.remove(&item_id).unwrap();
+            keyring.remove(&item_id).unwrap();
+            assert!(keyring.retrieve(&item_id).is_err());
+        }
+
+        #[test]
+        fn dpapi_fallback_file_encrypts_at_rest_and_isolates_per_data_dir() {
+            let dir_a = tempdir().unwrap();
+            let dir_b = tempdir().unwrap();
+            let item_id = format!("test-dpapi-file-{}", Uuid::new_v4());
+            let secret_a = "kp_rt_isolated_dir_a_secret_0123456789abcdef";
+            let secret_b = "kp_rt_isolated_dir_b_secret_fedcba9876543210";
+
+            let cipher_a = dpapi_protect(&item_id, secret_a).unwrap();
+            let cipher_b = dpapi_protect(&item_id, secret_b).unwrap();
+            let path_a =
+                WinCredDpapiKeyring::write_fallback_cipher(dir_a.path(), &item_id, &cipher_a)
+                    .unwrap();
+            let path_b =
+                WinCredDpapiKeyring::write_fallback_cipher(dir_b.path(), &item_id, &cipher_b)
+                    .unwrap();
+
+            assert!(path_a.is_file());
+            assert!(path_b.is_file());
+            assert_ne!(path_a.file_name(), path_b.file_name());
+
+            // Ciphertext on disk must NEVER contain plaintext secret bytes.
+            let raw_a = fs::read(&path_a).unwrap();
+            assert!(!raw_a
+                .windows(secret_a.len())
+                .any(|w| w == secret_a.as_bytes()));
+
+            // Public retrieve() falls back cleanly when CredMan has no entry for this item_id.
+            let kr_a = WinCredDpapiKeyring::with_fallback_dir(dir_a.path());
+            let kr_b = WinCredDpapiKeyring::with_fallback_dir(dir_b.path());
+            assert_eq!(kr_a.retrieve(&item_id).unwrap().as_str(), secret_a);
+            assert_eq!(kr_b.retrieve(&item_id).unwrap().as_str(), secret_b);
+
+            // Removing from dir_a shreds path_a without affecting dir_b.
+            kr_a.remove(&item_id).unwrap();
+            assert!(!path_a.exists());
+            assert!(kr_a.retrieve(&item_id).is_err());
+            assert_eq!(kr_b.retrieve(&item_id).unwrap().as_str(), secret_b);
+
+            kr_b.remove(&item_id).unwrap();
+            assert!(!path_b.exists());
         }
     }
 }

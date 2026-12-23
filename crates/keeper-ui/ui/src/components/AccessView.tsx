@@ -13,16 +13,22 @@ import type {
   TrustedUiInteraction,
   VaultSummary,
 } from "../types";
+import { formatPromptCountdown, humanizeOrigin } from "../utils/ownerPrompt";
 import { renderAutonomousBadge, renderSecurityAlertBadge } from "./ActivityView";
 import {
   AlertIcon,
   ChevronDownIcon,
+  ChevronLeftIcon,
   ChevronRightIcon,
+  ClockIcon,
   CloseIcon,
+  LockIcon,
   SearchIcon,
+  ShieldCheckIcon,
   ShieldIcon,
   TrashIcon,
 } from "./Icons";
+import { RemoteSourceBanner } from "./OwnerPromptModal";
 import { PairedConsumersPanel } from "./PairedConsumersPanel";
 import { formatTableTime } from "./VaultsView";
 
@@ -103,7 +109,7 @@ export function renderTierBadge(tierGroup: string, tierLabel: string): React.Rea
   if (tierGroup === "tier1") {
     return (
       <span className="keeper-badge success">
-        <ShieldIcon size={13} />
+        <ShieldIcon size={12} />
         Tier 1 · Secret Hidden from Process
       </span>
     );
@@ -111,7 +117,7 @@ export function renderTierBadge(tierGroup: string, tierLabel: string): React.Rea
   if (tierGroup === "tier2") {
     return (
       <span className="keeper-badge warning">
-        <AlertIcon size={13} />
+        <AlertIcon size={12} />
         Tier 2 · Process Receives Raw Secret (Output Redacted)
       </span>
     );
@@ -122,32 +128,56 @@ export function renderTierBadge(tierGroup: string, tierLabel: string): React.Rea
   return <span className="keeper-badge failure">Tier 4 · {tierLabel}</span>;
 }
 
+function getProtectionSummary(card: NextPendingApprovalDto): string {
+  if (card.tier_group === "tier1") {
+    return card.tier.includes("ssh")
+      ? "Password hidden · Host key pinned"
+      : "Password hidden · Origin-locked";
+  }
+  if (card.tier_group === "tier2") {
+    return "Process receives secret · Output redacted";
+  }
+  return card.tier_label;
+}
+
 export interface NextApprovalCardProps {
   card: NextPendingApprovalDto;
   autoFocusDeny: boolean;
+  standalone?: boolean;
+  totalCount?: number;
+  activeIndex?: number;
+  onSelectIndex?: (index: number) => void;
+  onDismiss?: () => void;
   onDecide: (input: NextApprovalDecisionInput) => Promise<void>;
 }
 
-export const NextApprovalCard: React.FC<NextApprovalCardProps> = ({ card, autoFocusDeny, onDecide }) => {
+export const NextApprovalCard: React.FC<NextApprovalCardProps> = ({
+  card,
+  autoFocusDeny,
+  standalone = false,
+  totalCount = 1,
+  activeIndex = 0,
+  onSelectIndex,
+  onDismiss,
+  onDecide,
+}) => {
   const denyBtnRef = useRef<HTMLButtonElement | null>(null);
   const openedAtRef = useRef<number>(Date.now());
-  const pointerProofRef = useRef<{ isTrusted: boolean; pointerType: string; ts: number } | null>(null);
-  const [keyboardReady, setKeyboardReady] = useState(false);
+  const pointerProofRef = useRef<{ isTrusted: boolean; pointerType: string; ts: number } | null>(
+    null,
+  );
   const [submitting, setSubmitting] = useState(false);
   const [cardError, setCardError] = useState<string | null>(null);
   const [nowSecs, setNowSecs] = useState(() => Math.floor(Date.now() / 1000));
 
   useEffect(() => {
     openedAtRef.current = Date.now();
-    setKeyboardReady(false);
     setCardError(null);
     if (autoFocusDeny) {
       denyBtnRef.current?.focus();
     }
-    const settleTimer = window.setTimeout(() => setKeyboardReady(true), KEYBOARD_SETTLE_DELAY_MS);
     const tickTimer = window.setInterval(() => setNowSecs(Math.floor(Date.now() / 1000)), 1000);
     return () => {
-      window.clearTimeout(settleTimer);
       window.clearInterval(tickTimer);
     };
   }, [card.request_id, autoFocusDeny]);
@@ -170,7 +200,8 @@ export const NextApprovalCard: React.FC<NextApprovalCardProps> = ({ card, autoFo
     const recent = pointerProofRef.current;
     pointerProofRef.current = null;
     const pointerType =
-      directType || (recent && Date.now() - recent.ts < 800 && recent.isTrusted ? recent.pointerType : "");
+      directType ||
+      (recent && Date.now() - recent.ts < 800 && recent.isTrusted ? recent.pointerType : "");
 
     if (!native.isTrusted) {
       setCardError(
@@ -213,105 +244,175 @@ export const NextApprovalCard: React.FC<NextApprovalCardProps> = ({ card, autoFo
   };
 
   const remainingSecs = Math.max(0, card.expires_at_unix - nowSecs);
+  const isExpired = remainingSecs <= 0;
+  const countdownText = formatPromptCountdown(remainingSecs);
   const tierClass =
-    card.tier_group === "tier1" || card.tier_group === "tier2" || card.tier_group === "tier3" || card.tier_group === "tier4"
+    card.tier_group === "tier1" ||
+    card.tier_group === "tier2" ||
+    card.tier_group === "tier3" ||
+    card.tier_group === "tier4"
       ? card.tier_group
       : "tier1";
 
-  return (
-    <div className={`keeper-tier-card ${tierClass}`} role="region" aria-label={`Approval request for ${card.entry_title}`}>
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
-        {renderTierBadge(card.tier_group, card.tier_label)}
-        <span className="keeper-muted" style={{ fontSize: 12 }}>
-          Expires in {remainingSecs}s
+  const humanizedOrigins = card.origins.map(humanizeOrigin);
+  const destinationDisplay =
+    humanizedOrigins.length > 0
+      ? humanizedOrigins.map((o) => o.displayText).join(", ")
+      : card.executable_name ?? "Local execution";
+
+  const callerLabel = card.remote_source?.reported_agent || card.consumer_id || "MCP Agent";
+  const hideAlwaysAllow = Boolean(card.remote_return_mode && !card.can_always_allow);
+
+  const bodyContent = (
+    <>
+      {card.remote_source && <RemoteSourceBanner source={card.remote_source} />}
+
+      <div className="keeper-reason-box">{card.summary}</div>
+
+      <div className="keeper-meta-strip">
+        {humanizedOrigins.map((origin) => (
+          <span
+            key={origin.raw}
+            className="keeper-origin-chip keeper-trust-chip locked"
+            title={origin.raw}
+          >
+            <LockIcon size={12} />
+            <span>
+              {origin.schemePrefix && (
+                <span className="keeper-origin-subtle">{origin.schemePrefix}</span>
+              )}
+              {origin.subdomainPrefix && (
+                <span className="keeper-origin-subtle">{origin.subdomainPrefix}</span>
+              )}
+              <strong className="keeper-origin-domain">{origin.registrableDomain}</strong>
+              {origin.portSuffix && (
+                <span className="keeper-origin-subtle">{origin.portSuffix}</span>
+              )}
+            </span>
+          </span>
+        ))}
+
+        {card.tier_group === "tier2" && (
+          <span className="keeper-caution-badge">
+            <AlertIcon size={11} />
+            Extra caution
+          </span>
+        )}
+
+        <span
+          className={`keeper-trust-chip${
+            isExpired ? " expired" : remainingSecs <= 30 ? " expiring" : ""
+          }`}
+        >
+          <ClockIcon size={12} />
+          <span>{isExpired ? "Expired" : `Respond within ${countdownText}`}</span>
         </span>
       </div>
 
-      <div>
-        <div style={{ fontSize: 16, fontWeight: 800 }}>{card.entry_title}</div>
-        <div style={{ fontSize: 13, marginTop: 2 }}>{card.summary}</div>
-      </div>
-
-      <div className="keeper-facts-grid">
-        <span className="keeper-facts-label">Secret</span>
-        <span>{card.entry_title}</span>
-        {card.origins.length > 0 && (
-          <>
-            <span className="keeper-facts-label">Target Origin</span>
-            <span style={{ wordBreak: "break-word" }}>{card.origins.join(", ")}</span>
-          </>
-        )}
-        {card.executable_name && (
-          <>
-            <span className="keeper-facts-label">Tool / Executable</span>
-            <code>{card.executable_name}</code>
-          </>
-        )}
-        {card.consumer_id && (
-          <>
-            <span className="keeper-facts-label">Consumer</span>
-            <code>{card.consumer_id}</code>
-          </>
-        )}
-      </div>
-
-      <div className="keeper-rule-preview">
-        <strong style={{ fontSize: 11.5, textTransform: "uppercase", letterSpacing: "0.03em" }}>
-          Rule preview if saved:
-        </strong>{" "}
-        <span>{card.rule_preview}</span>
+      <div className="keeper-summary-list">
+        <div className="keeper-summary-row">
+          <span className="keeper-summary-k">Account</span>
+          <span className="keeper-summary-v">{card.entry_title}</span>
+        </div>
+        <div className="keeper-summary-row">
+          <span className="keeper-summary-k">Destination</span>
+          <span className="keeper-summary-v">{destinationDisplay}</span>
+        </div>
+        <div className="keeper-summary-row">
+          <span className="keeper-summary-k">Protection</span>
+          <span className="keeper-summary-v accent">{getProtectionSummary(card)}</span>
+        </div>
       </div>
 
       {!card.can_always_allow && card.always_allow_blocked_reason && (
-        <div className="keeper-muted" style={{ fontSize: 12 }}>
+        <div className="keeper-muted" style={{ fontSize: 11.5 }}>
           {card.always_allow_blocked_reason}
         </div>
       )}
 
       {cardError && (
-        <div className="keeper-notice" style={{ borderColor: "var(--keeper-failure-border)" }}>
-          {cardError}
+        <div className="keeper-owner-error" role="alert">
+          <AlertIcon size={14} />
+          <span>{cardError}</span>
         </div>
       )}
 
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-        <span className="keeper-muted" style={{ fontSize: 11.5 }}>
-          {keyboardReady
-            ? "Default focus: Deny · Keyboard Enter/Space ready"
-            : "Default focus: Deny · Keyboard unlocks after 750ms…"}
-        </span>
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-          <button
-            ref={denyBtnRef}
-            type="button"
-            className="keeper-btn keeper-btn-danger"
-            disabled={submitting}
-            onPointerUp={recordPointer}
-            onClick={(e) => void handleAction(e, "deny")}
-          >
-            Deny
-          </button>
-          <button
-            type="button"
-            className="keeper-btn"
-            disabled={submitting}
-            onPointerUp={recordPointer}
-            onClick={(e) => void handleAction(e, "allow_once")}
-          >
-            Allow Once
-          </button>
+      <details className="keeper-tech-disclosure">
+        <summary>
+          <span>Technical details</span>
+          <ChevronDownIcon size={13} />
+        </summary>
+        <div className="keeper-tech-body">
+          <span className="keeper-tech-k">Transport</span>
+          <span className="keeper-tech-v">{card.tier_label}</span>
+          {card.origins.length > 0 && (
+            <>
+              <span className="keeper-tech-k">Origin pin</span>
+              <span className="keeper-tech-v">{card.origins.join(", ")}</span>
+            </>
+          )}
+          {card.executable_name && (
+            <>
+              <span className="keeper-tech-k">Executable</span>
+              <span className="keeper-tech-v">{card.executable_name}</span>
+            </>
+          )}
+          {card.consumer_id && (
+            <>
+              <span className="keeper-tech-k">Consumer</span>
+              <span className="keeper-tech-v">{card.consumer_id}</span>
+            </>
+          )}
+          <span className="keeper-tech-k">Rule preview</span>
+          <span className="keeper-tech-v">{card.rule_preview}</span>
+        </div>
+      </details>
+    </>
+  );
+
+  const footerContent = (
+    <>
+      <button
+        ref={denyBtnRef}
+        type="button"
+        className="keeper-btn keeper-btn-deny"
+        disabled={submitting}
+        onPointerUp={recordPointer}
+        onClick={(e) => void handleAction(e, "deny")}
+      >
+        Deny
+      </button>
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          gap: 8,
+          flexWrap: "wrap",
+          justifyContent: "flex-end",
+        }}
+      >
+        <button
+          type="button"
+          className="keeper-btn"
+          disabled={submitting}
+          onPointerUp={recordPointer}
+          onClick={(e) => void handleAction(e, "allow_session")}
+        >
+          Allow Session
+        </button>
+        <button
+          type="button"
+          className="keeper-btn keeper-btn-primary"
+          disabled={submitting}
+          onPointerUp={recordPointer}
+          onClick={(e) => void handleAction(e, "allow_once")}
+        >
+          Allow Once
+        </button>
+        {!hideAlwaysAllow && (
           <button
             type="button"
             className="keeper-btn keeper-btn-accent"
-            disabled={submitting}
-            onPointerUp={recordPointer}
-            onClick={(e) => void handleAction(e, "allow_session")}
-          >
-            Allow Session
-          </button>
-          <button
-            type="button"
-            className="keeper-btn keeper-btn-primary"
             disabled={submitting || !card.can_always_allow}
             title={card.always_allow_blocked_reason ?? card.rule_preview}
             onPointerUp={recordPointer}
@@ -319,7 +420,120 @@ export const NextApprovalCard: React.FC<NextApprovalCardProps> = ({ card, autoFo
           >
             Always Allow Rule
           </button>
+        )}
+      </div>
+    </>
+  );
+
+  if (standalone) {
+    return (
+      <div
+        className="keeper-modal keeper-owner-modal keeper-owner-modal-standalone"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Agent Approval Request"
+      >
+        <div className="keeper-modal-head">
+          <div className="keeper-modal-head-left">
+            <div className="keeper-modal-icon-badge">
+              <ShieldCheckIcon size={19} />
+            </div>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div className="keeper-modal-kicker">
+                <span>Approve Access</span>
+                <span className="keeper-modal-caller">
+                  · Requested by <span>{callerLabel}</span>
+                </span>
+              </div>
+              <h2 className="keeper-modal-title">{card.entry_title}</h2>
+            </div>
+          </div>
+
+          <div className="keeper-owner-header-right">
+            {totalCount > 1 && onSelectIndex && (
+              <div className="keeper-owner-pager" aria-label="Pending approvals">
+                <button
+                  type="button"
+                  className="keeper-owner-pager-btn"
+                  aria-label="Previous approval"
+                  onClick={() => onSelectIndex((activeIndex - 1 + totalCount) % totalCount)}
+                >
+                  <ChevronLeftIcon size={13} />
+                </button>
+                <span className="keeper-owner-pager-count">
+                  {activeIndex + 1} of {totalCount}
+                </span>
+                <button
+                  type="button"
+                  className="keeper-owner-pager-btn"
+                  aria-label="Next approval"
+                  onClick={() => onSelectIndex((activeIndex + 1) % totalCount)}
+                >
+                  <ChevronRightIcon size={13} />
+                </button>
+              </div>
+            )}
+            {onDismiss && (
+              <button
+                type="button"
+                className="keeper-btn keeper-btn-quiet keeper-btn-icon"
+                aria-label="Close approval popup"
+                onClick={onDismiss}
+              >
+                <CloseIcon size={15} />
+              </button>
+            )}
+          </div>
         </div>
+
+        <div
+          className="keeper-modal-body keeper-owner-body"
+          role="region"
+          aria-label={`Approval request for ${card.entry_title}`}
+        >
+          {bodyContent}
+        </div>
+
+        <div className="keeper-modal-footer keeper-owner-footer">{footerContent}</div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className={`keeper-tier-card ${tierClass}`}
+      role="region"
+      aria-label={`Approval request for ${card.entry_title}`}
+    >
+      <div className="keeper-modal-head-left">
+        <div className="keeper-modal-icon-badge">
+          <ShieldCheckIcon size={19} />
+        </div>
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div className="keeper-modal-kicker">
+            <span>Approve Access</span>
+            <span className="keeper-modal-caller">
+              · Requested by <span>{callerLabel}</span>
+            </span>
+          </div>
+          <div className="keeper-modal-title">{card.entry_title}</div>
+        </div>
+      </div>
+
+      {bodyContent}
+
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+          flexWrap: "wrap",
+          paddingTop: 6,
+          borderTop: "1px solid var(--line)",
+        }}
+      >
+        {footerContent}
       </div>
     </div>
   );
@@ -387,14 +601,14 @@ export const AccessView: React.FC<AccessViewProps> = ({
   }, [securityAlerts, recentActivity]);
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 16, flex: 1, minHeight: 0 }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: 14, flex: 1, minHeight: 0 }}>
       {agentPaused && (
         <div className="keeper-review-notice">
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <AlertIcon size={18} />
+            <AlertIcon size={17} />
             <div>
               <strong>Agent access is paused</strong>
-              <div className="keeper-muted" style={{ fontSize: 12.5 }}>
+              <div className="keeper-muted" style={{ fontSize: 12 }}>
                 Discovery and credential requests are blocked until you resume agent access.
               </div>
             </div>
@@ -402,7 +616,7 @@ export const AccessView: React.FC<AccessViewProps> = ({
           <button
             type="button"
             tabIndex={-1}
-            className="keeper-btn keeper-btn-primary"
+            className="keeper-btn keeper-btn-primary keeper-btn-sm"
             onKeyDown={(e) => {
               if (e.key === "Enter" || e.key === " ") e.preventDefault();
             }}
@@ -416,7 +630,7 @@ export const AccessView: React.FC<AccessViewProps> = ({
       <div className="keeper-section-header">
         <div className="keeper-section-heading">
           <div className="keeper-section-icon">
-            <ShieldIcon size={20} />
+            <ShieldIcon size={18} />
           </div>
           <div>
             <div className="keeper-breadcrumb">Approvals, Rules &amp; Alerts</div>
@@ -439,7 +653,7 @@ export const AccessView: React.FC<AccessViewProps> = ({
           {pendingReviews.length > 0 && (
             <button
               type="button"
-              className="keeper-btn keeper-btn-primary"
+              className="keeper-btn keeper-btn-primary keeper-btn-sm"
               onClick={() => {
                 if (pendingReviews[0]) void onOpenReview(pendingReviews[0].request_id);
               }}
@@ -494,12 +708,11 @@ export const AccessView: React.FC<AccessViewProps> = ({
       </div>
 
       {actionError && (
-        <div className="keeper-notice" style={{ borderColor: "var(--keeper-failure-border)" }}>
+        <div className="keeper-notice" style={{ borderColor: "var(--danger-border)" }}>
           <span>{actionError}</span>
           <button
             type="button"
-            className="keeper-btn keeper-btn-quiet"
-            style={{ minHeight: 22, padding: "2px 8px" }}
+            className="keeper-btn keeper-btn-quiet keeper-btn-sm"
             onClick={() => setActionError(null)}
           >
             Dismiss
@@ -538,7 +751,7 @@ export const AccessView: React.FC<AccessViewProps> = ({
                   <button
                     key={item.request_id}
                     type="button"
-                    className="keeper-btn keeper-btn-accent"
+                    className="keeper-btn keeper-btn-accent keeper-btn-sm"
                     onClick={() => void onOpenReview(item.request_id)}
                   >
                     Review {item.identity}…
@@ -550,10 +763,10 @@ export const AccessView: React.FC<AccessViewProps> = ({
 
           {nextPendingApprovals.length === 0 && pendingReviews.length === 0 && (
             <div className="keeper-event-section" style={{ alignItems: "center", padding: "22px 16px" }}>
-              <ShieldIcon size={24} />
+              <ShieldIcon size={22} />
               <strong>No pending approvals</strong>
-              <span className="keeper-muted" style={{ fontSize: 12.5 }}>
-                New agent requests appear here as Trust-Tier Decision Cards.
+              <span className="keeper-muted" style={{ fontSize: 12 }}>
+                New agent requests appear here for your approval.
               </span>
             </div>
           )}
@@ -567,7 +780,7 @@ export const AccessView: React.FC<AccessViewProps> = ({
             </div>
             {grants.length === 0 ? (
               <div className="keeper-empty">
-                <ShieldIcon size={26} />
+                <ShieldIcon size={24} />
                 <div>{searchQuery.trim() ? "No tokens match this search" : "No scoped access tokens"}</div>
               </div>
             ) : (
@@ -593,7 +806,13 @@ export const AccessView: React.FC<AccessViewProps> = ({
                       const expanded = expandedIds.has(grant.id);
                       return (
                         <React.Fragment key={grant.id}>
-                          <tr onClick={() => (grant.pending_review_id ? void onOpenReview(grant.pending_review_id) : setDetailGrant(grant))}>
+                          <tr
+                            onClick={() =>
+                              grant.pending_review_id
+                                ? void onOpenReview(grant.pending_review_id)
+                                : setDetailGrant(grant)
+                            }
+                          >
                             <td className="keeper-muted">
                               <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
                                 {hasScopes && (
@@ -607,7 +826,11 @@ export const AccessView: React.FC<AccessViewProps> = ({
                                       toggleExpand(grant.id);
                                     }}
                                   >
-                                    {expanded ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
+                                    {expanded ? (
+                                      <ChevronDownIcon size={13} />
+                                    ) : (
+                                      <ChevronRightIcon size={13} />
+                                    )}
                                   </button>
                                 )}
                                 {formatTableTime(grant.requested_at)}
@@ -615,12 +838,16 @@ export const AccessView: React.FC<AccessViewProps> = ({
                             </td>
                             <td className="keeper-muted">{formatTableTime(grant.last_used_at)}</td>
                             <td style={{ fontWeight: 650 }}>{grant.identity} (reported)</td>
-                            <td className="keeper-muted">{grant.model ? `${grant.model} (reported)` : "—"}</td>
+                            <td className="keeper-muted">
+                              {grant.model ? `${grant.model} (reported)` : "—"}
+                            </td>
                             <td className="keeper-muted">{grant.project} (reported)</td>
-                            <td className="keeper-muted">{grant.chat ? `${grant.chat} (reported)` : "—"}</td>
+                            <td className="keeper-muted">
+                              {grant.chat ? `${grant.chat} (reported)` : "—"}
+                            </td>
                             <td
                               style={{
-                                color: grant.expiring_soon ? "var(--keeper-warning)" : "var(--keeper-muted)",
+                                color: grant.expiring_soon ? "var(--caution-ink)" : "var(--ink-muted)",
                                 fontWeight: grant.expiring_soon ? 700 : 500,
                               }}
                             >
@@ -652,8 +879,7 @@ export const AccessView: React.FC<AccessViewProps> = ({
                                 {grant.pending_review_id ? (
                                   <button
                                     type="button"
-                                    className="keeper-btn keeper-btn-primary"
-                                    style={{ minHeight: 26, padding: "2px 9px", fontSize: 12 }}
+                                    className="keeper-btn keeper-btn-primary keeper-btn-sm"
                                     onClick={() => void onOpenReview(grant.pending_review_id!)}
                                   >
                                     Review…
@@ -663,8 +889,7 @@ export const AccessView: React.FC<AccessViewProps> = ({
                                     {grant.credential_changed && (
                                       <button
                                         type="button"
-                                        className="keeper-btn keeper-btn-accent"
-                                        style={{ minHeight: 26, padding: "2px 8px", fontSize: 12 }}
+                                        className="keeper-btn keeper-btn-accent keeper-btn-sm"
                                         onClick={() => void onReapproveCredentials(grant.id)}
                                       >
                                         Re-approve
@@ -672,8 +897,7 @@ export const AccessView: React.FC<AccessViewProps> = ({
                                     )}
                                     <button
                                       type="button"
-                                      className="keeper-btn"
-                                      style={{ minHeight: 26, padding: "2px 8px", fontSize: 12 }}
+                                      className="keeper-btn keeper-btn-sm"
                                       onClick={() =>
                                         void onSetGrantStatus(
                                           grant.id,
@@ -685,8 +909,7 @@ export const AccessView: React.FC<AccessViewProps> = ({
                                     </button>
                                     <button
                                       type="button"
-                                      className="keeper-btn keeper-btn-danger"
-                                      style={{ minHeight: 26, padding: "2px 8px", fontSize: 12 }}
+                                      className="keeper-btn keeper-btn-danger keeper-btn-sm"
                                       aria-label={`Remove token ${grant.identity}`}
                                       onClick={() => setConfirmRemoveId(grant.id)}
                                     >
@@ -699,12 +922,21 @@ export const AccessView: React.FC<AccessViewProps> = ({
                           </tr>
                           {expanded &&
                             grant.scopes.map((scope) => (
-                              <tr key={scope.id} className="keeper-scope-row" onClick={() => setDetailGrant(grant)}>
+                              <tr
+                                key={scope.id}
+                                className="keeper-scope-row"
+                                onClick={() => setDetailGrant(grant)}
+                              >
                                 <td colSpan={4} style={{ paddingLeft: 36 }}>
                                   {scope.resource_path.map((segment, idx) => (
                                     <React.Fragment key={`${scope.id}-${idx}`}>
                                       {idx > 0 && <span className="keeper-scope-sep">&gt;</span>}
-                                      <span style={{ fontWeight: idx === scope.resource_path.length - 1 ? 650 : 500 }}>
+                                      <span
+                                        style={{
+                                          fontWeight:
+                                            idx === scope.resource_path.length - 1 ? 650 : 500,
+                                        }}
+                                      >
                                         {segment}
                                       </span>
                                     </React.Fragment>
@@ -736,10 +968,10 @@ export const AccessView: React.FC<AccessViewProps> = ({
         <div className="keeper-card">
           {savedRules.length === 0 ? (
             <div className="keeper-empty">
-              <ShieldIcon size={30} />
+              <ShieldIcon size={28} />
               <div>No saved rules yet</div>
               <div className="keeper-muted" style={{ fontSize: 12.5 }}>
-                Choosing &ldquo;Always Allow Rule&rdquo; on a Decision Card adds a scoped plain-English rule here.
+                Choosing &ldquo;Always Allow Rule&rdquo; on an approval request saves a scoped rule here.
               </div>
             </div>
           ) : (
@@ -777,8 +1009,7 @@ export const AccessView: React.FC<AccessViewProps> = ({
                           {onSetSavedRuleEnabled && (
                             <button
                               type="button"
-                              className="keeper-btn"
-                              style={{ minHeight: 26, padding: "2px 9px", fontSize: 12 }}
+                              className="keeper-btn keeper-btn-sm"
                               disabled={ruleBusyId === rule.id}
                               onClick={async () => {
                                 setRuleBusyId(rule.id);
@@ -798,8 +1029,7 @@ export const AccessView: React.FC<AccessViewProps> = ({
                           {onRevokeSavedRule && (
                             <button
                               type="button"
-                              className="keeper-btn keeper-btn-danger"
-                              style={{ minHeight: 26, padding: "2px 9px", fontSize: 12 }}
+                              className="keeper-btn keeper-btn-danger keeper-btn-sm"
                               disabled={ruleBusyId === rule.id}
                               onClick={async () => {
                                 setRuleBusyId(rule.id);
@@ -828,20 +1058,23 @@ export const AccessView: React.FC<AccessViewProps> = ({
       )}
 
       {subTab === "consumers" && (
-        <div style={{ display: "flex", flexDirection: "column", gap: 14, flex: 1, minHeight: 0, overflowY: "auto" }}>
-          <PairedConsumersPanel
-            consumers={consumers}
-            vaults={vaults}
-            onPairConsumer={
-              onPairConsumer ??
-              (() => Promise.reject(new Error("Consumer pairing handler is unavailable.")))
-            }
-            onRevokeConsumer={
-              onRevokeConsumer ??
-              (() => Promise.reject(new Error("Consumer revocation handler is unavailable.")))
-            }
-            onPickExeFile={onPickExeFile}
-          />
+        <div style={{ overflowY: "auto", flex: 1, minHeight: 0 }}>
+          {onPairConsumer && onRevokeConsumer ? (
+            <PairedConsumersPanel
+              consumers={consumers}
+              vaults={vaults}
+              onPairConsumer={onPairConsumer}
+              onRevokeConsumer={onRevokeConsumer}
+              onPickExeFile={onPickExeFile}
+            />
+          ) : (
+            <div className="keeper-card">
+              <div className="keeper-empty">
+                <ShieldIcon size={28} />
+                <div>Paired consumer management is available in desktop mode.</div>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -849,8 +1082,8 @@ export const AccessView: React.FC<AccessViewProps> = ({
         <div className="keeper-card">
           {combinedTimeline.length === 0 ? (
             <div className="keeper-empty">
-              <ShieldIcon size={30} />
-              <div>No recent activity or security alerts</div>
+              <ShieldIcon size={28} />
+              <div>No activity or security alerts recorded yet</div>
             </div>
           ) : (
             <div className="keeper-table-scroll">
@@ -858,10 +1091,10 @@ export const AccessView: React.FC<AccessViewProps> = ({
                 <thead>
                   <tr>
                     <th>Time</th>
-                    <th>Event / Alert</th>
-                    <th>Secret</th>
-                    <th>Destination / Tool</th>
-                    <th>Detail</th>
+                    <th>Event</th>
+                    <th>Identity</th>
+                    <th>Key</th>
+                    <th>Destination</th>
                     <th>Outcome</th>
                   </tr>
                 </thead>
@@ -871,20 +1104,21 @@ export const AccessView: React.FC<AccessViewProps> = ({
                       <td className="keeper-muted">
                         {formatTableTime(row.completed_at ?? row.decided_at ?? row.requested_at)}
                       </td>
-                      <td style={{ fontWeight: 600 }}>
-                        <span style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <td>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                           {renderSecurityAlertBadge(row)}
                           {renderAutonomousBadge(row)}
-                          <span>{row.action}</span>
-                        </span>
+                          <span style={{ fontWeight: 600 }}>{row.action}</span>
+                        </div>
+                        {row.detail && (
+                          <div className="keeper-muted" style={{ fontSize: 12, marginTop: 2 }}>
+                            {row.detail}
+                          </div>
+                        )}
                       </td>
+                      <td className="keeper-muted">{row.identity ?? "—"}</td>
                       <td className="keeper-muted">{row.entry_title ?? "—"}</td>
-                      <td className="keeper-muted" style={{ wordBreak: "break-word" }}>
-                        {row.destination ?? "—"}
-                      </td>
-                      <td className="keeper-muted" style={{ maxWidth: 320 }}>
-                        {row.detail ?? row.note ?? "—"}
-                      </td>
+                      <td className="keeper-muted">{row.destination ?? "—"}</td>
                       <td>
                         <span className={`keeper-badge ${row.outcome_tone}`}>{row.outcome}</span>
                       </td>
@@ -899,12 +1133,12 @@ export const AccessView: React.FC<AccessViewProps> = ({
 
       {detailGrant && (
         <div className="keeper-modal-backdrop" onClick={() => setDetailGrant(null)}>
-          <div className="keeper-modal" onClick={(e) => e.stopPropagation()}>
+          <div className="keeper-modal" style={{ width: 640 }} onClick={(e) => e.stopPropagation()}>
             <div className="keeper-modal-header">
-              <strong>Access Token · {resolveGrantDisplayStatus(detailGrant)}</strong>
+              <strong>Access Token Details</strong>
               <button
                 type="button"
-                className="keeper-btn keeper-btn-quiet"
+                className="keeper-btn keeper-btn-quiet keeper-btn-icon"
                 onClick={() => setDetailGrant(null)}
               >
                 <CloseIcon size={15} />
@@ -917,59 +1151,22 @@ export const AccessView: React.FC<AccessViewProps> = ({
                   <span>{detailGrant.identity} (reported)</span>
                   <span className="keeper-facts-label">Project</span>
                   <span>{detailGrant.project} (reported)</span>
-                  <span className="keeper-facts-label">Model</span>
-                  <span>{detailGrant.model ? `${detailGrant.model} (reported)` : "—"}</span>
-                  <span className="keeper-facts-label">Chat</span>
-                  <span>{detailGrant.chat ? `${detailGrant.chat} (reported)` : "—"}</span>
-                  <span className="keeper-facts-label">Requested</span>
-                  <span>{formatTableTime(detailGrant.requested_at)}</span>
-                  <span className="keeper-facts-label">Last Used</span>
-                  <span>{detailGrant.last_used_at ? formatTableTime(detailGrant.last_used_at) : "Never"}</span>
+                  <span className="keeper-facts-label">Status</span>
+                  <span>{resolveGrantDisplayStatus(detailGrant)}</span>
                   <span className="keeper-facts-label">Life Span</span>
                   <span>{detailGrant.lifespan_label}</span>
                 </div>
               </div>
-              <div className="keeper-event-section">
-                <strong>Approved Entries</strong>
-                {detailGrant.scopes.length === 0 ? (
-                  <span className="keeper-muted">No approved entries or groups.</span>
-                ) : (
-                  detailGrant.scopes.map((s) => (
-                    <div key={s.id} style={{ padding: "6px 0", borderTop: "1px solid var(--keeper-line)" }}>
-                      <div style={{ fontWeight: 650 }}>{s.resource_path.join(" › ")}</div>
-                      <div className="keeper-muted" style={{ fontSize: 12.5 }}>
-                        {s.permissions.join(", ")}
-                        {s.origins.length > 0 ? ` · Approved Destinations: ${s.origins.join("; ")}` : ""}
-                      </div>
-                    </div>
-                  ))
-                )}
-              </div>
+              {detailGrant.scopes.map((scope) => (
+                <div key={scope.id} className="keeper-event-section">
+                  <strong>{scope.resource_path.join(" / ")}</strong>
+                  <div className="keeper-muted" style={{ fontSize: 12 }}>
+                    {scope.permissions.join(", ")}
+                  </div>
+                </div>
+              ))}
             </div>
             <div className="keeper-modal-footer">
-              {detailGrant.can_extend && (
-                <button
-                  type="button"
-                  className="keeper-btn"
-                  onClick={async () => {
-                    const updated = await onExtendGrant(detailGrant.id);
-                    setDetailGrant(updated);
-                  }}
-                >
-                  Extend
-                </button>
-              )}
-              <button
-                type="button"
-                className="keeper-btn keeper-btn-danger"
-                onClick={() => {
-                  const id = detailGrant.id;
-                  setDetailGrant(null);
-                  setConfirmRemoveId(id);
-                }}
-              >
-                Remove Token…
-              </button>
               <button type="button" className="keeper-btn" onClick={() => setDetailGrant(null)}>
                 Close
               </button>
@@ -980,12 +1177,26 @@ export const AccessView: React.FC<AccessViewProps> = ({
 
       {confirmRemoveId && (
         <div className="keeper-modal-backdrop" onClick={() => setConfirmRemoveId(null)}>
-          <div className="keeper-modal" style={{ width: 420 }} onClick={(e) => e.stopPropagation()}>
+          <div
+            className="keeper-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Remove Access Token"
+            style={{ width: 420 }}
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="keeper-modal-header">
-              <strong>Remove this token?</strong>
+              <strong>Remove Access Token?</strong>
+              <button
+                type="button"
+                className="keeper-btn keeper-btn-quiet keeper-btn-icon"
+                onClick={() => setConfirmRemoveId(null)}
+              >
+                <CloseIcon size={15} />
+              </button>
             </div>
             <div className="keeper-modal-body">
-              <div>The agent runner will need a fresh access request and approval.</div>
+              <div>Revoking this token immediately ends its scoped agent access.</div>
             </div>
             <div className="keeper-modal-footer">
               <button type="button" className="keeper-btn" onClick={() => setConfirmRemoveId(null)}>
@@ -994,10 +1205,10 @@ export const AccessView: React.FC<AccessViewProps> = ({
               <button
                 type="button"
                 className="keeper-btn keeper-btn-danger"
-                onClick={async () => {
-                  const id = confirmRemoveId;
+                onClick={() => {
+                  const targetId = confirmRemoveId;
                   setConfirmRemoveId(null);
-                  await onSetGrantStatus(id, "removed");
+                  void onSetGrantStatus(targetId, "removed");
                 }}
               >
                 Remove Token

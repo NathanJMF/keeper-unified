@@ -191,7 +191,7 @@ export const EntryEditorModal: React.FC<EntryEditorModalProps> = ({
           <label style={{ display: "flex", flexDirection: "column", gap: 6 }}>
             <span className="keeper-muted">Folder</span>
             <select
-              className="keeper-input"
+              className="keeper-select"
               value={groupId}
               onChange={(e) => setGroupId(e.target.value)}
               aria-label="Folder"

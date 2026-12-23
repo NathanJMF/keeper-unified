@@ -5,6 +5,7 @@ pub mod json_guard;
 pub mod origin;
 pub mod protocol;
 pub mod redactor;
+pub mod remote;
 pub mod scrub;
 pub mod totp;
 pub mod uri;

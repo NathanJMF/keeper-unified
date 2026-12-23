@@ -17,23 +17,27 @@ use std::time::Duration;
 
 use keeper_core::sanitize_agent_display_text;
 use keeper_ui::{
-    is_allowed_navigation_url, parse_headless_daemon_args, run_headless_daemon,
-    spawn_session_lock_watcher, start_broker_server, start_consumer_server,
-    start_mcp_connect_bridge, AccessSettingsDto, ActivityFilter, ActivityRow, AgentStatusDto,
+    attach_parent_console, is_allowed_navigation_url, is_remote_cli_subcommand,
+    parse_headless_daemon_args, run_headless_daemon, run_remote_cli, spawn_session_lock_watcher,
+    start_broker_server, start_consumer_server, start_mcp_connect_bridge, AccessSettingsDto,
+    ActivityFilter, ActivityRow, AddPairedRemoteUserInput, AgentStatusDto,
     ClientIntegrationInstallResult, ClipboardCopyReceipt, CreateEntryInput, CreateGroupInput,
-    EntryDetail, EntryRow, GrantRow, GrantStatus, GroupNode, HeadlessDaemonOptions,
-    LiveWorkspaceConfig, LiveWorkspaceService, MockWorkspaceService, MoveEntryOutcome,
-    MoveEntryToVaultInput, NextApprovalDecisionInput, NextApprovalDecisionOutcome,
-    NextPendingApprovalDto, OwnerPromptSubmission, OwnerPromptsListDto, PairConsumerResponseDto,
-    PairedConsumerDto, PendingReviewItem, ReviewDecisionInput, ReviewDecisionOutcome,
-    RunningBrokerServer, RunningMcpRunner, SavedRuleDto, SecretInput, SessionWatcherHandle,
-    SettingsUpdateDto, TrustedUiInteractionDto, UpdateApplyOutcome, UpdateCheckOutcome,
-    UpdateEntryInput, VaultSummary, WorkspaceInstanceLock, WorkspaceService,
+    CreatedRemotePairingDto, EntryDetail, EntryRow, GrantRow, GrantStatus, GroupNode,
+    HeadlessDaemonOptions, LiveWorkspaceConfig, LiveWorkspaceService, MockWorkspaceService,
+    MoveEntryOutcome, MoveEntryToVaultInput, NextApprovalDecisionInput,
+    NextApprovalDecisionOutcome, NextPendingApprovalDto, OwnerPromptSubmission,
+    OwnerPromptsListDto, PairConsumerResponseDto, PairedConsumerDto, PairedRemoteUserDto,
+    PendingReviewItem, RemoteOwnerPromptSubmission, RemoteReceiverStatusDto,
+    RemoteUserTestResultDto, ReviewDecisionInput, ReviewDecisionOutcome, RunningBrokerServer,
+    RunningMcpRunner, SavedRuleDto, SecretInput, SessionWatcherHandle, SettingsUpdateDto,
+    TrustedUiInteractionDto, UpdateApplyOutcome, UpdateCheckOutcome, UpdateEntryInput,
+    UpdateRemoteReceiverInput, VaultSummary, WorkspaceInstanceLock, WorkspaceService,
 };
 use keeper_vault::SecretText;
 use parking_lot::Mutex;
 use serde::Deserialize;
 use tauri::{
+    image::Image,
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::TrayIconBuilder,
     webview::NewWindowResponse,
@@ -41,6 +45,9 @@ use tauri::{
 };
 use tauri_plugin_notification::NotificationExt;
 use uuid::Uuid;
+
+const TRAY_ICON_DEFAULT_PNG: &[u8] = include_bytes!("../icons/tray.png");
+const TRAY_ICON_ALERT_PNG: &[u8] = include_bytes!("../icons/tray-alert.png");
 
 struct TrayMenuHandles {
     status_item: MenuItem<tauri::Wry>,
@@ -58,6 +65,7 @@ struct AppState {
     poller_stop: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     tray_handles: Mutex<Option<TrayMenuHandles>>,
     tray_available: AtomicBool,
+    tray_alert_active: AtomicBool,
     owner_prompt_count: AtomicUsize,
 }
 
@@ -78,6 +86,7 @@ impl AppState {
             poller_stop: Mutex::new(None),
             tray_handles: Mutex::new(None),
             tray_available: AtomicBool::new(false),
+            tray_alert_active: AtomicBool::new(false),
             owner_prompt_count: AtomicUsize::new(0),
         }
     }
@@ -86,18 +95,22 @@ impl AppState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DesktopCliAction {
     Version,
-    Headless(HeadlessDaemonOptions),
+    RemoteCli(Vec<String>),
+    Headless(Box<HeadlessDaemonOptions>),
     Gui,
 }
 
 fn parse_desktop_cli_action(args: &[String]) -> Result<DesktopCliAction, String> {
+    if is_remote_cli_subcommand(args) {
+        return Ok(DesktopCliAction::RemoteCli(args.to_vec()));
+    }
     if args.iter().any(|arg| arg == "--version" || arg == "-V") {
         return Ok(DesktopCliAction::Version);
     }
     if !args.iter().any(|arg| arg == "--headless") {
         return Ok(DesktopCliAction::Gui);
     }
-    parse_headless_daemon_args(args).map(DesktopCliAction::Headless)
+    parse_headless_daemon_args(args).map(|opts| DesktopCliAction::Headless(Box::new(opts)))
 }
 
 fn is_demo_mode_requested() -> bool {
@@ -191,6 +204,18 @@ fn sync_tray_from_status(app: &AppHandle, state: &AppState, status: &AgentStatus
     if let Some(tray) = app.tray_by_id("keeper-tray") {
         let tooltip = format_tray_tooltip(status, owner_prompt_count);
         let _ = tray.set_tooltip(Some(&tooltip));
+        let has_alert =
+            total_pending_count(status, owner_prompt_count) > 0 && !status.desktop_locked;
+        if state.tray_alert_active.swap(has_alert, Ordering::SeqCst) != has_alert {
+            let icon_bytes = if has_alert {
+                TRAY_ICON_ALERT_PNG
+            } else {
+                TRAY_ICON_DEFAULT_PNG
+            };
+            if let Ok(img) = Image::from_bytes(icon_bytes) {
+                let _ = tray.set_icon(Some(img));
+            }
+        }
     }
     let _ = app.emit("workspace:status", status);
 }
@@ -817,6 +842,31 @@ impl SubmitOwnerPromptArg {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct SubmitRemoteOwnerPromptArg {
+    #[serde(default)]
+    values: Option<BTreeMap<String, SecretText>>,
+    #[serde(default)]
+    secret: Option<SecretText>,
+}
+
+impl SubmitRemoteOwnerPromptArg {
+    fn into_submission(self) -> Result<RemoteOwnerPromptSubmission, String> {
+        match (self.values, self.secret) {
+            (Some(values), None) => Ok(RemoteOwnerPromptSubmission::VaultCredential { values }),
+            (None, Some(secret)) => Ok(RemoteOwnerPromptSubmission::EphemeralSecret { secret }),
+            (Some(_), Some(_)) => Err(
+                "invalid_request: Remote submission cannot include both values and secret."
+                    .to_owned(),
+            ),
+            (None, None) => {
+                Err("invalid_request: Expected either { values } or { secret }.".to_owned())
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DenyOwnerPromptArg {
     #[serde(default)]
     reason: Option<String>,
@@ -895,6 +945,155 @@ async fn submit_owner_prompt(
         .map_err(map_owner_prompt_err)?;
     sync_owner_prompt_queue_after_decision(&app, &state, None).await;
     Ok(())
+}
+
+#[tauri::command]
+async fn submit_remote_owner_prompt(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    prompt_id: String,
+    payload: SubmitRemoteOwnerPromptArg,
+) -> Result<(), String> {
+    let parsed_id = Uuid::parse_str(prompt_id.trim())
+        .map_err(|_| "invalid_request: Prompt ID must be a valid UUID.".to_owned())?;
+    let submission = payload.into_submission()?;
+    state
+        .service
+        .submit_remote_owner_prompt(parsed_id, submission)
+        .await
+        .map_err(map_owner_prompt_err)?;
+    sync_owner_prompt_queue_after_decision(&app, &state, None).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_remote_receiver_status(
+    state: State<'_, AppState>,
+) -> Result<RemoteReceiverStatusDto, String> {
+    state
+        .service
+        .get_remote_receiver_status()
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn update_remote_receiver(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: UpdateRemoteReceiverInput,
+) -> Result<RemoteReceiverStatusDto, String> {
+    let status = state
+        .service
+        .update_remote_receiver(input)
+        .await
+        .map_err(map_err)?;
+    let _ = app.emit("workspace:refresh", &());
+    Ok(status)
+}
+
+#[tauri::command]
+async fn create_remote_receiver_pairing(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    label: String,
+) -> Result<CreatedRemotePairingDto, String> {
+    let created = state
+        .service
+        .create_remote_receiver_pairing(&label)
+        .await
+        .map_err(map_err)?;
+    let _ = app.emit("workspace:refresh", &());
+    Ok(created)
+}
+
+#[tauri::command]
+async fn copy_pairing_uri_protected(
+    state: State<'_, AppState>,
+    uri: SecretInput,
+) -> Result<(), String> {
+    state
+        .service
+        .copy_pairing_uri_protected(uri)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn revoke_remote_receiver_pairing(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<RemoteReceiverStatusDto, String> {
+    let status = state
+        .service
+        .revoke_remote_receiver_pairing(&id)
+        .await
+        .map_err(map_err)?;
+    let _ = app.emit("workspace:refresh", &());
+    Ok(status)
+}
+
+#[tauri::command]
+async fn list_remote_users(state: State<'_, AppState>) -> Result<Vec<PairedRemoteUserDto>, String> {
+    state.service.list_remote_users().await.map_err(map_err)
+}
+
+#[tauri::command]
+async fn add_remote_user(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: AddPairedRemoteUserInput,
+) -> Result<PairedRemoteUserDto, String> {
+    let added = state
+        .service
+        .add_remote_user(input)
+        .await
+        .map_err(map_err)?;
+    let _ = app.emit("workspace:refresh", &());
+    Ok(added)
+}
+
+#[tauri::command]
+async fn remove_remote_user(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    alias: String,
+) -> Result<(), String> {
+    state
+        .service
+        .remove_remote_user(&alias)
+        .await
+        .map_err(map_err)?;
+    let _ = app.emit("workspace:refresh", &());
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_default_remote_user(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    alias: Option<String>,
+) -> Result<(), String> {
+    state
+        .service
+        .set_default_remote_user(alias.as_deref())
+        .await
+        .map_err(map_err)?;
+    let _ = app.emit("workspace:refresh", &());
+    Ok(())
+}
+
+#[tauri::command]
+async fn test_remote_user(
+    state: State<'_, AppState>,
+    alias: String,
+) -> Result<RemoteUserTestResultDto, String> {
+    state
+        .service
+        .test_remote_user(&alias)
+        .await
+        .map_err(map_err)
 }
 
 #[tauri::command]
@@ -1204,7 +1403,8 @@ fn prewarm_owner_prompt_window(app: &AppHandle) -> tauri::Result<()> {
         WebviewUrl::App("index.html?mode=owner-prompt".into()),
     )
     .title("Keeper Request")
-    .inner_size(580.0, 680.0)
+    .inner_size(480.0, 620.0)
+    .min_inner_size(420.0, 460.0)
     .resizable(true)
     .center()
     .always_on_top(true)
@@ -1302,7 +1502,9 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 show_main_window(tray.app_handle());
             }
         });
-    if let Some(icon) = app.default_window_icon().cloned() {
+    if let Ok(icon) = Image::from_bytes(TRAY_ICON_DEFAULT_PNG) {
+        tray_builder = tray_builder.icon(icon);
+    } else if let Some(icon) = app.default_window_icon().cloned() {
         tray_builder = tray_builder.icon(icon);
     }
     tray_builder.build(app)?;
@@ -1322,6 +1524,7 @@ async fn shutdown_backend(app: &AppHandle) {
         let _ = tokio::task::spawn_blocking(move || runner.shutdown()).await;
     }
     if let Some(live) = state.live_service.as_ref() {
+        live.stop_remote_receiver().await;
         live.shutdown_cleanup();
     }
     let _ = state.service.lock_all_vaults().await;
@@ -1680,10 +1883,30 @@ fn main() {
     let cli_args: Vec<String> = std::env::args().skip(1).collect();
     match parse_desktop_cli_action(&cli_args) {
         Ok(DesktopCliAction::Version) => {
+            attach_parent_console();
             println!("keeper {}", env!("CARGO_PKG_VERSION"));
             return;
         }
+        Ok(DesktopCliAction::RemoteCli(args)) => {
+            attach_parent_console();
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(err) => {
+                    eprintln!("keeper failed to initialize async runtime: {err}");
+                    std::process::exit(1);
+                }
+            };
+            if let Err(err) = rt.block_on(run_remote_cli(&args)) {
+                eprintln!("keeper error: {err}");
+                std::process::exit(1);
+            }
+            return;
+        }
         Ok(DesktopCliAction::Headless(options)) => {
+            attach_parent_console();
             let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
             let _ = tracing_subscriber::fmt()
@@ -1701,7 +1924,7 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            if let Err(err) = rt.block_on(run_headless_daemon(options)) {
+            if let Err(err) = rt.block_on(run_headless_daemon(*options)) {
                 eprintln!("keeper --headless error: {err}");
                 std::process::exit(1);
             }
@@ -1709,6 +1932,7 @@ fn main() {
         }
         Ok(DesktopCliAction::Gui) => {}
         Err(err) => {
+            attach_parent_console();
             eprintln!("keeper error: {err}");
             std::process::exit(2);
         }
@@ -1874,6 +2098,7 @@ fn main() {
                     live.start_startup_auto_unlock().await;
                     live.start_vault_reload_poller();
                     live.start_ephemeral_purge_sweeper();
+                    live.start_remote_receiver_if_enabled().await;
                     let _ = app_for_init.emit("workspace:refresh", &());
                 }
                 if let Ok(status) = state.service.get_status().await {
@@ -1926,9 +2151,20 @@ fn main() {
             decide_next_approval,
             list_pending_owner_prompts,
             submit_owner_prompt,
+            submit_remote_owner_prompt,
             deny_owner_prompt,
             generate_owner_password,
             close_owner_prompt_window,
+            get_remote_receiver_status,
+            update_remote_receiver,
+            create_remote_receiver_pairing,
+            copy_pairing_uri_protected,
+            revoke_remote_receiver_pairing,
+            list_remote_users,
+            add_remote_user,
+            remove_remote_user,
+            set_default_remote_user,
+            test_remote_user,
             list_saved_rules,
             set_saved_rule_enabled,
             revoke_saved_rule,
@@ -2310,7 +2546,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             parsed,
-            DesktopCliAction::Headless(HeadlessDaemonOptions {
+            DesktopCliAction::Headless(Box::new(HeadlessDaemonOptions {
                 data_dir: Some(PathBuf::from("/tmp/keeper-data")),
                 autonomous_only: true,
                 owner_plane_bind: "127.0.0.1:18430".to_owned(),
@@ -2319,7 +2555,7 @@ mod tests {
                     "keeper-alt.internal".to_owned(),
                 ],
                 ..HeadlessDaemonOptions::default()
-            })
+            }))
         );
 
         let disabled = parse_desktop_cli_action(&[
@@ -2330,11 +2566,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             disabled,
-            DesktopCliAction::Headless(HeadlessDaemonOptions {
+            DesktopCliAction::Headless(Box::new(HeadlessDaemonOptions {
                 data_dir: Some(PathBuf::from("/tmp/keeper-inline")),
                 owner_plane_disable: true,
                 ..HeadlessDaemonOptions::default()
-            })
+            }))
         );
 
         // E2E flags MUST be rejected without --e2e-mode.
@@ -2362,13 +2598,13 @@ mod tests {
         .unwrap();
         assert_eq!(
             e2e,
-            DesktopCliAction::Headless(HeadlessDaemonOptions {
+            DesktopCliAction::Headless(Box::new(HeadlessDaemonOptions {
                 e2e_mode: true,
                 e2e_broker_endpoint: Some("pipe://test-broker".to_owned()),
                 e2e_skip_mcp_runner: true,
                 owner_plane_passphrase_stdin: true,
                 ..HeadlessDaemonOptions::default()
-            })
+            }))
         );
 
         assert!(
@@ -2377,5 +2613,34 @@ mod tests {
         assert!(
             parse_desktop_cli_action(&["--headless".to_owned(), "--bogus".to_owned(),]).is_err()
         );
+
+        // Owner-plane remote-user / remote-receiver subcommands route to RemoteCli.
+        assert_eq!(
+            parse_desktop_cli_action(&["remote-user".to_owned(), "list".to_owned()]).unwrap(),
+            DesktopCliAction::RemoteCli(vec!["remote-user".to_owned(), "list".to_owned()])
+        );
+        assert_eq!(
+            parse_desktop_cli_action(&[
+                "--data-dir".to_owned(),
+                "/tmp/k".to_owned(),
+                "remote-receiver".to_owned(),
+                "status".to_owned(),
+            ])
+            .unwrap(),
+            DesktopCliAction::RemoteCli(vec![
+                "--data-dir".to_owned(),
+                "/tmp/k".to_owned(),
+                "remote-receiver".to_owned(),
+                "status".to_owned(),
+            ])
+        );
+    }
+
+    #[test]
+    fn embedded_tray_png_icons_decode_cleanly() {
+        let default_img = Image::from_bytes(TRAY_ICON_DEFAULT_PNG).expect("decode tray.png");
+        let alert_img = Image::from_bytes(TRAY_ICON_ALERT_PNG).expect("decode tray-alert.png");
+        assert!(default_img.width() > 0 && default_img.height() > 0);
+        assert!(alert_img.width() > 0 && alert_img.height() > 0);
     }
 }

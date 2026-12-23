@@ -188,8 +188,9 @@ describe("MoveEntryModal & VaultsView cross-vault transfer", () => {
       />,
     );
 
-    // Click row-level Move button without opening the drawer first.
-    fireEvent.click(screen.getByRole("button", { name: /Move GitHub PAT to another vault/i }));
+    // Click Move button in the inline detail pane for the auto-selected entry.
+    const moveBtn = await screen.findByRole("button", { name: /Move GitHub PAT to another vault/i });
+    fireEvent.click(moveBtn);
     expect(screen.getByRole("dialog", { name: /Move GitHub PAT to another vault/i })).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "Move Entry" }));

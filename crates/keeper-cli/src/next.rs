@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand, ValueEnum};
 use keeper_core::protocol::{encode_ndjson_frame, CLIENT_TIMEOUT, PROTOCOL_VERSION};
+use keeper_core::remote::validate_remote_alias;
 use keeper_core::uri::{
     validate_credential_field_name, validate_group_path, validate_prompt_origin, SecretUri,
     Tier1SecretUri, KP_EPH_URI_SCHEME,
@@ -185,6 +186,9 @@ pub struct RequestCredentialArgs {
     /// Optional pending owner prompt request UUID for caller-bound idempotent re-attach.
     #[arg(long = "request-id", value_name = "UUID")]
     pub request_id: Option<String>,
+    /// Optional paired remote user alias (e.g. `alice`) to ping over private LAN/Tailscale instead of prompting locally.
+    #[arg(long = "target-user", alias = "user", value_name = "ALIAS")]
+    pub target_user: Option<String>,
     /// Emit compact JSON output.
     #[arg(long)]
     pub json: bool,
@@ -234,6 +238,9 @@ pub struct PromptEphemeralArgs {
     /// Optional pending owner prompt request UUID for caller-bound idempotent re-attach.
     #[arg(long = "request-id", value_name = "UUID")]
     pub request_id: Option<String>,
+    /// Optional paired remote user alias (e.g. `alice`) to ping over private LAN/Tailscale instead of prompting locally.
+    #[arg(long = "target-user", alias = "user", value_name = "ALIAS")]
+    pub target_user: Option<String>,
     /// Emit compact JSON output.
     #[arg(long)]
     pub json: bool,
@@ -332,6 +339,23 @@ pub struct DoctorVaultStatus {
     pub startup_unlock_status: Option<String>,
 }
 
+/// Non-secret Remote Prompt Receiver summary reported by [`DoctorReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DoctorRemoteReceiverStatus {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing_count: Option<usize>,
+}
+
 /// Structured diagnostics report emitted by `keeper doctor`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoctorReport {
@@ -351,6 +375,12 @@ pub struct DoctorReport {
     pub unlocked_vault_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_retrying_count: Option<usize>,
+    #[serde(default)]
+    pub remote_users: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_target_user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_receiver: Option<DoctorRemoteReceiverStatus>,
     pub keyring_backend: String,
     pub session_lock_state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1003,6 +1033,117 @@ pub async fn run_ref(
     }
 }
 
+/// Formats a concise human-readable summary for `request-credential`.
+pub fn format_request_credential_output(resp: &Value) -> String {
+    let mut out = String::new();
+    let status = resp
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    out.push_str(&format!("Status: {status}\n"));
+    if let Some(routed_to) = resp
+        .get("routed_to")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push_str(&format!("Routed to: {routed_to}\n"));
+    }
+    if let Some(notice) = resp
+        .get("fallback_notice")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push_str(&format!("Fallback notice: {notice}\n"));
+    }
+    if let Some(request_id) = resp.get("request_id").and_then(Value::as_str) {
+        out.push_str(&format!("Request ID: {request_id}\n"));
+    }
+    if let Some(title) = resp.get("title").and_then(Value::as_str) {
+        out.push_str(&format!("Title: {title}\n"));
+    }
+    if let Some(group_path) = resp.get("group_path").and_then(Value::as_str) {
+        out.push_str(&format!("Group path: {group_path}\n"));
+    }
+    if let Some(uri) = resp.get("uri").and_then(Value::as_str) {
+        out.push_str(&format!("URI: {uri}\n"));
+    }
+    if let Some(field_uris) = resp.get("field_uris").and_then(Value::as_object) {
+        if !field_uris.is_empty() {
+            out.push_str("Field URIs:\n");
+            for (k, v) in field_uris {
+                if let Some(uri) = v.as_str() {
+                    out.push_str(&format!("  {k}: {uri}\n"));
+                }
+            }
+        }
+    }
+    if let Some(reason) = resp
+        .get("reason")
+        .or_else(|| resp.get("detail"))
+        .or_else(|| resp.get("message"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push_str(&format!("Reason: {reason}\n"));
+    }
+    out
+}
+
+/// Formats a concise human-readable summary for `prompt-ephemeral`.
+pub fn format_prompt_ephemeral_output(resp: &Value) -> String {
+    let mut out = String::new();
+    let status = resp
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    out.push_str(&format!("Status: {status}\n"));
+    if let Some(routed_to) = resp
+        .get("routed_to")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push_str(&format!("Routed to: {routed_to}\n"));
+    }
+    if let Some(notice) = resp
+        .get("fallback_notice")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push_str(&format!("Fallback notice: {notice}\n"));
+    }
+    if let Some(request_id) = resp.get("request_id").and_then(Value::as_str) {
+        out.push_str(&format!("Request ID: {request_id}\n"));
+    }
+    if let Some(ephemeral_ref) = resp.get("ephemeral_ref").and_then(Value::as_str) {
+        out.push_str(&format!("Ephemeral Ref: {ephemeral_ref}\n"));
+    }
+    if let Some(expires) = resp.get("expires_in_sec").and_then(Value::as_u64) {
+        out.push_str(&format!("Expires in: {expires}s\n"));
+    }
+    if let Some(origins) = resp.get("allowed_origins").and_then(Value::as_array) {
+        let origin_strs: Vec<&str> = origins.iter().filter_map(Value::as_str).collect();
+        if !origin_strs.is_empty() {
+            out.push_str(&format!("Allowed origins: {}\n", origin_strs.join(", ")));
+        }
+    }
+    if let Some(reason) = resp
+        .get("reason")
+        .or_else(|| resp.get("detail"))
+        .or_else(|| resp.get("message"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push_str(&format!("Reason: {reason}\n"));
+    }
+    out
+}
+
 /// Executes `request-credential --title <T> --reason <R> --group-path <G> ...`.
 pub async fn run_request_credential(
     args: RequestCredentialArgs,
@@ -1089,6 +1230,19 @@ pub async fn run_request_credential(
             return 2;
         }
     }
+    let target_user = match args.target_user.as_deref() {
+        None => None,
+        Some(raw) => match validate_remote_alias(raw) {
+            Ok(alias) => Some(alias),
+            Err(err) => {
+                let _ = writeln!(
+                    stderr,
+                    "Keeper: invalid --target-user: {err} (pass a paired alias like 'alice', never a URL)."
+                );
+                return 2;
+            }
+        },
+    };
 
     let mut payload = Map::new();
     payload.insert("version".to_owned(), Value::from(PROTOCOL_VERSION));
@@ -1124,16 +1278,36 @@ pub async fn run_request_credential(
     if let Some(rid) = args.request_id {
         payload.insert("request_id".to_owned(), Value::String(rid));
     }
+    if let Some(target_user) = target_user {
+        payload.insert("target_user".to_owned(), Value::String(target_user));
+    }
     attach_optional_context(&mut payload, config);
-    send_next_rpc(
+    let resp = match send_next_rpc_response(
         Value::Object(payload),
         config,
         transport,
         OWNER_PROMPT_CLIENT_TIMEOUT_SECS,
-        stdout,
         stderr,
     )
     .await
+    {
+        Ok(r) => r,
+        Err(code) => return code,
+    };
+
+    if args.json {
+        if let Err(err) = write_json_line(stdout, &resp) {
+            let _ = writeln!(stderr, "Keeper: {err}");
+            return 1;
+        }
+        return 0;
+    }
+
+    let formatted = format_request_credential_output(&resp);
+    if stdout.write_all(formatted.as_bytes()).is_err() || stdout.flush().is_err() {
+        return 1;
+    }
+    0
 }
 
 /// Executes `prompt-ephemeral --title <T> --reason <R> --kind <otp|password|token> --origin <O>...`.
@@ -1203,6 +1377,19 @@ pub async fn run_prompt_ephemeral(
             return 2;
         }
     }
+    let target_user = match args.target_user.as_deref() {
+        None => None,
+        Some(raw) => match validate_remote_alias(raw) {
+            Ok(alias) => Some(alias),
+            Err(err) => {
+                let _ = writeln!(
+                    stderr,
+                    "Keeper: invalid --target-user: {err} (pass a paired alias like 'alice', never a URL)."
+                );
+                return 2;
+            }
+        },
+    };
 
     let mut payload = Map::new();
     payload.insert("version".to_owned(), Value::from(PROTOCOL_VERSION));
@@ -1229,16 +1416,36 @@ pub async fn run_prompt_ephemeral(
     if let Some(rid) = args.request_id {
         payload.insert("request_id".to_owned(), Value::String(rid));
     }
+    if let Some(target_user) = target_user {
+        payload.insert("target_user".to_owned(), Value::String(target_user));
+    }
     attach_optional_context(&mut payload, config);
-    send_next_rpc(
+    let resp = match send_next_rpc_response(
         Value::Object(payload),
         config,
         transport,
         OWNER_PROMPT_CLIENT_TIMEOUT_SECS,
-        stdout,
         stderr,
     )
     .await
+    {
+        Ok(r) => r,
+        Err(code) => return code,
+    };
+
+    if args.json {
+        if let Err(err) = write_json_line(stdout, &resp) {
+            let _ = writeln!(stderr, "Keeper: {err}");
+            return 1;
+        }
+        return 0;
+    }
+
+    let formatted = format_prompt_ephemeral_output(&resp);
+    if stdout.write_all(formatted.as_bytes()).is_err() || stdout.flush().is_err() {
+        return 1;
+    }
+    0
 }
 
 /// Formats a concise human-readable summary for `consumer pair`.
@@ -1429,6 +1636,9 @@ struct DoctorBrokerProbe {
     total_vault_count: Option<usize>,
     unlocked_vault_count: usize,
     startup_retrying_count: Option<usize>,
+    remote_users: Vec<String>,
+    default_target_user: Option<String>,
+    remote_receiver: Option<DoctorRemoteReceiverStatus>,
 }
 
 fn sanitize_startup_unlock_status(raw: Option<&str>) -> Option<String> {
@@ -1517,6 +1727,40 @@ fn parse_doctor_status_response(resp: &Value) -> DoctorBrokerProbe {
             }
         });
 
+    let remote_users_val = resp.get("remote_users");
+    let remote_users = remote_users_val
+        .and_then(|v| {
+            v.as_array()
+                .or_else(|| v.get("aliases").and_then(Value::as_array))
+        })
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    item.as_str()
+                        .or_else(|| item.get("alias").and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let default_target_user = resp
+        .get("default_target_user")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            remote_users_val
+                .and_then(|v| v.get("default_target_user"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let remote_receiver = resp
+        .get("remote_receiver")
+        .filter(|v| v.is_object())
+        .and_then(|v| serde_json::from_value::<DoctorRemoteReceiverStatus>(v.clone()).ok());
+
     DoctorBrokerProbe {
         broker_reachable: true,
         broker_error: None,
@@ -1526,6 +1770,9 @@ fn parse_doctor_status_response(resp: &Value) -> DoctorBrokerProbe {
         total_vault_count,
         unlocked_vault_count,
         startup_retrying_count,
+        remote_users,
+        default_target_user,
+        remote_receiver,
     }
 }
 
@@ -1583,6 +1830,9 @@ pub async fn collect_doctor_report(
                                     total_vault_count: None,
                                     unlocked_vault_count: 0,
                                     startup_retrying_count: None,
+                                    remote_users: Vec::new(),
+                                    default_target_user: None,
+                                    remote_receiver: None,
                                 }
                             } else {
                                 let vaults = parse_doctor_vaults(&fb_resp);
@@ -1598,6 +1848,9 @@ pub async fn collect_doctor_report(
                                     total_vault_count,
                                     unlocked_vault_count,
                                     startup_retrying_count: None,
+                                    remote_users: Vec::new(),
+                                    default_target_user: None,
+                                    remote_receiver: None,
                                 }
                             }
                         }
@@ -1610,6 +1863,9 @@ pub async fn collect_doctor_report(
                             total_vault_count: None,
                             unlocked_vault_count: 0,
                             startup_retrying_count: None,
+                            remote_users: Vec::new(),
+                            default_target_user: None,
+                            remote_receiver: None,
                         },
                     }
                 } else {
@@ -1627,6 +1883,9 @@ pub async fn collect_doctor_report(
                         total_vault_count: None,
                         unlocked_vault_count: 0,
                         startup_retrying_count: None,
+                        remote_users: Vec::new(),
+                        default_target_user: None,
+                        remote_receiver: None,
                     }
                 }
             } else {
@@ -1642,6 +1901,9 @@ pub async fn collect_doctor_report(
             total_vault_count: None,
             unlocked_vault_count: 0,
             startup_retrying_count: None,
+            remote_users: Vec::new(),
+            default_target_user: None,
+            remote_receiver: None,
         },
     };
 
@@ -1666,6 +1928,9 @@ pub async fn collect_doctor_report(
         total_vault_count: probe.total_vault_count,
         unlocked_vault_count: probe.unlocked_vault_count,
         startup_retrying_count: probe.startup_retrying_count,
+        remote_users: probe.remote_users,
+        default_target_user: probe.default_target_user,
+        remote_receiver: probe.remote_receiver,
         keyring_backend,
         session_lock_state,
         ca_bundle_path,
@@ -1749,6 +2014,54 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
             .as_deref()
             .unwrap_or("OS native certificate store (no SSL_CERT_FILE override)")
     ));
+    out.push_str("\nRemote User Prompts:\n");
+    if report.remote_users.is_empty() {
+        out.push_str("  Paired users:    none\n");
+    } else {
+        out.push_str(&format!(
+            "  Paired users:    {}\n",
+            report.remote_users.join(", ")
+        ));
+    }
+    out.push_str(&format!(
+        "  Default target:  {}\n",
+        report
+            .default_target_user
+            .as_deref()
+            .unwrap_or("none (local)")
+    ));
+    match report.remote_receiver.as_ref() {
+        Some(rx) => {
+            let state = if !rx.enabled {
+                "disabled"
+            } else if rx.paused == Some(true) {
+                "paused"
+            } else if rx.running {
+                "running"
+            } else {
+                "stopped"
+            };
+            let bind = rx
+                .bind_addr
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unset");
+            let mut details = vec![state.to_owned()];
+            if rx.enabled {
+                details.push(format!("bind={bind}"));
+            }
+            if let Some(label) = rx.owner_label.as_deref().filter(|s| !s.is_empty()) {
+                details.push(format!("owner={label}"));
+            }
+            if let Some(count) = rx.pairing_count {
+                details.push(format!("pairings={count}"));
+            }
+            out.push_str(&format!("  Receiver:        {}\n", details.join(", ")));
+        }
+        None => {
+            out.push_str("  Receiver:        not configured\n");
+        }
+    }
     out.push_str("\nReady-to-paste MCP JSON configuration:\n");
     for (platform, cfg) in &report.mcp_configs {
         out.push_str(&format!("\n--- {platform} ---\n"));

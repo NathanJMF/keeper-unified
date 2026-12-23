@@ -16,7 +16,7 @@ ManifestDPIAware true
   !define PRODUCT_PUBLISHER "Keeper"
 !endif
 !ifndef PRODUCT_VERSION
-  !define PRODUCT_VERSION "0.4.0"
+  !define PRODUCT_VERSION "0.5.0"
 !endif
 !ifndef PRODUCT_URL
   !define PRODUCT_URL "https://github.com/NathanJMF/keeper-unified"

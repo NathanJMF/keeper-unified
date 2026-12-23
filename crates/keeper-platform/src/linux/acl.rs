@@ -89,7 +89,9 @@ fn is_tmpfs(path: &Path) -> bool {
     if unsafe { libc::statfs(c_path.as_ptr(), &mut stat) } != 0 {
         return false;
     }
-    (stat.f_type as i64) == (libc::TMPFS_MAGIC as i64)
+    #[allow(clippy::unnecessary_cast)]
+    let matched = (stat.f_type as i64) == (libc::TMPFS_MAGIC as i64);
+    matched
 }
 
 fn validate_xdg_runtime_dir(dir: &Path, uid: u32) -> bool {

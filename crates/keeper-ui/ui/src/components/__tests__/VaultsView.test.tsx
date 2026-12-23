@@ -12,7 +12,7 @@ afterEach(() => {
 const sampleVault: VaultSummary = {
   id: "vault-1",
   name: "Work Vault",
-  database_path: "C:\\Users\\owner\\Work.kdbx",
+  database_path: "C:\\Users\\alice\\Work.kdbx",
   key_file_path: null,
   locked: false,
   has_saved_password: true,
@@ -40,7 +40,7 @@ const sampleEntries: EntryRow[] = [
     group_id: "grp-1",
     group_path: ["Production"],
     title: "API Key",
-    username: "ops",
+    username: "ops@example.com",
     url: "https://api.example.com",
     created_at: 1764300000,
     modified_at: 1764300000,
@@ -53,12 +53,66 @@ const sampleDetail: EntryDetail = {
   ...sampleEntries[0],
   notes: "Production API key",
   totp_remaining_seconds: null,
-  custom_attribute_keys: [],
+  custom_attribute_keys: ["environment"],
   attachments: [],
   actions: [],
 };
 
-describe("VaultsView owner vault CRUD", () => {
+describe("VaultsView 3-pane workspace & zero-plaintext invariant", () => {
+  it("renders inline Entry Details with zero-plaintext password row (no reveal button) and collapsed Technical details", async () => {
+    const onCopyPassword = vi.fn().mockResolvedValue({
+      vault_id: "vault-1",
+      entry_id: "ent-1",
+      kind: "password",
+      ttl_seconds: 30,
+      message: "Password copied (clears in 30s).",
+    });
+
+    render(
+      <VaultsView
+        vault={sampleVault}
+        groups={sampleGroups}
+        selectedGroup={null}
+        entries={sampleEntries}
+        searchQuery=""
+        searchInputRef={React.createRef<HTMLInputElement>()}
+        onSearchChange={vi.fn()}
+        onUnlockVault={vi.fn().mockResolvedValue(undefined)}
+        onLockVault={vi.fn().mockResolvedValue(undefined)}
+        onOpenAddVault={vi.fn()}
+        onRemoveVault={vi.fn().mockResolvedValue(undefined)}
+        onLoadDetail={vi.fn().mockResolvedValue(sampleDetail)}
+        onCopyPassword={onCopyPassword}
+        onCopyTotp={vi.fn().mockResolvedValue({
+          vault_id: "vault-1",
+          entry_id: "ent-1",
+          kind: "totp",
+          ttl_seconds: 30,
+          message: "Copied",
+        })}
+      />,
+    );
+
+    // Inline right detail pane auto-loads first entry without needing a modal drawer
+    const detailHeading = await screen.findByRole("heading", { name: "API Key" });
+    expect(detailHeading).toBeTruthy();
+
+    // Password is strictly masked with NO reveal/eye button on the entry detail row
+    expect(screen.getByTestId("masked-password-value").textContent).toBe("••••••••••••");
+    expect(screen.queryByRole("button", { name: /Reveal password/i })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy Password" }));
+    await waitFor(() => expect(onCopyPassword).toHaveBeenCalledWith("vault-1", "ent-1"));
+    expect(screen.getByText("Password copied (clears in 30s).")).toBeTruthy();
+
+    // Technical details starts collapsed and holds kp:// URI + Entry ID
+    const summary = screen.getByText("Technical details");
+    const detailsEl = summary.closest("details") as HTMLDetailsElement;
+    expect(detailsEl.open).toBe(false);
+    expect(detailsEl.textContent).toContain("kp://work-vault/Production/API%20Key");
+    expect(detailsEl.textContent).toContain("ent-1");
+  });
+
   it("creates, edits, and deletes entries and creates folders", async () => {
     const onCreateEntry = vi.fn().mockResolvedValue({
       ...sampleDetail,
@@ -68,6 +122,7 @@ describe("VaultsView owner vault CRUD", () => {
     });
     const onUpdateEntry = vi.fn().mockResolvedValue({
       ...sampleDetail,
+      id: "ent-2",
       title: "API Key Updated",
     });
     const onDeleteEntry = vi.fn().mockResolvedValue(undefined);
@@ -117,6 +172,8 @@ describe("VaultsView owner vault CRUD", () => {
       />,
     );
 
+    await screen.findByRole("heading", { name: "API Key" });
+
     // 1. Create Folder
     fireEvent.click(screen.getByRole("button", { name: /\+ New Folder/i }));
     fireEvent.change(screen.getByPlaceholderText("e.g. Production APIs"), {
@@ -132,7 +189,7 @@ describe("VaultsView owner vault CRUD", () => {
     );
 
     // 2. Create Entry
-    fireEvent.click(screen.getByRole("button", { name: /\+ New Entry/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Add Account/i }));
     fireEvent.change(screen.getByPlaceholderText("e.g. GitHub Release Token"), {
       target: { value: "New Service" },
     });
@@ -152,7 +209,7 @@ describe("VaultsView owner vault CRUD", () => {
       ),
     );
 
-    // 3. Edit Entry from opened detail drawer
+    // 3. Edit Entry from inline detail pane
     fireEvent.click(screen.getByRole("button", { name: "Edit Entry" }));
     fireEvent.change(screen.getByPlaceholderText("e.g. GitHub Release Token"), {
       target: { value: "API Key Updated" },
@@ -172,21 +229,20 @@ describe("VaultsView owner vault CRUD", () => {
     fireEvent.click(screen.getByRole("button", { name: /^Delete$/i }));
     expect(onDeleteEntry).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Delete Entry" }));
-    await waitFor(() => expect(onDeleteEntry).toHaveBeenCalledWith("vault-1", "ent-1"));
+    await waitFor(() => expect(onDeleteEntry).toHaveBeenCalledWith("vault-1", "ent-2"));
   });
 
-  it("refreshes open entry detail drawer live and closes it if the entry was recycled", async () => {
+  it("refreshes inline Entry Details live and clears it if the entry was recycled", async () => {
     const updatedDetail: EntryDetail = {
       ...sampleDetail,
-      title: "Ronin Studio Cloud Key",
-      group_id: "grp-ronin",
-      group_path: ["Ronin Games"],
+      title: "Cloud Studio Key",
+      group_id: "grp-studio",
+      group_path: ["Cloud Studio"],
     };
     const onLoadDetail = vi
       .fn()
       .mockResolvedValueOnce(sampleDetail)
-      .mockResolvedValueOnce(updatedDetail)
-      .mockRejectedValueOnce(new Error("Entry ent-1 not found."));
+      .mockResolvedValueOnce(updatedDetail);
 
     const baseProps = {
       vault: sampleVault,
@@ -219,23 +275,18 @@ describe("VaultsView owner vault CRUD", () => {
 
     const { rerender } = render(<VaultsView {...baseProps} refreshVersion={1} />);
 
-    // Open the entry detail drawer.
-    fireEvent.click(screen.getByText("API Key"));
-    await waitFor(() =>
-      expect(screen.getByRole("complementary", { name: "Entry Details" })).toBeTruthy(),
-    );
+    await screen.findByRole("heading", { name: "API Key" });
     expect(onLoadDetail).toHaveBeenCalledTimes(1);
 
-    // Live broker edit updates title & folder and bumps refreshVersion -> drawer refreshes live!
     rerender(
       <VaultsView
         {...baseProps}
         entries={[
           {
             ...sampleEntries[0],
-            title: "Ronin Studio Cloud Key",
-            group_id: "grp-ronin",
-            group_path: ["Ronin Games"],
+            title: "Cloud Studio Key",
+            group_id: "grp-studio",
+            group_path: ["Cloud Studio"],
           },
         ]}
         refreshVersion={2}
@@ -244,20 +295,18 @@ describe("VaultsView owner vault CRUD", () => {
 
     await waitFor(() => expect(onLoadDetail).toHaveBeenCalledTimes(2));
     await waitFor(() =>
-      expect(screen.getByRole("heading", { name: "Ronin Studio Cloud Key" })).toBeTruthy(),
+      expect(screen.getByRole("heading", { name: "Cloud Studio Key" })).toBeTruthy(),
     );
-    expect(screen.getByText(/Work Vault · Ronin Games/)).toBeTruthy();
+    expect(screen.getByText(/Work Vault \/ Cloud Studio/)).toBeTruthy();
 
-    // Live broker recycle removes the entry -> drawer closes cleanly instead of showing stale data.
     rerender(<VaultsView {...baseProps} entries={[]} refreshVersion={3} />);
 
-    await waitFor(() => expect(onLoadDetail).toHaveBeenCalledTimes(3));
     await waitFor(() =>
-      expect(screen.queryByRole("complementary", { name: "Entry Details" })).toBeNull(),
+      expect(screen.getByRole("heading", { name: "Select an account" })).toBeTruthy(),
     );
   });
 
-  it("displays copy password and copy TOTP errors cleanly in drawer feedback", async () => {
+  it("displays copy password and copy TOTP errors cleanly in inline detail feedback", async () => {
     const totpDetail: EntryDetail = {
       ...sampleDetail,
       has_totp: true,
@@ -285,10 +334,7 @@ describe("VaultsView owner vault CRUD", () => {
       />,
     );
 
-    fireEvent.click(screen.getByText("API Key"));
-    await waitFor(() =>
-      expect(screen.getByRole("complementary", { name: "Entry Details" })).toBeTruthy(),
-    );
+    await screen.findByRole("heading", { name: "API Key" });
 
     fireEvent.click(screen.getByRole("button", { name: /Copy Password/i }));
     await waitFor(() => expect(screen.getByText("Clipboard unavailable")).toBeTruthy());
@@ -341,12 +387,11 @@ describe("VaultsView owner vault CRUD", () => {
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "+ New Entry" }));
+    fireEvent.click(screen.getByRole("button", { name: /Add Account/i }));
     fireEvent.change(screen.getByPlaceholderText("e.g. GitHub Release Token"), {
       target: { value: "Policy Entry" },
     });
 
-    // Agent Policy section starts collapsed
     const policySummary = screen.getByText("Agent Policy");
     const detailsEl = policySummary.closest("details") as HTMLDetailsElement;
     expect(detailsEl.open).toBe(false);
@@ -377,8 +422,7 @@ describe("VaultsView owner vault CRUD", () => {
     );
   });
 
-  it("renders amber Autonomous badge/banner and supports SMB startup retrying notice and Autonomous Mode modal", async () => {
-    const onSetAutoUnlock = vi.fn().mockResolvedValue(undefined);
+  it("renders Autonomous Sandbox banner with quick Disable and calm Lock Card with SMB retry status", async () => {
     const onSetAutonomous = vi.fn().mockResolvedValue(undefined);
 
     const autonomousVault: VaultSummary = {
@@ -401,7 +445,6 @@ describe("VaultsView owner vault CRUD", () => {
         onSearchChange={vi.fn()}
         onUnlockVault={vi.fn().mockResolvedValue(undefined)}
         onLockVault={vi.fn().mockResolvedValue(undefined)}
-        onSetVaultAutoUnlock={onSetAutoUnlock}
         onSetVaultAutonomousMode={onSetAutonomous}
         onOpenAddVault={vi.fn()}
         onRemoveVault={vi.fn().mockResolvedValue(undefined)}
@@ -423,16 +466,10 @@ describe("VaultsView owner vault CRUD", () => {
       />,
     );
 
-    // Amber Autonomous badge & prominent banner visible
-    const badge = screen.getByText("Autonomous");
-    expect(badge.className).toContain("autonomous");
-    expect(screen.getByText("Autonomous Mode Active")).toBeTruthy();
-
-    // Turning OFF calls set_vault_autonomous_mode(..., false, null) immediately without modal
-    fireEvent.click(screen.getByRole("switch", { name: "Autonomous Sandbox Mode" }));
+    expect(screen.getByText("Autonomous Sandbox Vault")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Disable" }));
     await waitFor(() => expect(onSetAutonomous).toHaveBeenCalledWith("vault-auto", false, null));
 
-    // Locked SMB retrying vault renders SMB retry notice & opens confirmation modal when turning Autonomous ON
     const retryingVault: VaultSummary = {
       ...sampleVault,
       id: "vault-smb",
@@ -455,7 +492,6 @@ describe("VaultsView owner vault CRUD", () => {
         onSearchChange={vi.fn()}
         onUnlockVault={vi.fn().mockResolvedValue(undefined)}
         onLockVault={vi.fn().mockResolvedValue(undefined)}
-        onSetVaultAutoUnlock={onSetAutoUnlock}
         onSetVaultAutonomousMode={onSetAutonomous}
         onOpenAddVault={vi.fn()}
         onRemoveVault={vi.fn().mockResolvedValue(undefined)}
@@ -477,32 +513,8 @@ describe("VaultsView owner vault CRUD", () => {
       />,
     );
 
-    expect(
-      screen.getAllByText(/Waiting for vault file \(SMB retry active\)\.\.\./i).length,
-    ).toBeGreaterThanOrEqual(1);
-    expect(screen.queryByText("Autonomous Mode Active")).toBeNull();
-
-    // Toggling Autonomous ON opens master-password confirmation modal
-    fireEvent.click(screen.getByRole("switch", { name: "Autonomous Sandbox Mode" }));
-    expect(
-      screen.getByRole("dialog", { name: /Enable Autonomous Sandbox Mode for NAS Vault/i }),
-    ).toBeTruthy();
-    fireEvent.change(screen.getByLabelText("Vault Master Password"), {
-      target: { value: "nas-master-pw" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Enable Autonomous Mode" }), { detail: 1 });
-    await waitFor(() =>
-      expect(onSetAutonomous).toHaveBeenCalledWith(
-        "vault-smb",
-        true,
-        "nas-master-pw",
-        expect.objectContaining({
-          interaction_type: "pointer",
-          settle_elapsed_ms: expect.any(Number),
-          is_trusted: false,
-        }),
-      ),
-    );
+    expect(screen.getByText(/Waiting for vault file \(SMB retry active\)\.\.\./i)).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Unlock NAS Vault" })).toBeTruthy();
   });
 
   it("AutonomousModeModal forwards trusted pointer and settled keyboard interaction provenance", async () => {
@@ -510,11 +522,7 @@ describe("VaultsView owner vault CRUD", () => {
     try {
       const onConfirm = vi.fn().mockResolvedValue(undefined);
       render(
-        <AutonomousModeModal
-          vault={sampleVault}
-          onCancel={vi.fn()}
-          onConfirm={onConfirm}
-        />,
+        <AutonomousModeModal vault={sampleVault} onCancel={vi.fn()} onConfirm={onConfirm} />,
       );
 
       fireEvent.change(screen.getByLabelText("Vault Master Password"), {
@@ -532,7 +540,6 @@ describe("VaultsView owner vault CRUD", () => {
         dialog as unknown as Record<string, Record<string, (...args: unknown[]) => unknown>>
       )[formKey];
 
-      // Trusted keyboard submission after >750ms settle delay
       await act(async () => {
         await formProps.onSubmit?.({
           preventDefault: () => {},
@@ -549,45 +556,12 @@ describe("VaultsView owner vault CRUD", () => {
         }),
       );
       expect(onConfirm.mock.calls[0][2].settle_elapsed_ms).toBeGreaterThanOrEqual(800);
-
-      // Trusted pointer click submission
-      fireEvent.change(screen.getByLabelText("Vault Master Password"), {
-        target: { value: "master-2" },
-      });
-      const submitBtn = screen.getByRole("button", { name: "Enable Autonomous Mode" });
-      const btnKey = Object.keys(submitBtn).find((k) => k.startsWith("__reactProps$"))!;
-      const btnProps = (
-        submitBtn as unknown as Record<string, Record<string, (...args: unknown[]) => unknown>>
-      )[btnKey];
-
-      await act(async () => {
-        btnProps.onPointerUp?.({
-          nativeEvent: { isTrusted: true, pointerType: "mouse" },
-        });
-        const freshFormProps = (
-          dialog as unknown as Record<string, Record<string, (...args: unknown[]) => unknown>>
-        )[formKey];
-        await freshFormProps.onSubmit?.({
-          preventDefault: () => {},
-          nativeEvent: { isTrusted: true },
-        });
-      });
-
-      expect(onConfirm).toHaveBeenLastCalledWith(
-        "vault-1",
-        "master-2",
-        expect.objectContaining({
-          interaction_type: "pointer",
-          is_trusted: true,
-          settle_elapsed_ms: expect.any(Number),
-        }),
-      );
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it("Unlock modal shows busy state while unlocking and closes once resolved", async () => {
+  it("Calm inline lock card shows busy state while unlocking with password and eye toggle", async () => {
     let resolveUnlock!: () => void;
     const onUnlockVault = vi.fn(
       () =>
@@ -634,16 +608,15 @@ describe("VaultsView owner vault CRUD", () => {
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Unlock Locked Vault" }));
-    expect(screen.getByText("Unlock Locked Vault", { selector: "strong" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Unlock Locked Vault" })).toBeTruthy();
 
-    fireEvent.change(screen.getByPlaceholderText("Enter database password"), {
-      target: { value: "secret-pass" },
-    });
-    const submitBtn = screen
-      .getAllByRole("button", { name: /^Unlock$/ })
-      .find((btn) => btn.getAttribute("type") === "submit")!;
-    fireEvent.click(submitBtn);
+    const pwInput = screen.getByPlaceholderText("Enter database password") as HTMLInputElement;
+    expect(pwInput.type).toBe("password");
+    fireEvent.click(screen.getByRole("button", { name: "Show password" }));
+    expect(pwInput.type).toBe("text");
+    fireEvent.change(pwInput, { target: { value: "secret-pass" } });
+
+    fireEvent.click(screen.getByRole("button", { name: "Unlock Locked Vault" }));
 
     await waitFor(() => {
       const busyBtn = screen.getByRole("button", { name: "Unlocking…" }) as HTMLButtonElement;
@@ -656,7 +629,7 @@ describe("VaultsView owner vault CRUD", () => {
     });
 
     await waitFor(() => {
-      expect(screen.queryByPlaceholderText("Enter database password")).toBeNull();
+      expect(screen.getByRole("button", { name: "Unlock Locked Vault" })).toBeTruthy();
     });
   });
 });

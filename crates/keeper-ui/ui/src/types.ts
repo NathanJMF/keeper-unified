@@ -314,6 +314,10 @@ export interface AccessSettingsDto {
   auto_approve_expanded_scoped_actions: boolean;
   auto_approve_unscoped_edits: boolean;
   auto_approve_tier2?: boolean;
+  auto_lock_idle_minutes?: number | null;
+  lock_on_sleep?: boolean;
+  allow_owner_prompts?: boolean;
+  autofill_totp?: boolean;
   token_lifespan_days: number;
   retention_days: number;
   start_on_startup: boolean;
@@ -341,6 +345,10 @@ export interface SettingsUpdateDto {
   token_auto_approval_acknowledged?: boolean;
   toggle_token_danger?: [string, boolean];
   auto_approve_tier2?: boolean;
+  auto_lock_idle_minutes?: number | null;
+  lock_on_sleep?: boolean;
+  allow_owner_prompts?: boolean;
+  autofill_totp?: boolean;
   token_lifespan_days?: number;
   retention_days?: number;
   start_on_startup?: boolean;
@@ -368,6 +376,79 @@ export interface AgentStatusDto {
   tray_tooltip: string;
 }
 
+export interface RemotePromptSourceDto {
+  pairing_label: string;
+  peer_ip: string;
+  transport: "tailscale" | "lan" | "loopback";
+  reported_host: string;
+  reported_agent: string;
+}
+
+export interface RemotePairingSummaryDto {
+  id: string;
+  label: string;
+  created_at: string;
+}
+
+export interface RemoteReceiverStatusDto {
+  enabled: boolean;
+  running: boolean;
+  paused: boolean;
+  owner_label: string;
+  bind_addr: string;
+  advertise_host: string;
+  port: number;
+  allow_loopback: boolean;
+  cert_sha256: string;
+  pairings: RemotePairingSummaryDto[];
+  last_error: string | null;
+}
+
+export interface CreatedRemotePairingDto {
+  pairing: RemotePairingSummaryDto;
+  pairing_uri: string;
+}
+
+export interface UpdateRemoteReceiverInput {
+  enabled: boolean;
+  owner_label: string;
+  bind_addr: string;
+  advertise_host?: string | null;
+  allow_loopback?: boolean;
+}
+
+export interface PairedRemoteUserDto {
+  alias: string;
+  display_name: string;
+  endpoint_url: string;
+  cert_sha256: string;
+  is_default: boolean;
+  allow_loopback: boolean;
+  created_at: string;
+}
+
+export interface AddPairedRemoteUserInput {
+  pairing_uri?: string | null;
+  alias?: string | null;
+  display_name?: string | null;
+  endpoint_url?: string | null;
+  cert_sha256?: string | null;
+  token?: string | null;
+  set_default?: boolean;
+  allow_loopback?: boolean;
+}
+
+export interface RemoteUserTestResultDto {
+  alias: string;
+  reachable: boolean;
+  latency_ms: number | null;
+  owner_label: string | null;
+  pairing_label: string | null;
+  remote_version: string | null;
+  transport: string | null;
+  error: string | null;
+}
+
 export type NextApprovalDecisionChoice =
   | "allow_once"
   | "allow_session"
@@ -391,6 +472,8 @@ export interface NextPendingApprovalDto {
   consumer_id?: string | null;
   status: string;
   expires_at_unix: number;
+  remote_source?: RemotePromptSourceDto | null;
+  remote_return_mode?: boolean;
 }
 
 export interface NextApprovalDecisionInput {
@@ -580,6 +663,8 @@ export interface OwnerPromptDto {
   remaining_sec: number;
   vault_credential: OwnerPromptVaultCredentialSpec | null;
   ephemeral: OwnerPromptEphemeralSpec | null;
+  remote_source?: RemotePromptSourceDto | null;
+  remote_return_mode?: boolean;
 }
 
 export interface OwnerPromptVaultSummary {
@@ -599,6 +684,14 @@ export type OwnerPromptsListDto = OwnerPromptsSnapshotDto;
 export type SubmitOwnerPromptPayload =
   | {
       vault_id: string;
+      values: Record<string, string>;
+    }
+  | {
+      secret: string;
+    };
+
+export type SubmitRemoteOwnerPromptPayload =
+  | {
       values: Record<string, string>;
     }
   | {

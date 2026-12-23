@@ -18,13 +18,24 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use keeper_vault::SecretText;
+use base64::Engine as _;
+use chrono::{DateTime, Utc};
+use keeper_core::remote::{
+    RemotePromptApprovedPayload, RemotePromptSource, REMOTE_LONG_POLL_MAX_SECS,
+};
+use keeper_core::uri::{validate_prompt_origin, SecretField, SecretUri, BUILTIN_CREDENTIAL_FIELDS};
+use keeper_vault::{SecretText, VaultEditSpec};
 use parking_lot::Mutex;
+use rand::rngs::OsRng;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use thiserror::Error;
 use tokio::sync::Notify;
 use tokio::time::timeout;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::ephemeral::EphemeralKind;
 
@@ -34,8 +45,14 @@ pub const OWNER_PROMPT_TTL_SECS: u64 = 300;
 pub const OWNER_PROMPT_DEFAULT_WAIT_SECS: u64 = 180;
 /// Maximum allowed wait timeout for owner prompt RPC calls (5 minutes).
 pub const OWNER_PROMPT_MAX_WAIT_SECS: u64 = 300;
-/// Maximum simultaneously pending owner prompts in memory.
+/// Maximum simultaneously pending local owner prompts in memory.
 pub const MAX_PENDING_OWNER_PROMPTS: usize = 32;
+/// Maximum simultaneously pending remote prompts per paired Agent VM (`pairing_id`).
+pub const MAX_PENDING_REMOTE_PROMPTS_PER_PAIRING: usize = 4;
+/// Maximum simultaneously pending remote prompts globally across all paired Agent VMs.
+pub const MAX_PENDING_REMOTE_PROMPTS_GLOBAL: usize = 16;
+/// Strict upper bound for post-submit remote payload residency in [`RemoteReturnSlots`] (60s).
+pub const REMOTE_RETURN_SLOT_TTL_SECS: u64 = 60;
 
 /// Request specification for Path 1 (`request_vault_credential`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +109,10 @@ impl OwnerPromptSpec {
 }
 
 /// Non-secret outcome stored after synchronous commit completes.
+///
+/// SECURITY: Never holds raw secret bytes. Approved remote payloads are stored exclusively in
+/// [`RemoteReturnSlots`] while the queue ticket stores only the non-secret [`Self::RemoteDelivered`]
+/// marker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OwnerPromptOutcome {
     VaultCredential {
@@ -105,6 +126,9 @@ pub enum OwnerPromptOutcome {
         expires_at: Instant,
         allowed_origins: Vec<String>,
     },
+    /// Non-secret marker indicating the approved remote payload was deposited into
+    /// [`RemoteReturnSlots`] for single-delivery retrieval by the originating paired VM.
+    RemoteDelivered,
 }
 
 /// Lifecycle state of an [`OwnerPromptQueue`] ticket.
@@ -148,6 +172,10 @@ pub struct OwnerPromptDto {
     pub remaining_sec: u64,
     pub vault_credential: Option<OwnerPromptVaultCredentialDto>,
     pub ephemeral: Option<OwnerPromptEphemeralDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_source: Option<RemotePromptSource>,
+    #[serde(default)]
+    pub remote_return_mode: bool,
 }
 
 /// Appendix A.1 vault status summary returned alongside pending owner prompts.
@@ -269,6 +297,532 @@ impl fmt::Debug for OwnerPromptSubmission {
     }
 }
 
+/// Remote-return owner submission payload (takes NO `vault_id`; intentionally does NOT implement
+/// `Clone` and always redacts secret material in `Debug`).
+pub enum RemoteOwnerPromptSubmission {
+    VaultCredential {
+        values: BTreeMap<String, SecretText>,
+    },
+    EphemeralSecret {
+        secret: SecretText,
+    },
+}
+
+impl fmt::Debug for RemoteOwnerPromptSubmission {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::VaultCredential { values } => {
+                let keys: Vec<&str> = values.keys().map(String::as_str).collect();
+                f.debug_struct("RemoteVaultCredentialSubmission")
+                    .field("field_keys", &keys)
+                    .field("values", &"[REDACTED]")
+                    .finish()
+            }
+            Self::EphemeralSecret { .. } => f
+                .debug_struct("RemoteEphemeralSecretSubmission")
+                .field("secret", &"[REDACTED]")
+                .finish(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RemoteOwnerPromptSubmission {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct RemoteSubmissionVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for RemoteSubmissionVisitor {
+            type Value = RemoteOwnerPromptSubmission;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(
+                    "a remote vault credential submission {values} or ephemeral secret submission {secret}",
+                )
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut values: Option<BTreeMap<String, SecretText>> = None;
+                let mut secret: Option<SecretText> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "values" => {
+                            if values.is_some() {
+                                return Err(serde::de::Error::duplicate_field("values"));
+                            }
+                            values = Some(map.next_value()?);
+                        }
+                        "secret" => {
+                            if secret.is_some() {
+                                return Err(serde::de::Error::duplicate_field("secret"));
+                            }
+                            secret = Some(map.next_value()?);
+                        }
+                        other => {
+                            return Err(serde::de::Error::unknown_field(
+                                other,
+                                &["values", "secret"],
+                            ));
+                        }
+                    }
+                }
+
+                match (values, secret) {
+                    (Some(values), None) => {
+                        Ok(RemoteOwnerPromptSubmission::VaultCredential { values })
+                    }
+                    (None, Some(secret)) => {
+                        Ok(RemoteOwnerPromptSubmission::EphemeralSecret { secret })
+                    }
+                    (Some(_), Some(_)) => Err(serde::de::Error::custom(
+                        "remote submission cannot include both values and secret",
+                    )),
+                    (None, None) => Err(serde::de::Error::missing_field("values or secret")),
+                }
+            }
+        }
+
+        deserializer.deserialize_map(RemoteSubmissionVisitor)
+    }
+}
+
+/// Pure validation of a vault credential submission against a [`VaultCredentialPromptSpec`]
+/// (required fields, unexpected fields, URL/origin containment, and TOTP validity — zero vault I/O).
+///
+/// Reused by both local `submit_owner_prompt`, Receiver `submit_remote_owner_prompt`, and the
+/// Agent VM broker when re-validating a returned remote credential against its own stored spec.
+pub fn validate_vault_credential_submission(
+    spec: &VaultCredentialPromptSpec,
+    values: &BTreeMap<String, SecretText>,
+) -> Result<(), OwnerPromptError> {
+    for key in values.keys() {
+        if !spec.fields.iter().any(|f| f == key) {
+            return Err(OwnerPromptError::InvalidRequest(format!(
+                "Unexpected credential field '{key}'."
+            )));
+        }
+    }
+    for required_field in &spec.fields {
+        if required_field == "notes" {
+            continue;
+        }
+        let Some(val) = values.get(required_field) else {
+            return Err(OwnerPromptError::InvalidRequest(format!(
+                "Required field '{required_field}' is missing."
+            )));
+        };
+        let empty = if matches!(required_field.as_str(), "username" | "url" | "totp") {
+            val.as_str().trim().is_empty()
+        } else {
+            val.as_str().is_empty()
+        };
+        if empty {
+            return Err(OwnerPromptError::InvalidRequest(format!(
+                "Required field '{required_field}' must not be empty."
+            )));
+        }
+    }
+
+    if spec.fields.iter().any(|f| f == "url") {
+        let submitted_url = values
+            .get("url")
+            .map(|v| v.as_str().trim())
+            .unwrap_or_default();
+        let parsed = url::Url::parse(submitted_url)
+            .map_err(|e| OwnerPromptError::InvalidRequest(format!("Invalid URL: {e}")))?;
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| OwnerPromptError::InvalidRequest("URL missing host.".to_owned()))?;
+        let port = parsed
+            .port_or_known_default()
+            .ok_or_else(|| OwnerPromptError::InvalidRequest("URL missing port.".to_owned()))?;
+        let raw_origin = format!("{}://{}:{}", parsed.scheme(), host, port);
+        let norm_origin = validate_prompt_origin(&raw_origin)
+            .map_err(|e| OwnerPromptError::InvalidRequest(format!("Invalid URL origin: {e}")))?;
+        if !spec.allowed_origins.iter().any(|o| o == &norm_origin) {
+            return Err(OwnerPromptError::InvalidRequest(format!(
+                "Submitted URL origin '{norm_origin}' is outside the prompt's allowed origins."
+            )));
+        }
+    }
+
+    if spec.fields.iter().any(|f| f == "totp") {
+        let raw = values
+            .get("totp")
+            .map(|v| v.as_str().trim())
+            .unwrap_or_default();
+        if let Err(err) = keeper_core::totp::compute_totp(raw, Some(0)) {
+            return Err(OwnerPromptError::InvalidRequest(format!(
+                "Invalid TOTP secret: {err}"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+/// Validates `values` against `spec` and maps them into a [`VaultEditSpec::CreateOwnerCredential`]
+/// with hard-coded `keeper.tier = "broker"` (zeroizing the input map immediately).
+pub(crate) fn build_vault_credential_edit_spec(
+    spec: &VaultCredentialPromptSpec,
+    values: BTreeMap<String, SecretText>,
+) -> Result<VaultEditSpec, OwnerPromptError> {
+    validate_vault_credential_submission(spec, &values)?;
+
+    let final_url = if spec.fields.iter().any(|f| f == "url") {
+        values.get("url").map(|v| v.as_str().trim().to_owned())
+    } else {
+        spec.url.clone()
+    };
+
+    let totp_val = if spec.fields.iter().any(|f| f == "totp") {
+        values
+            .get("totp")
+            .map(|v| SecretText::new(v.as_str().trim().to_owned()))
+    } else {
+        None
+    };
+
+    let has_password_field = spec.fields.iter().any(|f| f == "password");
+    let has_token_field = spec.fields.iter().any(|f| f == "token");
+    let username_val = values.get("username").cloned();
+    let notes_val = values
+        .get("notes")
+        .filter(|n| !n.as_str().is_empty())
+        .cloned();
+    let password_val = if has_password_field {
+        values.get("password").cloned()
+    } else if has_token_field {
+        values.get("token").cloned()
+    } else {
+        None
+    };
+
+    let mut extra_protected_attrs: Vec<(String, SecretText)> = Vec::new();
+    if has_password_field && has_token_field {
+        if let Some(tok) = values.get("token").cloned() {
+            extra_protected_attrs.push(("token".to_owned(), tok));
+        }
+    }
+    for field_name in &spec.fields {
+        if !BUILTIN_CREDENTIAL_FIELDS.contains(&field_name.as_str()) {
+            if let Some(val) = values.get(field_name).cloned() {
+                extra_protected_attrs.push((field_name.clone(), val));
+            }
+        }
+    }
+    drop(values);
+
+    Ok(VaultEditSpec::CreateOwnerCredential {
+        group_path: spec.group_path.clone(),
+        title: spec.title.clone(),
+        username: username_val,
+        password: password_val,
+        url: final_url,
+        notes: notes_val,
+        totp: totp_val,
+        extra_protected_attrs,
+        allowed_origins: spec.allowed_origins.clone(),
+        tier: "broker".to_owned(),
+    })
+}
+
+/// Builds the canonical primary URI and per-field URI map for a newly saved vault credential.
+pub(crate) fn build_vault_credential_field_uris(
+    vault_id: Uuid,
+    entry_id: Uuid,
+    spec: &VaultCredentialPromptSpec,
+) -> (String, BTreeMap<String, String>) {
+    let has_password_field = spec.fields.iter().any(|f| f == "password");
+    let uri = SecretUri::id(vault_id, entry_id, SecretField::Password).to_uri_string();
+    let mut field_uris = BTreeMap::new();
+    for field_name in &spec.fields {
+        match field_name.as_str() {
+            "username" => {
+                field_uris.insert(
+                    "username".to_owned(),
+                    SecretUri::id(vault_id, entry_id, SecretField::Username)
+                        .to_uri_string_with_field(),
+                );
+            }
+            "password" => {
+                field_uris.insert(
+                    "password".to_owned(),
+                    SecretUri::id(vault_id, entry_id, SecretField::Password)
+                        .to_uri_string_with_field(),
+                );
+            }
+            "token" => {
+                let target_field = if has_password_field {
+                    SecretField::Attr("token".to_owned())
+                } else {
+                    SecretField::Password
+                };
+                field_uris.insert(
+                    "token".to_owned(),
+                    SecretUri::id(vault_id, entry_id, target_field).to_uri_string_with_field(),
+                );
+            }
+            "totp" => {
+                field_uris.insert(
+                    "totp".to_owned(),
+                    SecretUri::id(vault_id, entry_id, SecretField::Totp).to_uri_string_with_field(),
+                );
+            }
+            "url" => {
+                field_uris.insert(
+                    "url".to_owned(),
+                    SecretUri::id(vault_id, entry_id, SecretField::Url).to_uri_string_with_field(),
+                );
+            }
+            "notes" => {
+                // Notes are intentionally omitted from field_uris per Appendix A.5.
+            }
+            custom => {
+                field_uris.insert(
+                    custom.to_owned(),
+                    SecretUri::id(vault_id, entry_id, SecretField::Attr(custom.to_owned()))
+                        .to_uri_string_with_field(),
+                );
+            }
+        }
+    }
+    (uri, field_uris)
+}
+
+/// Generates a 256-bit cryptographically random base64url retrieval nonce and its SHA-256 digest.
+pub(crate) fn generate_retrieval_nonce() -> (Zeroizing<String>, [u8; 32]) {
+    let mut raw = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut *raw);
+    let encoded =
+        Zeroizing::new(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw.as_slice()));
+    let digest = sha256_nonce(encoded.as_str());
+    (encoded, digest)
+}
+
+/// Computes the SHA-256 digest of a retrieval nonce string.
+pub(crate) fn sha256_nonce(nonce: &str) -> [u8; 32] {
+    Sha256::digest(nonce.as_bytes()).into()
+}
+
+/// Result of attempting a single atomic consumption from [`RemoteReturnSlots`].
+///
+/// Intentionally does NOT implement `Clone` and redacts any secret payload in `Debug`.
+pub enum RemoteSlotTakeResult {
+    Taken(RemotePromptApprovedPayload),
+    NotFound,
+    Expired,
+    WrongAuth,
+}
+
+impl fmt::Debug for RemoteSlotTakeResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Taken(payload) => f.debug_tuple("Taken").field(payload).finish(),
+            Self::NotFound => f.write_str("NotFound"),
+            Self::Expired => f.write_str("Expired"),
+            Self::WrongAuth => f.write_str("WrongAuth"),
+        }
+    }
+}
+
+struct RemoteReturnSlot {
+    payload: RemotePromptApprovedPayload,
+    pairing_id: Uuid,
+    retrieval_nonce_sha256: [u8; 32],
+    expires_at: Instant,
+}
+
+/// Dedicated zero-Clone, zero-Debug RAM-only staging map holding approved remote prompt payloads
+/// for at most [`REMOTE_RETURN_SLOT_TTL_SECS`] (60s) until single-delivery retrieval by the
+/// originating paired Agent VM.
+pub struct RemoteReturnSlots {
+    slots: Mutex<HashMap<Uuid, RemoteReturnSlot>>,
+}
+
+impl Default for RemoteReturnSlots {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RemoteReturnSlots {
+    /// Creates an empty [`RemoteReturnSlots`] map.
+    pub fn new() -> Self {
+        Self {
+            slots: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Inserts an approved remote payload bound to `(prompt_id, pairing_id, retrieval_nonce_sha256)`.
+    ///
+    /// Strictly clamps `ttl` to `<= REMOTE_RETURN_SLOT_TTL_SECS` (60 seconds).
+    pub fn insert(
+        &self,
+        prompt_id: Uuid,
+        pairing_id: Uuid,
+        retrieval_nonce_sha256: [u8; 32],
+        payload: RemotePromptApprovedPayload,
+        ttl: Duration,
+    ) {
+        let clamped_ttl = ttl.min(Duration::from_secs(REMOTE_RETURN_SLOT_TTL_SECS));
+        let slot = RemoteReturnSlot {
+            payload,
+            pairing_id,
+            retrieval_nonce_sha256,
+            expires_at: Instant::now() + clamped_ttl,
+        };
+        self.slots.lock().insert(prompt_id, slot);
+    }
+
+    /// Atomically verifies `(pairing_id, retrieval_nonce)` and slot expiry under one lock,
+    /// returning and removing the payload on success (single-delivery).
+    ///
+    /// Unauthorized callers (`WrongAuth`) NEVER evict a live slot.
+    pub fn take(
+        &self,
+        prompt_id: Uuid,
+        pairing_id: Uuid,
+        retrieval_nonce: &str,
+    ) -> RemoteSlotTakeResult {
+        let now = Instant::now();
+        let supplied_hash = sha256_nonce(retrieval_nonce);
+        let mut guard = self.slots.lock();
+        let Some(slot) = guard.get(&prompt_id) else {
+            return RemoteSlotTakeResult::NotFound;
+        };
+        let auth_ok = slot.pairing_id == pairing_id
+            && bool::from(slot.retrieval_nonce_sha256.ct_eq(&supplied_hash));
+        if !auth_ok {
+            return RemoteSlotTakeResult::WrongAuth;
+        }
+        if slot.expires_at <= now {
+            guard.remove(&prompt_id);
+            return RemoteSlotTakeResult::Expired;
+        }
+        match guard.remove(&prompt_id) {
+            Some(taken) => RemoteSlotTakeResult::Taken(taken.payload),
+            None => RemoteSlotTakeResult::NotFound,
+        }
+    }
+
+    /// Immediately removes and zeroizes any staged payload for `prompt_id`.
+    pub fn remove(&self, prompt_id: Uuid) -> bool {
+        self.slots.lock().remove(&prompt_id).is_some()
+    }
+
+    /// Sweeps and zeroizes all expired staged payloads, returning the count removed.
+    pub fn purge_expired(&self) -> usize {
+        let now = Instant::now();
+        let mut guard = self.slots.lock();
+        let before = guard.len();
+        guard.retain(|_, slot| slot.expires_at > now);
+        before - guard.len()
+    }
+
+    /// Immediately removes and zeroizes ALL staged payloads (e.g. on Receiver lock/pause/shutdown).
+    pub fn purge_all(&self) -> usize {
+        let mut guard = self.slots.lock();
+        let count = guard.len();
+        guard.clear();
+        count
+    }
+
+    /// Returns the number of currently staged payloads (non-secret count for diagnostics/tests).
+    pub fn len(&self) -> usize {
+        self.slots.lock().len()
+    }
+
+    /// Returns `true` when no staged payloads are currently resident.
+    pub fn is_empty(&self) -> bool {
+        self.slots.lock().is_empty()
+    }
+
+    /// Test helper forcing a slot's deadline into the past without exposing secret bytes.
+    #[doc(hidden)]
+    pub fn force_expire_for_test(&self, prompt_id: Uuid) -> bool {
+        let mut guard = self.slots.lock();
+        if let Some(slot) = guard.get_mut(&prompt_id) {
+            slot.expires_at = Instant::now() - Duration::from_secs(1);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Receipt returned when enqueuing a remote prompt on a Receiver.
+///
+/// Intentionally does NOT implement `Clone` and redacts `retrieval_nonce` in `Debug`.
+pub struct EnqueuedRemotePrompt {
+    pub prompt_id: Uuid,
+    pub retrieval_nonce: Zeroizing<String>,
+    pub expires_at: DateTime<Utc>,
+    pub newly_enqueued: bool,
+}
+
+impl fmt::Debug for EnqueuedRemotePrompt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnqueuedRemotePrompt")
+            .field("prompt_id", &self.prompt_id)
+            .field("retrieval_nonce", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .field("newly_enqueued", &self.newly_enqueued)
+            .finish()
+    }
+}
+
+/// Errors returned when enqueuing a remote prompt on a Receiver.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum RemoteEnqueueError {
+    #[error("remote prompt cap exceeded for pairing or globally")]
+    CapExceeded,
+    #[error("invalid remote prompt request: {0}")]
+    InvalidSpec(String),
+    #[error("remote client_request_id conflicts with an existing prompt: {0}")]
+    Conflict(String),
+}
+
+/// Outcome of polling a remote prompt on the Receiver (`GET /api/v1/remote/prompts/{id}?wait=...`).
+///
+/// Intentionally does NOT implement `Clone` and redacts any approved payload in `Debug`.
+pub enum RemotePromptPollResult {
+    Pending,
+    Approved(RemotePromptApprovedPayload),
+    Denied(Option<String>),
+    Expired,
+    Gone,
+    WrongNonce,
+    NotFound,
+}
+
+impl fmt::Debug for RemotePromptPollResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pending => f.write_str("Pending"),
+            Self::Approved(payload) => f.debug_tuple("Approved").field(payload).finish(),
+            Self::Denied(reason) => f.debug_tuple("Denied").field(reason).finish(),
+            Self::Expired => f.write_str("Expired"),
+            Self::Gone => f.write_str("Gone"),
+            Self::WrongNonce => f.write_str("WrongNonce"),
+            Self::NotFound => f.write_str("NotFound"),
+        }
+    }
+}
+
+/// Outcome of cancelling a remote prompt on the Receiver (`DELETE /api/v1/remote/prompts/{id}`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteCancelResult {
+    Cancelled,
+    WrongNonce,
+    NotFound,
+}
+
 /// Typed errors returned by owner prompt submission and denial APIs, mapping directly to
 /// Appendix A.4 HTTP status codes and wire error codes.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -324,6 +878,10 @@ pub struct ClaimedOwnerPrompt {
     pub caller_key: String,
     pub caller_label: String,
     pub spec: OwnerPromptSpec,
+    pub remote_return_mode: bool,
+    pub remote_pairing_id: Option<Uuid>,
+    pub remote_nonce_sha256: Option<[u8; 32]>,
+    pub remote_source: Option<RemotePromptSource>,
 }
 
 /// Result returned to an awaiting agent call from [`OwnerPromptQueue::submit_or_wait`].
@@ -379,6 +937,12 @@ struct OwnerPromptTicket {
     created_at_epoch_ms: i64,
     expires_at_epoch_ms: i64,
     notify: Arc<Notify>,
+    remote_source: Option<RemotePromptSource>,
+    remote_return_mode: bool,
+    remote_pairing_id: Option<Uuid>,
+    remote_client_request_id: Option<Uuid>,
+    remote_nonce_sha256: Option<[u8; 32]>,
+    remote_consumed: bool,
 }
 
 /// Thread-safe zero-secret-residency queue of pending owner prompts.
@@ -521,6 +1085,8 @@ impl OwnerPromptQueue {
                             remaining_sec,
                             vault_credential,
                             ephemeral,
+                            remote_source: t.remote_source.clone(),
+                            remote_return_mode: t.remote_return_mode,
                         },
                     )
                 })
@@ -532,6 +1098,444 @@ impl OwnerPromptQueue {
         }
         rows.sort_by_key(|(created, _)| *created);
         rows.into_iter().map(|(_, dto)| dto).collect()
+    }
+
+    /// Returns `(pending_for_pairing, pending_global_remote)` counts for unexpired pending/submitting
+    /// remote prompts (completely separate from local `MAX_PENDING_OWNER_PROMPTS`).
+    pub fn pending_remote_counts(&self, pairing_id: Uuid) -> (usize, usize) {
+        let now = Instant::now();
+        let (counts, to_notify) = {
+            let mut guard = self.tickets.lock();
+            let to_notify = Self::prune_locked(&mut guard, now);
+            let mut per_pairing = 0usize;
+            let mut global = 0usize;
+            for ticket in guard.values() {
+                if ticket.remote_return_mode
+                    && matches!(
+                        ticket.state,
+                        OwnerPromptState::Pending | OwnerPromptState::Submitting
+                    )
+                {
+                    global += 1;
+                    if ticket.remote_pairing_id == Some(pairing_id) {
+                        per_pairing += 1;
+                    }
+                }
+            }
+            ((per_pairing, global), to_notify)
+        };
+        for n in to_notify {
+            n.notify_waiters();
+        }
+        counts
+    }
+
+    /// Returns `true` if `prompt_id` exists in this queue as a remote-return ticket.
+    pub fn has_remote_ticket(&self, prompt_id: Uuid) -> bool {
+        self.tickets
+            .lock()
+            .get(&prompt_id)
+            .is_some_and(|t| t.remote_return_mode)
+    }
+
+    /// Returns `true` if an active remote ticket already exists for `(pairing_id, client_request_id)`.
+    pub fn has_remote_client_request(&self, pairing_id: Uuid, client_request_id: Uuid) -> bool {
+        let now = Instant::now();
+        let mut guard = self.tickets.lock();
+        let _ = Self::prune_locked(&mut guard, now);
+        guard.values().any(|t| {
+            t.remote_return_mode
+                && t.remote_pairing_id == Some(pairing_id)
+                && t.remote_client_request_id == Some(client_request_id)
+                && matches!(
+                    t.state,
+                    OwnerPromptState::Pending | OwnerPromptState::Submitting
+                )
+        })
+    }
+
+    /// Enqueues a remote-return prompt ticket (Receiver side) with separate per-pairing (`4`) and
+    /// global (`16`) caps and idempotent `client_request_id` deduplication per `pairing_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_remote_prompt(
+        &self,
+        pairing_id: Uuid,
+        client_request_id: Option<Uuid>,
+        remote_source: RemotePromptSource,
+        scope_fingerprint: [u8; 32],
+        spec: OwnerPromptSpec,
+        ttl_secs: u64,
+    ) -> Result<EnqueuedRemotePrompt, RemoteEnqueueError> {
+        let effective_ttl = Duration::from_secs(ttl_secs.clamp(1, OWNER_PROMPT_TTL_SECS));
+        let now = Instant::now();
+        let now_utc = Utc::now();
+        let now_ms = now_utc.timestamp_millis();
+
+        let (result, expired_notifies) = {
+            let mut guard = self.tickets.lock();
+            let expired_notifies = Self::prune_locked(&mut guard, now);
+
+            // 1. Idempotent retry check for `(pairing_id, client_request_id)`.
+            if let Some(req_id) = client_request_id {
+                if let Some(existing) = guard.values_mut().find(|t| {
+                    t.remote_return_mode
+                        && t.remote_pairing_id == Some(pairing_id)
+                        && t.remote_client_request_id == Some(req_id)
+                }) {
+                    if existing.scope_fingerprint != scope_fingerprint {
+                        let res = Err(RemoteEnqueueError::Conflict(
+                            "client_request_id already used for a different prompt scope"
+                                .to_owned(),
+                        ));
+                        (res, expired_notifies)
+                    } else if matches!(existing.state, OwnerPromptState::Pending)
+                        && existing.expires_at > now
+                    {
+                        // Rotate retrieval nonce on idempotent POST retry so zero plaintext nonces
+                        // are stored in the queue while avoiding duplicate popups.
+                        let (nonce, nonce_hash) = generate_retrieval_nonce();
+                        existing.remote_nonce_sha256 = Some(nonce_hash);
+                        let rem = existing.expires_at.saturating_duration_since(now);
+                        let expires_at = now_utc
+                            + chrono::Duration::from_std(rem)
+                                .unwrap_or_else(|_| chrono::Duration::seconds(0));
+                        let res = Ok(EnqueuedRemotePrompt {
+                            prompt_id: existing.id,
+                            retrieval_nonce: nonce,
+                            expires_at,
+                            newly_enqueued: false,
+                        });
+                        (res, expired_notifies)
+                    } else {
+                        let res = Err(RemoteEnqueueError::Conflict(
+                            "client_request_id has already been handled or expired".to_owned(),
+                        ));
+                        (res, expired_notifies)
+                    }
+                } else {
+                    let res = Self::insert_remote_ticket_locked(
+                        &mut guard,
+                        pairing_id,
+                        Some(req_id),
+                        remote_source,
+                        scope_fingerprint,
+                        spec,
+                        effective_ttl,
+                        now,
+                        now_utc,
+                        now_ms,
+                    );
+                    (res, expired_notifies)
+                }
+            } else {
+                let res = Self::insert_remote_ticket_locked(
+                    &mut guard,
+                    pairing_id,
+                    None,
+                    remote_source,
+                    scope_fingerprint,
+                    spec,
+                    effective_ttl,
+                    now,
+                    now_utc,
+                    now_ms,
+                );
+                (res, expired_notifies)
+            }
+        };
+
+        for n in expired_notifies {
+            n.notify_waiters();
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_remote_ticket_locked(
+        guard: &mut HashMap<Uuid, OwnerPromptTicket>,
+        pairing_id: Uuid,
+        client_request_id: Option<Uuid>,
+        remote_source: RemotePromptSource,
+        scope_fingerprint: [u8; 32],
+        spec: OwnerPromptSpec,
+        ttl: Duration,
+        now: Instant,
+        now_utc: DateTime<Utc>,
+        now_ms: i64,
+    ) -> Result<EnqueuedRemotePrompt, RemoteEnqueueError> {
+        let mut per_pairing = 0usize;
+        let mut global_remote = 0usize;
+        for ticket in guard.values() {
+            if ticket.remote_return_mode
+                && matches!(
+                    ticket.state,
+                    OwnerPromptState::Pending | OwnerPromptState::Submitting
+                )
+            {
+                global_remote += 1;
+                if ticket.remote_pairing_id == Some(pairing_id) {
+                    per_pairing += 1;
+                }
+            }
+        }
+        if per_pairing >= MAX_PENDING_REMOTE_PROMPTS_PER_PAIRING
+            || global_remote >= MAX_PENDING_REMOTE_PROMPTS_GLOBAL
+        {
+            return Err(RemoteEnqueueError::CapExceeded);
+        }
+
+        let prompt_id = Uuid::new_v4();
+        let (retrieval_nonce, nonce_sha256) = generate_retrieval_nonce();
+        let caller_key = format!("remote-pairing:{}", pairing_id.hyphenated());
+        let caller_label = if remote_source.reported_agent.is_empty() {
+            remote_source.pairing_label.clone()
+        } else {
+            format!(
+                "{} ({})",
+                remote_source.pairing_label, remote_source.reported_agent
+            )
+        };
+        let expires_at = now + ttl;
+        let expires_at_epoch_ms = now_ms.saturating_add(ttl.as_millis() as i64);
+        let expires_at_utc = now_utc
+            + chrono::Duration::from_std(ttl)
+                .unwrap_or_else(|_| chrono::Duration::seconds(OWNER_PROMPT_TTL_SECS as i64));
+
+        guard.insert(
+            prompt_id,
+            OwnerPromptTicket {
+                id: prompt_id,
+                caller_key,
+                caller_label,
+                scope_fingerprint,
+                spec,
+                state: OwnerPromptState::Pending,
+                delivered: false,
+                created_at: now,
+                expires_at,
+                created_at_epoch_ms: now_ms,
+                expires_at_epoch_ms,
+                notify: Arc::new(Notify::new()),
+                remote_source: Some(remote_source),
+                remote_return_mode: true,
+                remote_pairing_id: Some(pairing_id),
+                remote_client_request_id: client_request_id,
+                remote_nonce_sha256: Some(nonce_sha256),
+                remote_consumed: false,
+            },
+        );
+
+        Ok(EnqueuedRemotePrompt {
+            prompt_id,
+            retrieval_nonce,
+            expires_at: expires_at_utc,
+            newly_enqueued: true,
+        })
+    }
+
+    /// Long-polls a remote prompt ticket up to `wait_secs.min(REMOTE_LONG_POLL_MAX_SECS)` seconds.
+    ///
+    /// - Wrong `pairing_id` returns [`RemotePromptPollResult::NotFound`] so other VMs cannot
+    ///   enumerate prompt IDs.
+    /// - Wrong `retrieval_nonce` for the owning pairing returns [`RemotePromptPollResult::WrongNonce`].
+    /// - Approved payloads are retrieved once via [`RemoteReturnSlots::take`] and marked consumed
+    ///   so any subsequent poll returns [`RemotePromptPollResult::Gone`].
+    pub async fn poll_remote_prompt_wait(
+        &self,
+        slots: &RemoteReturnSlots,
+        prompt_id: Uuid,
+        pairing_id: Uuid,
+        retrieval_nonce: &str,
+        wait_secs: u64,
+    ) -> RemotePromptPollResult {
+        let clamped_wait = Duration::from_secs(wait_secs.min(REMOTE_LONG_POLL_MAX_SECS));
+        let supplied_hash = sha256_nonce(retrieval_nonce);
+
+        let notified_opt = {
+            let now = Instant::now();
+            let mut guard = self.tickets.lock();
+            let expired_notifies = Self::prune_locked(&mut guard, now);
+            let outcome = Self::check_remote_ticket_locked(
+                &mut guard,
+                slots,
+                prompt_id,
+                pairing_id,
+                retrieval_nonce,
+                &supplied_hash,
+                !clamped_wait.is_zero(),
+            );
+            drop(guard);
+            for n in expired_notifies {
+                n.notify_waiters();
+            }
+            match outcome {
+                RemotePollCheck::Ready(res) => return res,
+                RemotePollCheck::Wait(notified) => Some(notified),
+            }
+        };
+
+        if let Some(notified) = notified_opt {
+            let _ = timeout(clamped_wait, notified).await;
+        }
+
+        let now = Instant::now();
+        let (final_res, post_notifies) = {
+            let mut guard = self.tickets.lock();
+            let post_notifies = Self::prune_locked(&mut guard, now);
+            let res = match Self::check_remote_ticket_locked(
+                &mut guard,
+                slots,
+                prompt_id,
+                pairing_id,
+                retrieval_nonce,
+                &supplied_hash,
+                false,
+            ) {
+                RemotePollCheck::Ready(res) => res,
+                RemotePollCheck::Wait(_) => RemotePromptPollResult::Pending,
+            };
+            (res, post_notifies)
+        };
+        for n in post_notifies {
+            n.notify_waiters();
+        }
+        final_res
+    }
+
+    fn check_remote_ticket_locked(
+        guard: &mut HashMap<Uuid, OwnerPromptTicket>,
+        slots: &RemoteReturnSlots,
+        prompt_id: Uuid,
+        pairing_id: Uuid,
+        retrieval_nonce: &str,
+        supplied_hash: &[u8; 32],
+        enable_wait: bool,
+    ) -> RemotePollCheck {
+        let Some(ticket) = guard.get_mut(&prompt_id) else {
+            return RemotePollCheck::Ready(RemotePromptPollResult::NotFound);
+        };
+        if !ticket.remote_return_mode || ticket.remote_pairing_id != Some(pairing_id) {
+            return RemotePollCheck::Ready(RemotePromptPollResult::NotFound);
+        }
+        let Some(expected_hash) = ticket.remote_nonce_sha256 else {
+            return RemotePollCheck::Ready(RemotePromptPollResult::NotFound);
+        };
+        if !bool::from(expected_hash.ct_eq(supplied_hash)) {
+            return RemotePollCheck::Ready(RemotePromptPollResult::WrongNonce);
+        }
+        match &ticket.state {
+            OwnerPromptState::Pending | OwnerPromptState::Submitting => {
+                if enable_wait {
+                    let mut notified = Box::pin(Arc::clone(&ticket.notify).notified_owned());
+                    notified.as_mut().enable();
+                    RemotePollCheck::Wait(notified)
+                } else {
+                    RemotePollCheck::Ready(RemotePromptPollResult::Pending)
+                }
+            }
+            OwnerPromptState::Approved(OwnerPromptOutcome::RemoteDelivered) => {
+                if ticket.remote_consumed {
+                    return RemotePollCheck::Ready(RemotePromptPollResult::Gone);
+                }
+                match slots.take(prompt_id, pairing_id, retrieval_nonce) {
+                    RemoteSlotTakeResult::Taken(payload) => {
+                        ticket.remote_consumed = true;
+                        ticket.delivered = true;
+                        RemotePollCheck::Ready(RemotePromptPollResult::Approved(payload))
+                    }
+                    RemoteSlotTakeResult::Expired => {
+                        ticket.remote_consumed = true;
+                        RemotePollCheck::Ready(RemotePromptPollResult::Expired)
+                    }
+                    RemoteSlotTakeResult::NotFound => {
+                        ticket.remote_consumed = true;
+                        RemotePollCheck::Ready(RemotePromptPollResult::Gone)
+                    }
+                    RemoteSlotTakeResult::WrongAuth => {
+                        RemotePollCheck::Ready(RemotePromptPollResult::WrongNonce)
+                    }
+                }
+            }
+            OwnerPromptState::Approved(_) => {
+                RemotePollCheck::Ready(RemotePromptPollResult::NotFound)
+            }
+            OwnerPromptState::Denied(reason) => {
+                RemotePollCheck::Ready(RemotePromptPollResult::Denied(Some(reason.clone())))
+            }
+            OwnerPromptState::Expired => {
+                if ticket.remote_consumed {
+                    RemotePollCheck::Ready(RemotePromptPollResult::Gone)
+                } else {
+                    RemotePollCheck::Ready(RemotePromptPollResult::Expired)
+                }
+            }
+        }
+    }
+
+    /// Cancels a remote prompt ticket (`DELETE /api/v1/remote/prompts/{id}`), expiring the ticket,
+    /// zeroizing any staged [`RemoteReturnSlots`] entry, and waking any waiters.
+    pub fn cancel_remote_prompt(
+        &self,
+        slots: &RemoteReturnSlots,
+        prompt_id: Uuid,
+        pairing_id: Uuid,
+        retrieval_nonce: &str,
+    ) -> RemoteCancelResult {
+        let supplied_hash = sha256_nonce(retrieval_nonce);
+        let (res, notify_opt) = {
+            let mut guard = self.tickets.lock();
+            let Some(ticket) = guard.get_mut(&prompt_id) else {
+                return RemoteCancelResult::NotFound;
+            };
+            if !ticket.remote_return_mode || ticket.remote_pairing_id != Some(pairing_id) {
+                return RemoteCancelResult::NotFound;
+            }
+            let Some(expected_hash) = ticket.remote_nonce_sha256 else {
+                return RemoteCancelResult::NotFound;
+            };
+            if !bool::from(expected_hash.ct_eq(&supplied_hash)) {
+                return RemoteCancelResult::WrongNonce;
+            }
+            ticket.state = OwnerPromptState::Expired;
+            ticket.remote_consumed = true;
+            slots.remove(prompt_id);
+            (
+                RemoteCancelResult::Cancelled,
+                Some(Arc::clone(&ticket.notify)),
+            )
+        };
+        if let Some(n) = notify_opt {
+            n.notify_waiters();
+        }
+        res
+    }
+
+    /// Expires all pending remote prompts and purges all staged [`RemoteReturnSlots`] entries
+    /// (called on Receiver desktop lock, pause, or shutdown). Local prompts are untouched.
+    pub fn expire_all_remote_prompts(&self, slots: &RemoteReturnSlots) -> usize {
+        let to_notify = {
+            let mut guard = self.tickets.lock();
+            let mut notifies = Vec::new();
+            for ticket in guard.values_mut() {
+                if ticket.remote_return_mode {
+                    if matches!(
+                        ticket.state,
+                        OwnerPromptState::Pending | OwnerPromptState::Submitting
+                    ) {
+                        ticket.state = OwnerPromptState::Expired;
+                        notifies.push(Arc::clone(&ticket.notify));
+                    }
+                    ticket.remote_consumed = true;
+                }
+            }
+            slots.purge_all();
+            notifies
+        };
+        let count = to_notify.len();
+        for n in to_notify {
+            n.notify_waiters();
+        }
+        count
     }
 
     /// Enqueues a new owner prompt (or re-attaches to an existing matching `request_id` /
@@ -561,10 +1565,11 @@ impl OwnerPromptQueue {
             let mut guard = self.tickets.lock();
             let expired_notifies = Self::prune_locked(&mut guard, now);
 
-            // 1. Explicit re-attach by request_id.
+            // 1. Explicit re-attach by request_id (local tickets only).
             if let Some(req_id) = requested_id {
                 if let Some(existing) = guard.get_mut(&req_id) {
-                    if existing.caller_key != caller_key
+                    if existing.remote_return_mode
+                        || existing.caller_key != caller_key
                         || existing.scope_fingerprint != scope_fingerprint
                     {
                         drop(guard);
@@ -607,10 +1612,12 @@ impl OwnerPromptQueue {
                 } else if let Some((existing_id, existing_notify)) = guard
                     .values()
                     .find(|t| {
-                        matches!(
-                            t.state,
-                            OwnerPromptState::Pending | OwnerPromptState::Submitting
-                        ) && t.caller_key == caller_key
+                        !t.remote_return_mode
+                            && matches!(
+                                t.state,
+                                OwnerPromptState::Pending | OwnerPromptState::Submitting
+                            )
+                            && t.caller_key == caller_key
                             && t.scope_fingerprint == scope_fingerprint
                             && t.expires_at > now
                     })
@@ -624,10 +1631,11 @@ impl OwnerPromptQueue {
                     let pending_count = guard
                         .values()
                         .filter(|t| {
-                            matches!(
-                                t.state,
-                                OwnerPromptState::Pending | OwnerPromptState::Submitting
-                            )
+                            !t.remote_return_mode
+                                && matches!(
+                                    t.state,
+                                    OwnerPromptState::Pending | OwnerPromptState::Submitting
+                                )
                         })
                         .count();
                     if pending_count >= MAX_PENDING_OWNER_PROMPTS {
@@ -658,6 +1666,12 @@ impl OwnerPromptQueue {
                             created_at_epoch_ms: now_ms,
                             expires_at_epoch_ms,
                             notify: n,
+                            remote_source: None,
+                            remote_return_mode: false,
+                            remote_pairing_id: None,
+                            remote_client_request_id: None,
+                            remote_nonce_sha256: None,
+                            remote_consumed: false,
                         },
                     );
                     (new_id, notified, true, expired_notifies)
@@ -665,10 +1679,12 @@ impl OwnerPromptQueue {
             } else if let Some((existing_id, existing_notify)) = guard
                 .values()
                 .find(|t| {
-                    matches!(
-                        t.state,
-                        OwnerPromptState::Pending | OwnerPromptState::Submitting
-                    ) && t.caller_key == caller_key
+                    !t.remote_return_mode
+                        && matches!(
+                            t.state,
+                            OwnerPromptState::Pending | OwnerPromptState::Submitting
+                        )
+                        && t.caller_key == caller_key
                         && t.scope_fingerprint == scope_fingerprint
                         && t.expires_at > now
                 })
@@ -681,10 +1697,11 @@ impl OwnerPromptQueue {
                 let pending_count = guard
                     .values()
                     .filter(|t| {
-                        matches!(
-                            t.state,
-                            OwnerPromptState::Pending | OwnerPromptState::Submitting
-                        )
+                        !t.remote_return_mode
+                            && matches!(
+                                t.state,
+                                OwnerPromptState::Pending | OwnerPromptState::Submitting
+                            )
                     })
                     .count();
                 if pending_count >= MAX_PENDING_OWNER_PROMPTS {
@@ -715,6 +1732,12 @@ impl OwnerPromptQueue {
                         created_at_epoch_ms: now_ms,
                         expires_at_epoch_ms,
                         notify: n,
+                        remote_source: None,
+                        remote_return_mode: false,
+                        remote_pairing_id: None,
+                        remote_client_request_id: None,
+                        remote_nonce_sha256: None,
+                        remote_consumed: false,
                     },
                 );
                 (new_id, notified, true, expired_notifies)
@@ -768,9 +1791,26 @@ impl OwnerPromptQueue {
         result
     }
 
-    /// Atomically transitions a ticket from `Pending -> Submitting` to prevent concurrent
+    /// Atomically transitions a LOCAL ticket from `Pending -> Submitting` to prevent concurrent
     /// double-submits across Desktop UI and Headless Owner Plane.
+    ///
+    /// Strictly rejects tickets with `remote_return_mode == true` (`OwnerPromptError::InvalidRequest`).
     pub fn begin_submit(&self, id: Uuid) -> Result<ClaimedOwnerPrompt, OwnerPromptError> {
+        self.begin_submit_inner(id, false)
+    }
+
+    /// Atomically transitions a REMOTE-RETURN ticket from `Pending -> Submitting`.
+    ///
+    /// Strictly rejects local tickets with `remote_return_mode == false` (`OwnerPromptError::InvalidRequest`).
+    pub fn begin_submit_remote(&self, id: Uuid) -> Result<ClaimedOwnerPrompt, OwnerPromptError> {
+        self.begin_submit_inner(id, true)
+    }
+
+    fn begin_submit_inner(
+        &self,
+        id: Uuid,
+        expect_remote: bool,
+    ) -> Result<ClaimedOwnerPrompt, OwnerPromptError> {
         let now = Instant::now();
         let (res, to_notify) = {
             let mut guard = self.tickets.lock();
@@ -779,27 +1819,43 @@ impl OwnerPromptQueue {
                 None => Err(OwnerPromptError::NotFound(format!(
                     "Owner prompt '{id}' was not found."
                 ))),
-                Some(ticket) => match &ticket.state {
-                    OwnerPromptState::Pending => {
-                        ticket.state = OwnerPromptState::Submitting;
-                        Ok(ClaimedOwnerPrompt {
-                            id: ticket.id,
-                            caller_key: ticket.caller_key.clone(),
-                            caller_label: ticket.caller_label.clone(),
-                            spec: ticket.spec.clone(),
-                        })
+                Some(ticket) => {
+                    if ticket.remote_return_mode != expect_remote {
+                        Err(OwnerPromptError::InvalidRequest(if expect_remote {
+                            "Local owner prompt cannot be submitted via the remote submit path."
+                                .to_owned()
+                        } else {
+                            "Remote owner prompt must be submitted via submit_remote_owner_prompt."
+                                .to_owned()
+                        }))
+                    } else {
+                        match &ticket.state {
+                            OwnerPromptState::Pending => {
+                                ticket.state = OwnerPromptState::Submitting;
+                                Ok(ClaimedOwnerPrompt {
+                                    id: ticket.id,
+                                    caller_key: ticket.caller_key.clone(),
+                                    caller_label: ticket.caller_label.clone(),
+                                    spec: ticket.spec.clone(),
+                                    remote_return_mode: ticket.remote_return_mode,
+                                    remote_pairing_id: ticket.remote_pairing_id,
+                                    remote_nonce_sha256: ticket.remote_nonce_sha256,
+                                    remote_source: ticket.remote_source.clone(),
+                                })
+                            }
+                            OwnerPromptState::Submitting | OwnerPromptState::Approved(_) => {
+                                Err(OwnerPromptError::Conflict(
+                                    "This prompt was already handled on another device.".to_owned(),
+                                ))
+                            }
+                            OwnerPromptState::Denied(_) | OwnerPromptState::Expired => {
+                                Err(OwnerPromptError::Expired(
+                                    "This prompt has expired or was already declined.".to_owned(),
+                                ))
+                            }
+                        }
                     }
-                    OwnerPromptState::Submitting | OwnerPromptState::Approved(_) => {
-                        Err(OwnerPromptError::Conflict(
-                            "This prompt was already handled on another device.".to_owned(),
-                        ))
-                    }
-                    OwnerPromptState::Denied(_) | OwnerPromptState::Expired => {
-                        Err(OwnerPromptError::Expired(
-                            "This prompt has expired or was already declined.".to_owned(),
-                        ))
-                    }
-                },
+                }
             };
             (res, to_notify)
         };
@@ -883,6 +1939,10 @@ impl OwnerPromptQueue {
                             caller_key: ticket.caller_key.clone(),
                             caller_label: ticket.caller_label.clone(),
                             spec: ticket.spec.clone(),
+                            remote_return_mode: ticket.remote_return_mode,
+                            remote_pairing_id: ticket.remote_pairing_id,
+                            remote_nonce_sha256: ticket.remote_nonce_sha256,
+                            remote_source: ticket.remote_source.clone(),
                         };
                         (Ok(claimed), Some(Arc::clone(&ticket.notify)))
                     }
@@ -919,11 +1979,14 @@ impl OwnerPromptQueue {
         let (res, expired_notifies) = {
             let mut guard = self.tickets.lock();
             let expired_notifies = Self::prune_locked(&mut guard, now);
-            let res = guard.get_mut(&id).map(|ticket| {
-                if ticket.caller_key != caller_key {
-                    return OwnerPromptStatusLookup::CallerMismatch;
+            let res = guard.get_mut(&id).and_then(|ticket| {
+                if ticket.remote_return_mode {
+                    return None;
                 }
-                match &ticket.state {
+                if ticket.caller_key != caller_key {
+                    return Some(OwnerPromptStatusLookup::CallerMismatch);
+                }
+                Some(match &ticket.state {
                     OwnerPromptState::Pending | OwnerPromptState::Submitting => {
                         let remaining_sec = ticket
                             .expires_at
@@ -938,7 +2001,7 @@ impl OwnerPromptQueue {
                     OwnerPromptState::Expired => OwnerPromptStatusLookup::Expired,
                     OwnerPromptState::Approved(outcome) => {
                         if ticket.delivered {
-                            return OwnerPromptStatusLookup::AlreadyDelivered;
+                            return Some(OwnerPromptStatusLookup::AlreadyDelivered);
                         }
                         match outcome {
                             OwnerPromptOutcome::VaultCredential {
@@ -962,11 +2025,11 @@ impl OwnerPromptQueue {
                             } => {
                                 let Some(rem) = expires_at.checked_duration_since(now) else {
                                     ticket.delivered = true;
-                                    return OwnerPromptStatusLookup::Expired;
+                                    return Some(OwnerPromptStatusLookup::Expired);
                                 };
                                 if rem.is_zero() {
                                     ticket.delivered = true;
-                                    return OwnerPromptStatusLookup::Expired;
+                                    return Some(OwnerPromptStatusLookup::Expired);
                                 }
                                 ticket.delivered = true;
                                 OwnerPromptStatusLookup::ApprovedEphemeral {
@@ -975,9 +2038,12 @@ impl OwnerPromptQueue {
                                     allowed_origins: allowed_origins.clone(),
                                 }
                             }
+                            OwnerPromptOutcome::RemoteDelivered => {
+                                OwnerPromptStatusLookup::AlreadyDelivered
+                            }
                         }
                     }
-                }
+                })
             });
             (res, expired_notifies)
         };
@@ -998,6 +2064,11 @@ impl OwnerPromptQueue {
             false
         }
     }
+}
+
+enum RemotePollCheck {
+    Ready(RemotePromptPollResult),
+    Wait(std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>),
 }
 
 fn deliver_approved_outcome(
@@ -1193,5 +2264,359 @@ mod tests {
                 .is_err()
         );
         assert!(serde_json::from_str::<OwnerPromptSubmission>(r#"["not","an","object"]"#).is_err());
+    }
+
+    #[test]
+    fn remote_owner_prompt_submission_rejects_vault_id_and_redacts_debug() {
+        let secret_val = "s3cr3t-remote-val-999";
+        let eph: RemoteOwnerPromptSubmission =
+            serde_json::from_str(&format!(r#"{{"secret":"{secret_val}"}}"#)).unwrap();
+        let dbg_eph = format!("{eph:?}");
+        assert!(!dbg_eph.contains(secret_val));
+        assert!(dbg_eph.contains("[REDACTED]"));
+
+        let vc: RemoteOwnerPromptSubmission = serde_json::from_str(&format!(
+            r#"{{"values":{{"username":"alice","password":"{secret_val}"}}}}"#
+        ))
+        .unwrap();
+        let dbg_vc = format!("{vc:?}");
+        assert!(!dbg_vc.contains(secret_val));
+        assert!(dbg_vc.contains("[REDACTED]"));
+
+        // vault_id MUST be rejected on RemoteOwnerPromptSubmission.
+        let vid = Uuid::new_v4();
+        assert!(
+            serde_json::from_str::<RemoteOwnerPromptSubmission>(&format!(
+                r#"{{"vault_id":"{vid}","values":{{"password":"pw"}}}}"#
+            ))
+            .is_err()
+        );
+        assert!(serde_json::from_str::<RemoteOwnerPromptSubmission>(
+            r#"{"secret":"1","values":{"password":"2"}}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn pure_validate_vault_credential_submission_checks_fields_url_and_totp() {
+        let spec = VaultCredentialPromptSpec {
+            group_path: vec!["Cloud".to_owned()],
+            group_path_display: "Cloud".to_owned(),
+            title: "Example App".to_owned(),
+            reason: "Sign in".to_owned(),
+            url: None,
+            allowed_origins: vec!["https://app.example.com:443/".to_owned()],
+            fields: vec![
+                "username".to_owned(),
+                "password".to_owned(),
+                "url".to_owned(),
+                "totp".to_owned(),
+                "notes".to_owned(),
+            ],
+            preferred_vault_id: None,
+        };
+
+        let mut valid = BTreeMap::new();
+        valid.insert("username".to_owned(), SecretText::new("alice".to_owned()));
+        valid.insert(
+            "password".to_owned(),
+            SecretText::new("CorrectHorseBatteryStaple!".to_owned()),
+        );
+        valid.insert(
+            "url".to_owned(),
+            SecretText::new("https://app.example.com/login".to_owned()),
+        );
+        valid.insert(
+            "totp".to_owned(),
+            SecretText::new("JBSWY3DPEHPK3PXP".to_owned()),
+        );
+        // Optional notes omitted -> valid!
+        assert!(validate_vault_credential_submission(&spec, &valid).is_ok());
+
+        // Unexpected field rejected.
+        let mut with_extra = valid.clone();
+        with_extra.insert("rogue".to_owned(), SecretText::new("x".to_owned()));
+        assert!(matches!(
+            validate_vault_credential_submission(&spec, &with_extra),
+            Err(OwnerPromptError::InvalidRequest(_))
+        ));
+
+        // Disallowed URL origin rejected.
+        let mut bad_url = valid.clone();
+        bad_url.insert(
+            "url".to_owned(),
+            SecretText::new("https://evil.example.net/login".to_owned()),
+        );
+        assert!(matches!(
+            validate_vault_credential_submission(&spec, &bad_url),
+            Err(OwnerPromptError::InvalidRequest(_))
+        ));
+
+        // Invalid TOTP seed rejected.
+        let mut bad_totp = valid.clone();
+        bad_totp.insert(
+            "totp".to_owned(),
+            SecretText::new("not-valid-base32!!!".to_owned()),
+        );
+        assert!(matches!(
+            validate_vault_credential_submission(&spec, &bad_totp),
+            Err(OwnerPromptError::InvalidRequest(_))
+        ));
+
+        // Missing required field rejected.
+        let mut missing_pw = valid;
+        missing_pw.remove("password");
+        assert!(matches!(
+            validate_vault_credential_submission(&spec, &missing_pw),
+            Err(OwnerPromptError::InvalidRequest(_))
+        ));
+    }
+
+    #[test]
+    fn remote_return_slots_single_delivery_wrong_auth_expiry_and_purge_all() {
+        use keeper_core::remote::SecretWireText;
+
+        let slots = RemoteReturnSlots::new();
+        let prompt_id = Uuid::new_v4();
+        let pairing_a = Uuid::new_v4();
+        let pairing_b = Uuid::new_v4();
+        let (nonce, nonce_hash) = generate_retrieval_nonce();
+
+        slots.insert(
+            prompt_id,
+            pairing_a,
+            nonce_hash,
+            RemotePromptApprovedPayload::EphemeralSecret {
+                secret: SecretWireText::new("482913"),
+            },
+            Duration::from_secs(300), // clamped to <= 60s
+        );
+        assert_eq!(slots.len(), 1);
+
+        // Wrong pairing and wrong nonce return WrongAuth without evicting the live slot!
+        assert!(matches!(
+            slots.take(prompt_id, pairing_b, nonce.as_str()),
+            RemoteSlotTakeResult::WrongAuth
+        ));
+        assert!(matches!(
+            slots.take(prompt_id, pairing_a, "wrong-nonce"),
+            RemoteSlotTakeResult::WrongAuth
+        ));
+        assert_eq!(slots.len(), 1);
+
+        // Authorized take succeeds once and removes the slot.
+        match slots.take(prompt_id, pairing_a, nonce.as_str()) {
+            RemoteSlotTakeResult::Taken(RemotePromptApprovedPayload::EphemeralSecret {
+                secret,
+            }) => {
+                assert_eq!(secret.as_str(), "482913");
+            }
+            other => panic!("expected Taken, got {other:?}"),
+        }
+        assert!(slots.is_empty());
+        assert!(matches!(
+            slots.take(prompt_id, pairing_a, nonce.as_str()),
+            RemoteSlotTakeResult::NotFound
+        ));
+
+        // Expiry check inside take() returns Expired and evicts the slot.
+        let prompt_exp = Uuid::new_v4();
+        let (nonce2, nonce_hash2) = generate_retrieval_nonce();
+        slots.insert(
+            prompt_exp,
+            pairing_a,
+            nonce_hash2,
+            RemotePromptApprovedPayload::EphemeralSecret {
+                secret: SecretWireText::new("999999"),
+            },
+            Duration::from_secs(30),
+        );
+        assert!(slots.force_expire_for_test(prompt_exp));
+        assert!(matches!(
+            slots.take(prompt_exp, pairing_a, nonce2.as_str()),
+            RemoteSlotTakeResult::Expired
+        ));
+        assert!(slots.is_empty());
+
+        // purge_all clears all resident slots.
+        let p1 = Uuid::new_v4();
+        let p2 = Uuid::new_v4();
+        slots.insert(
+            p1,
+            pairing_a,
+            nonce_hash,
+            RemotePromptApprovedPayload::EphemeralSecret {
+                secret: SecretWireText::new("a"),
+            },
+            Duration::from_secs(30),
+        );
+        slots.insert(
+            p2,
+            pairing_b,
+            nonce_hash2,
+            RemotePromptApprovedPayload::EphemeralSecret {
+                secret: SecretWireText::new("b"),
+            },
+            Duration::from_secs(30),
+        );
+        assert_eq!(slots.purge_all(), 2);
+        assert!(slots.is_empty());
+    }
+
+    #[tokio::test]
+    async fn remote_queue_caps_isolation_idempotency_and_submit_separation() {
+        let queue = OwnerPromptQueue::new();
+        let slots = RemoteReturnSlots::new();
+
+        let source = RemotePromptSource {
+            pairing_label: "dev-vm-01".to_owned(),
+            peer_ip: "192.168.50.10".to_owned(),
+            transport: "tailscale".to_owned(),
+            reported_host: "dev-vm-01".to_owned(),
+            reported_agent: "agent".to_owned(),
+        };
+
+        // Enqueue 4 remote prompts for pairing 1 -> 5th hits per-pairing cap!
+        let pairing_1 = Uuid::new_v4();
+        let client_req_id = Uuid::new_v4();
+        let first = queue
+            .enqueue_remote_prompt(
+                pairing_1,
+                Some(client_req_id),
+                source.clone(),
+                [1u8; 32],
+                sample_eph_spec(),
+                300,
+            )
+            .unwrap();
+        assert!(first.newly_enqueued);
+
+        // Idempotent retry with same client_request_id does NOT open a duplicate popup.
+        let retry = queue
+            .enqueue_remote_prompt(
+                pairing_1,
+                Some(client_req_id),
+                source.clone(),
+                [1u8; 32],
+                sample_eph_spec(),
+                300,
+            )
+            .unwrap();
+        assert!(!retry.newly_enqueued);
+        assert_eq!(retry.prompt_id, first.prompt_id);
+
+        for i in 2..=4u8 {
+            queue
+                .enqueue_remote_prompt(
+                    pairing_1,
+                    None,
+                    source.clone(),
+                    [i; 32],
+                    sample_eph_spec(),
+                    300,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            queue
+                .enqueue_remote_prompt(
+                    pairing_1,
+                    None,
+                    source.clone(),
+                    [5u8; 32],
+                    sample_eph_spec(),
+                    300,
+                )
+                .unwrap_err(),
+            RemoteEnqueueError::CapExceeded
+        );
+
+        // Fill remaining 12 global remote slots across 3 other pairings (total 16).
+        for p_idx in 0..3u8 {
+            let pid = Uuid::new_v4();
+            for j in 0..4u8 {
+                queue
+                    .enqueue_remote_prompt(
+                        pid,
+                        None,
+                        source.clone(),
+                        [10 + p_idx * 10 + j; 32],
+                        sample_eph_spec(),
+                        300,
+                    )
+                    .unwrap();
+            }
+        }
+        // 17th global remote prompt hits global remote cap!
+        let pairing_5 = Uuid::new_v4();
+        assert_eq!(
+            queue
+                .enqueue_remote_prompt(
+                    pairing_5,
+                    None,
+                    source.clone(),
+                    [99u8; 32],
+                    sample_eph_spec(),
+                    300,
+                )
+                .unwrap_err(),
+            RemoteEnqueueError::CapExceeded
+        );
+
+        // Local prompts are completely unstarved when remote queue is at 16/16!
+        let local_res = queue
+            .submit_or_wait(
+                None,
+                "uid:1000".to_owned(),
+                "Local Agent".to_owned(),
+                [77u8; 32],
+                sample_eph_spec(),
+                Duration::ZERO,
+                || {},
+            )
+            .await;
+        let local_id = match local_res {
+            OwnerPromptWaitResult::Pending { request_id, .. } => request_id,
+            other => panic!("expected local Pending, got {other:?}"),
+        };
+
+        // Backend separation: local begin_submit rejects remote ticket; begin_submit_remote rejects local!
+        assert!(matches!(
+            queue.begin_submit(first.prompt_id),
+            Err(OwnerPromptError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            queue.begin_submit_remote(local_id),
+            Err(OwnerPromptError::InvalidRequest(_))
+        ));
+
+        // Wrong pairing polling remote ticket gets NotFound (zero prompt ID enumeration!).
+        assert!(matches!(
+            queue
+                .poll_remote_prompt_wait(
+                    &slots,
+                    first.prompt_id,
+                    pairing_5,
+                    retry.retrieval_nonce.as_str(),
+                    0
+                )
+                .await,
+            RemotePromptPollResult::NotFound
+        ));
+        // Wrong nonce for owning pairing gets WrongNonce.
+        assert!(matches!(
+            queue
+                .poll_remote_prompt_wait(&slots, first.prompt_id, pairing_1, "bad-nonce", 0)
+                .await,
+            RemotePromptPollResult::WrongNonce
+        ));
+
+        // expire_all_remote_prompts expires all 16 remote prompts while preserving the local prompt!
+        let expired_count = queue.expire_all_remote_prompts(&slots);
+        assert_eq!(expired_count, 16);
+        let remaining = queue.pending_dtos();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, local_id);
+        assert!(!remaining[0].remote_return_mode);
     }
 }

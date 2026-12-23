@@ -73,22 +73,46 @@ impl CliTransport for MockNextTransport {
                         ],
                         "reloaded_count": 1
                     }),
-                    "next_request_vault_credential" => json!({
-                        "status": "approved",
-                        "uri": "kp://id/11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222",
-                        "field_uris": {
-                            "username": "kp://id/11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222#username",
-                            "password": "kp://id/11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222#password"
-                        },
-                        "group_path": req["group_path"],
-                        "title": req["title"]
-                    }),
-                    "next_prompt_ephemeral_secret" => json!({
-                        "status": "approved",
-                        "ephemeral_ref": "kp-eph://33333333-3333-4333-8333-333333333333",
-                        "expires_in_sec": 120,
-                        "allowed_origins": req["allowed_origins"]
-                    }),
+                    "next_request_vault_credential" => {
+                        let mut resp = json!({
+                            "status": "approved",
+                            "uri": "kp://id/11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222",
+                            "field_uris": {
+                                "username": "kp://id/11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222#username",
+                                "password": "kp://id/11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222#password"
+                            },
+                            "group_path": req["group_path"],
+                            "title": req["title"]
+                        });
+                        if let Some(tu) = req.get("target_user").and_then(Value::as_str) {
+                            resp["routed_to"] = Value::String(tu.to_owned());
+                            if tu == "fallback-user" {
+                                resp["fallback_notice"] = Value::String(
+                                    "Remote user 'fallback-user' is offline; fell back to local prompt."
+                                        .to_owned(),
+                                );
+                            }
+                        }
+                        resp
+                    }
+                    "next_prompt_ephemeral_secret" => {
+                        let mut resp = json!({
+                            "status": "approved",
+                            "ephemeral_ref": "kp-eph://33333333-3333-4333-8333-333333333333",
+                            "expires_in_sec": 120,
+                            "allowed_origins": req["allowed_origins"]
+                        });
+                        if let Some(tu) = req.get("target_user").and_then(Value::as_str) {
+                            resp["routed_to"] = Value::String(tu.to_owned());
+                            if tu == "fallback-user" {
+                                resp["fallback_notice"] = Value::String(
+                                    "Remote user 'fallback-user' is paused; fell back to local prompt."
+                                        .to_owned(),
+                                );
+                            }
+                        }
+                        resp
+                    }
                     _ => json!({"error": "invalid_request", "detail": "unexpected op"}),
                 };
                 let mut bytes = serde_json::to_vec(&resp).unwrap();
@@ -1434,4 +1458,431 @@ async fn request_credential_and_prompt_ephemeral_cli_parsing_and_dispatch() {
 
     let p4 = resolve_env_broker_endpoint(|_| None);
     assert_eq!(p4, None);
+}
+
+#[tokio::test]
+async fn target_user_cli_flags_validation_and_human_output_for_owner_prompts() {
+    use clap::Parser;
+    use keeper_cli::cli::AgentCommand;
+    use keeper_cli::entrypoint::{KeeperAgentArgs, KeeperAgentCommand};
+
+    let dir = tempdir().unwrap();
+    let transport = MockNextTransport::default();
+
+    // 1. Both `--target-user` and `--user` alias parse on request-credential & prompt-ephemeral.
+    let parsed_cred_long = KeeperAgentArgs::try_parse_from([
+        "keeper-agent",
+        "request-credential",
+        "--title",
+        "Cloud Hosting",
+        "--reason",
+        "Deploy staging service",
+        "--group-path",
+        "Business/Hosting",
+        "--url",
+        "https://api.example.com",
+        "--field",
+        "password",
+        "--target-user",
+        "alice",
+    ])
+    .unwrap();
+    match parsed_cred_long.command {
+        KeeperAgentCommand::Agent(AgentCommand::RequestCredential(args)) => {
+            assert_eq!(args.target_user.as_deref(), Some("alice"));
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let parsed_cred_alias = KeeperAgentArgs::try_parse_from([
+        "keeper-agent",
+        "request-credential",
+        "--title",
+        "Cloud Hosting",
+        "--reason",
+        "Deploy staging service",
+        "--group-path",
+        "Business/Hosting",
+        "--url",
+        "https://api.example.com",
+        "--field",
+        "password",
+        "--user",
+        "bob",
+    ])
+    .unwrap();
+    match parsed_cred_alias.command {
+        KeeperAgentCommand::Agent(AgentCommand::RequestCredential(args)) => {
+            assert_eq!(args.target_user.as_deref(), Some("bob"));
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let parsed_eph_alias = KeeperAgentArgs::try_parse_from([
+        "keeper-agent",
+        "prompt-ephemeral",
+        "--title",
+        "2FA Code",
+        "--reason",
+        "Sign in to staging",
+        "--kind",
+        "otp",
+        "--origin",
+        "https://dash.example.com",
+        "--user",
+        "alice",
+    ])
+    .unwrap();
+    match parsed_eph_alias.command {
+        KeeperAgentCommand::Agent(AgentCommand::PromptEphemeral(args)) => {
+            assert_eq!(args.target_user.as_deref(), Some("alice"));
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    // 2. Reject URLs and invalid aliases with exit code 2 before contacting broker.
+    let mut stdin = Cursor::new(Vec::<u8>::new());
+    for bad_alias in [
+        "https://192.168.50.10:18444",
+        "http://alice.local",
+        "alice bob",
+        "alice:18444",
+        "",
+    ] {
+        let mut out_c = Vec::new();
+        let mut err_c = Vec::new();
+        let rc_c = run_keeper_agent_with(
+            [
+                "keeper-agent",
+                "request-credential",
+                "--title",
+                "Cloud Hosting",
+                "--reason",
+                "Deploy staging service",
+                "--group-path",
+                "Business/Hosting",
+                "--url",
+                "https://api.example.com",
+                "--field",
+                "password",
+                "--target-user",
+                bad_alias,
+            ],
+            dir.path(),
+            r"\\.\pipe\keeper-broker-test",
+            &transport,
+            &mut stdin,
+            &mut out_c,
+            &mut err_c,
+        )
+        .await;
+        assert_eq!(rc_c, 2, "expected exit 2 for bad_alias={bad_alias}");
+        assert!(
+            String::from_utf8_lossy(&err_c).contains("--target-user"),
+            "stderr={}",
+            String::from_utf8_lossy(&err_c)
+        );
+
+        let mut out_e = Vec::new();
+        let mut err_e = Vec::new();
+        let rc_e = run_keeper_agent_with(
+            [
+                "keeper-agent",
+                "prompt-ephemeral",
+                "--title",
+                "2FA Code",
+                "--reason",
+                "Sign in to staging",
+                "--kind",
+                "otp",
+                "--origin",
+                "https://dash.example.com",
+                "--user",
+                bad_alias,
+            ],
+            dir.path(),
+            r"\\.\pipe\keeper-broker-test",
+            &transport,
+            &mut stdin,
+            &mut out_e,
+            &mut err_e,
+        )
+        .await;
+        assert_eq!(rc_e, 2, "expected exit 2 for bad_alias={bad_alias}");
+        assert!(
+            String::from_utf8_lossy(&err_e).contains("--target-user"),
+            "stderr={}",
+            String::from_utf8_lossy(&err_e)
+        );
+    }
+    assert!(
+        transport.captured.lock().unwrap().is_empty(),
+        "invalid --target-user must never reach the broker"
+    );
+
+    // 3. Human-readable output prints `Routed to: <alias>` and `Fallback notice: ...` cleanly.
+    let mut out1 = Vec::new();
+    let mut err1 = Vec::new();
+    let rc1 = run_keeper_agent_with(
+        [
+            "keeper-agent",
+            "request-credential",
+            "--title",
+            "Cloud Hosting",
+            "--reason",
+            "Deploy staging service",
+            "--group-path",
+            "Business/Hosting",
+            "--url",
+            "https://api.example.com",
+            "--field",
+            "username",
+            "--field",
+            "password",
+            "--target-user",
+            "Fallback-User",
+        ],
+        dir.path(),
+        r"\\.\pipe\keeper-broker-test",
+        &transport,
+        &mut stdin,
+        &mut out1,
+        &mut err1,
+    )
+    .await;
+    assert_eq!(rc1, 0, "stderr1={}", String::from_utf8_lossy(&err1));
+    let text1 = String::from_utf8(out1).unwrap();
+    assert!(text1.contains("Status: approved"), "got: {text1}");
+    assert!(text1.contains("Routed to: fallback-user"), "got: {text1}");
+    assert!(
+        text1.contains(
+            "Fallback notice: Remote user 'fallback-user' is offline; fell back to local prompt."
+        ),
+        "got: {text1}"
+    );
+    assert!(text1.contains("URI: kp://id/"), "got: {text1}");
+
+    let mut out2 = Vec::new();
+    let mut err2 = Vec::new();
+    let rc2 = run_keeper_agent_with(
+        [
+            "keeper-agent",
+            "prompt-ephemeral",
+            "--title",
+            "2FA Code",
+            "--reason",
+            "Sign in to staging",
+            "--kind",
+            "otp",
+            "--origin",
+            "https://dash.example.com",
+            "--user",
+            "Alice",
+        ],
+        dir.path(),
+        r"\\.\pipe\keeper-broker-test",
+        &transport,
+        &mut stdin,
+        &mut out2,
+        &mut err2,
+    )
+    .await;
+    assert_eq!(rc2, 0, "stderr2={}", String::from_utf8_lossy(&err2));
+    let text2 = String::from_utf8(out2).unwrap();
+    assert!(text2.contains("Status: approved"), "got: {text2}");
+    assert!(text2.contains("Routed to: alice"), "got: {text2}");
+    assert!(!text2.contains("Fallback notice:"), "got: {text2}");
+    assert!(
+        text2.contains("Ephemeral Ref: kp-eph://33333333-3333-4333-8333-333333333333"),
+        "got: {text2}"
+    );
+
+    let captured = transport.captured.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    assert_eq!(captured[0]["target_user"], "fallback-user");
+    assert_eq!(captured[1]["target_user"], "alice");
+}
+
+#[tokio::test]
+async fn doctor_parses_and_renders_remote_user_prompts_without_leaking_secrets() {
+    let dir = tempdir().unwrap();
+    let transport = MockDoctorStatusTransport::new(
+        json!({
+            "agent_paused": false,
+            "headless_mode": false,
+            "total_vault_count": 1,
+            "unlocked_vault_count": 1,
+            "startup_retrying_count": 0,
+            "vaults": [
+                {
+                    "id": "11111111-1111-4111-8111-111111111111",
+                    "name": "sandbox",
+                    "unlocked": true,
+                    "auto_unlock_on_startup": true,
+                    "autonomous_sandbox": true,
+                    "has_saved_password": true,
+                    "startup_unlock_status": "unlocked"
+                }
+            ],
+            "remote_users": ["alice", "bob"],
+            "default_target_user": "alice",
+            "remote_receiver": {
+                "enabled": true,
+                "running": true,
+                "paused": false,
+                "bind_addr": "192.168.50.10:18444",
+                "owner_label": "alice",
+                "pairing_count": 2,
+                "token": "kp_rt_should_never_appear_in_doctor_output"
+            }
+        }),
+        None,
+    );
+
+    // 1. JSON mode populates remote fields and drops any unexpected secret fields.
+    let mut stdin = Cursor::new(Vec::<u8>::new());
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run_keeper_agent_with(
+        ["keeper-agent", "doctor", "--json"],
+        dir.path(),
+        r"\\.\pipe\keeper-broker-test",
+        &transport,
+        &mut stdin,
+        &mut stdout,
+        &mut stderr,
+    )
+    .await;
+    assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&stderr));
+    let json_text = String::from_utf8(stdout.clone()).unwrap();
+    assert!(
+        !json_text.contains("kp_rt_should_never_appear_in_doctor_output"),
+        "doctor JSON must never include tokens"
+    );
+
+    let report: DoctorReport = serde_json::from_slice(&stdout).unwrap();
+    assert_eq!(report.remote_users, vec!["alice", "bob"]);
+    assert_eq!(report.default_target_user.as_deref(), Some("alice"));
+    let rx = report
+        .remote_receiver
+        .as_ref()
+        .expect("remote_receiver present");
+    assert!(rx.enabled);
+    assert!(rx.running);
+    assert_eq!(rx.paused, Some(false));
+    assert_eq!(rx.bind_addr.as_deref(), Some("192.168.50.10:18444"));
+    assert_eq!(rx.owner_label.as_deref(), Some("alice"));
+    assert_eq!(rx.pairing_count, Some(2));
+
+    // 2. Human-readable output includes concise Remote User Prompts section with zero secrets.
+    let mut stdout_txt = Vec::new();
+    let mut stderr_txt = Vec::new();
+    let code2 = run_keeper_agent_with(
+        ["keeper-agent", "doctor"],
+        dir.path(),
+        r"\\.\pipe\keeper-broker-test",
+        &transport,
+        &mut stdin,
+        &mut stdout_txt,
+        &mut stderr_txt,
+    )
+    .await;
+    assert_eq!(code2, 0);
+    let text = String::from_utf8(stdout_txt).unwrap();
+    assert!(text.contains("Remote User Prompts:"), "got: {text}");
+    assert!(text.contains("Paired users:    alice, bob"), "got: {text}");
+    assert!(text.contains("Default target:  alice"), "got: {text}");
+    assert!(
+        text.contains(
+            "Receiver:        running, bind=192.168.50.10:18444, owner=alice, pairings=2"
+        ),
+        "got: {text}"
+    );
+    assert!(!text.contains("kp_rt_should_never_appear_in_doctor_output"));
+
+    // 3. Backward-compatible deserialization of DoctorReport JSON without remote fields.
+    let legacy_json = json!({
+        "os": "linux",
+        "broker_endpoint": "/run/user/1000/keeper/broker.sock",
+        "broker_reachable": true,
+        "vaults": [],
+        "unlocked_vault_count": 0,
+        "keyring_backend": "oo7",
+        "session_lock_state": "Unlocked",
+        "mcp_configs": {}
+    });
+    let parsed_legacy: DoctorReport = serde_json::from_value(legacy_json).unwrap();
+    assert!(parsed_legacy.remote_users.is_empty());
+    assert_eq!(parsed_legacy.default_target_user, None);
+    assert_eq!(parsed_legacy.remote_receiver, None);
+}
+
+#[tokio::test]
+async fn doctor_parses_broker_object_shaped_remote_users_payload() {
+    let dir = tempdir().unwrap();
+    // Exact JSON shape emitted by keeper-broker's `handle_next_doctor_status`.
+    let transport = MockDoctorStatusTransport::new(
+        json!({
+            "agent_paused": false,
+            "headless_mode": true,
+            "unlocked_vault_count": 1,
+            "total_vault_count": 1,
+            "startup_retrying_count": 0,
+            "vaults": [
+                {
+                    "id": "11111111-1111-4111-8111-111111111111",
+                    "name": "sandbox",
+                    "unlocked": true,
+                    "auto_unlock_on_startup": true,
+                    "autonomous_sandbox": true,
+                    "has_saved_password": true,
+                    "startup_unlock_status": "unlocked"
+                }
+            ],
+            "remote_users": {
+                "aliases": ["alice"],
+                "default_target_user": "alice"
+            },
+            "remote_receiver": {
+                "enabled": true,
+                "running": true,
+                "paused": false,
+                "owner_label": "alice",
+                "bind_addr": "192.168.50.10:17435",
+                "advertise_host": "192.168.50.10",
+                "port": 17435,
+                "allow_loopback": false,
+                "pairing_count": 1
+            }
+        }),
+        None,
+    );
+
+    let mut stdin = Cursor::new(Vec::<u8>::new());
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run_keeper_agent_with(
+        ["keeper-agent", "doctor", "--json"],
+        dir.path(),
+        r"\\.\pipe\keeper-broker-test",
+        &transport,
+        &mut stdin,
+        &mut stdout,
+        &mut stderr,
+    )
+    .await;
+    assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&stderr));
+
+    let report: DoctorReport = serde_json::from_slice(&stdout).unwrap();
+    assert_eq!(report.remote_users, vec!["alice"]);
+    assert_eq!(report.default_target_user.as_deref(), Some("alice"));
+    let rx = report
+        .remote_receiver
+        .as_ref()
+        .expect("remote_receiver present");
+    assert!(rx.enabled);
+    assert!(rx.running);
+    assert_eq!(rx.bind_addr.as_deref(), Some("192.168.50.10:17435"));
+    assert_eq!(rx.owner_label.as_deref(), Some("alice"));
+    assert_eq!(rx.pairing_count, Some(1));
 }

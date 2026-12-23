@@ -8,6 +8,7 @@ pub mod html_worker;
 pub mod http_next;
 pub mod https;
 pub mod proxy;
+pub mod remote_client;
 pub mod result_delivery;
 pub mod runner;
 pub mod ssh;

@@ -32,6 +32,9 @@ use crate::owner_plane::{
     run_set_owner_passphrase_cli, start_owner_plane_server, OwnerPlaneBootstrapContext,
     OwnerPlaneConfig, OwnerPlaneStartOutcome, RunningOwnerPlaneServer, DEFAULT_OWNER_PLANE_BIND,
 };
+use crate::remote_receiver::{
+    load_remote_receiver_config, validate_receiver_bind_addr, RemoteReceiverHandle,
+};
 use crate::service::{ServiceError, WorkspaceService};
 
 /// Maximum duration to wait for `keeper-runner`'s connect IPC endpoint before emitting `READY=1`.
@@ -226,6 +229,12 @@ pub struct HeadlessDaemonOptions {
     /// Read initial Owner Plane passphrase once from stdin on a brand-new empty `--data-dir`
     /// (`--owner-plane-passphrase-stdin`, requires `--e2e-mode`).
     pub owner_plane_passphrase_stdin: bool,
+    /// Optional Remote Prompt Receiver bind address override (`--remote-receiver-bind`).
+    pub remote_receiver_bind: Option<String>,
+    /// Optional Remote Prompt Receiver owner label override (`--remote-receiver-label`).
+    pub remote_receiver_label: Option<String>,
+    /// Optional Remote Prompt Receiver loopback opt-in (`--remote-receiver-allow-loopback`).
+    pub remote_receiver_allow_loopback: bool,
 }
 
 impl Default for HeadlessDaemonOptions {
@@ -244,6 +253,9 @@ impl Default for HeadlessDaemonOptions {
             e2e_connect_endpoint: None,
             e2e_skip_mcp_runner: false,
             owner_plane_passphrase_stdin: false,
+            remote_receiver_bind: None,
+            remote_receiver_label: None,
+            remote_receiver_allow_loopback: false,
         }
     }
 }
@@ -413,6 +425,32 @@ where
                 opts.e2e_connect_endpoint = Some(val.to_owned());
                 idx += 1;
             }
+            "--remote-receiver-bind" => {
+                opts.remote_receiver_bind = Some(next_value("--remote-receiver-bind", &mut idx)?);
+            }
+            _ if arg.starts_with("--remote-receiver-bind=") => {
+                let val = &arg["--remote-receiver-bind=".len()..];
+                if val.is_empty() {
+                    return Err("Missing value for --remote-receiver-bind.".to_owned());
+                }
+                opts.remote_receiver_bind = Some(val.to_owned());
+                idx += 1;
+            }
+            "--remote-receiver-label" => {
+                opts.remote_receiver_label = Some(next_value("--remote-receiver-label", &mut idx)?);
+            }
+            _ if arg.starts_with("--remote-receiver-label=") => {
+                let val = &arg["--remote-receiver-label=".len()..];
+                if val.is_empty() {
+                    return Err("Missing value for --remote-receiver-label.".to_owned());
+                }
+                opts.remote_receiver_label = Some(val.to_owned());
+                idx += 1;
+            }
+            "--remote-receiver-allow-loopback" => {
+                opts.remote_receiver_allow_loopback = true;
+                idx += 1;
+            }
             other => {
                 return Err(format!(
                     "Unrecognized option '{other}' in headless mode. Supported options: --data-dir <PATH>, --autonomous-only, --owner-plane-bind <ADDR:PORT>, --owner-plane-host <HOST>, --owner-plane-disable, --set-owner-passphrase, --reset-with-vault <PATH>."
@@ -435,6 +473,9 @@ pub struct HeadlessDaemonEndpoints {
     pub owner_plane_url: Option<String>,
     pub owner_plane_bind_addr: Option<String>,
     pub owner_plane_cert_sha256: Option<String>,
+    pub remote_receiver_url: Option<String>,
+    pub remote_receiver_bind_addr: Option<String>,
+    pub remote_receiver_cert_sha256: Option<String>,
 }
 
 /// Optional runtime overrides used by integration tests to inject isolated endpoints,
@@ -648,6 +689,52 @@ async fn run_headless_daemon_inner(
     live.start_vault_reload_poller();
     live.start_ephemeral_purge_sweeper();
 
+    let remote_receiver_override_active = options.remote_receiver_bind.is_some()
+        || options.remote_receiver_label.is_some()
+        || options.remote_receiver_allow_loopback;
+    if remote_receiver_override_active {
+        let mut rcfg = load_remote_receiver_config(&data_dir)?;
+        rcfg.enabled = true;
+        if let Some(ref b) = options.remote_receiver_bind {
+            validate_receiver_bind_addr(b)?;
+            rcfg.bind_addr = b.clone();
+        }
+        if let Some(ref lbl) = options.remote_receiver_label {
+            rcfg.owner_label =
+                keeper_core::remote::validate_remote_alias(lbl).map_err(|e| e.to_string())?;
+        }
+        if options.remote_receiver_allow_loopback {
+            rcfg.allow_loopback = true;
+        }
+        match RemoteReceiverHandle::start(
+            data_dir.clone(),
+            live.scoped_broker().clone(),
+            "headless",
+            rcfg,
+            false,
+        )
+        .await
+        {
+            Ok(handle) => {
+                live.install_remote_receiver_handle(handle).await;
+            }
+            Err(err) => {
+                shutdown_headless_stack(
+                    None,
+                    mcp_runner,
+                    &live,
+                    consumer_server,
+                    broker_server,
+                    instance_lock,
+                )
+                .await;
+                return Err(err);
+            }
+        }
+    } else {
+        live.start_remote_receiver_if_enabled().await;
+    }
+
     let owner_plane_server: Option<RunningOwnerPlaneServer> = if options.owner_plane_disable {
         live.scoped_broker().set_owner_plane_enabled(false);
         None
@@ -708,6 +795,8 @@ async fn run_headless_daemon_inner(
     let owner_plane_cert_sha256 = owner_plane_server
         .as_ref()
         .map(|s| s.cert_sha256().to_owned());
+    let (remote_receiver_url, remote_receiver_bind_addr, remote_receiver_cert_sha256) =
+        live.running_remote_receiver_endpoints().await;
 
     sd_notify(notify_socket.as_deref(), "READY=1");
     tracing::info!(
@@ -716,6 +805,7 @@ async fn run_headless_daemon_inner(
         consumer_endpoint = %consumer_endpoint,
         connect_endpoint = connect_endpoint.as_deref().unwrap_or("<disabled>"),
         owner_plane_url = owner_plane_url.as_deref().unwrap_or("<disabled>"),
+        remote_receiver_url = remote_receiver_url.as_deref().unwrap_or("<disabled>"),
         "Keeper headless daemon ready."
     );
 
@@ -728,6 +818,9 @@ async fn run_headless_daemon_inner(
             owner_plane_url,
             owner_plane_bind_addr,
             owner_plane_cert_sha256,
+            remote_receiver_url,
+            remote_receiver_bind_addr,
+            remote_receiver_cert_sha256,
         });
     }
 
@@ -783,6 +876,7 @@ async fn shutdown_headless_stack(
     broker_server: RunningBrokerServer,
     instance_lock: WorkspaceInstanceLock,
 ) {
+    live.stop_remote_receiver().await;
     if let Some(server) = owner_plane_server {
         server.shutdown().await;
     }

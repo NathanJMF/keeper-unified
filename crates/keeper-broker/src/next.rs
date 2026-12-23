@@ -6,8 +6,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use chrono::Utc;
 use keeper_core::origin::{Destination, Scheme};
 use keeper_core::protocol::{ErrorCode, MAX_SSH_TIMEOUT, UPLOAD_LIMIT};
+use keeper_core::remote::{
+    sanitize_remote_label, validate_remote_alias, RemoteJitDecision, RemotePromptApprovedPayload,
+    RemotePromptCreateRequest, RemotePromptKindSpec, RemotePromptPollResponse, RemotePromptSource,
+    REMOTE_LONG_POLL_MAX_SECS, REMOTE_PROTOCOL_VERSION,
+};
 use keeper_core::scrub::scrub_multiline_output;
 use keeper_core::totp::entry_totp;
 use keeper_core::uri::{
@@ -31,17 +37,22 @@ use keeper_transports::http_next::{
 use keeper_transports::proxy::{
     run_proxy_command, ApprovedOrigin, ProxyRunSpec, ProxySecretMapping, DEFAULT_PROXY_TIMEOUT_SECS,
 };
+use keeper_transports::remote_client::{
+    cancel_remote_prompt, create_remote_prompt, poll_remote_prompt, RemoteClientConfig,
+    RemoteClientError,
+};
 use keeper_transports::runner::{
     check_exfil_guardrail, run_tier2_command, validate_env_var_name, RunCommandSpec,
     SecretEnvBinding, SecretFileBinding, SecretStdinBinding, DEFAULT_RUN_TIMEOUT_SECS,
 };
 use keeper_transports::ssh::{contains_forbidden_bytes, normalize_ssh_fingerprint_hex};
-use keeper_vault::{SecretPayload, SecretPurpose};
+use keeper_vault::{SecretPayload, SecretPurpose, SecretText};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use tokio::sync::Notify;
+use subtle::ConstantTimeEq;
+use tokio::sync::{watch, Notify};
 use tokio::time::timeout;
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -52,10 +63,14 @@ use crate::consumers::{
 use crate::ephemeral::{EphemeralError, EphemeralKind, EPHEMERAL_SECRET_TTL_SECS};
 use crate::error::{BrokerError, BrokerResult};
 use crate::prompts::{
-    EphemeralSecretPromptSpec, OwnerPromptOutcome, OwnerPromptSpec, OwnerPromptStatusLookup,
-    OwnerPromptWaitResult, VaultCredentialPromptSpec, OWNER_PROMPT_DEFAULT_WAIT_SECS,
-    OWNER_PROMPT_MAX_WAIT_SECS,
+    generate_retrieval_nonce, sha256_nonce, EnqueuedRemotePrompt, EphemeralSecretPromptSpec,
+    OwnerPromptError, OwnerPromptOutcome, OwnerPromptSpec, OwnerPromptStatusLookup,
+    OwnerPromptWaitResult, RemoteCancelResult, RemoteEnqueueError, RemotePromptPollResult,
+    RemoteReturnSlots, RemoteSlotTakeResult, VaultCredentialPromptSpec,
+    MAX_PENDING_REMOTE_PROMPTS_GLOBAL, MAX_PENDING_REMOTE_PROMPTS_PER_PAIRING,
+    OWNER_PROMPT_DEFAULT_WAIT_SECS, OWNER_PROMPT_MAX_WAIT_SECS, REMOTE_RETURN_SLOT_TTL_SECS,
 };
+use crate::remote_users::RemoteUserError;
 use crate::scoped::{
     edit_request_to_vault_spec, BrokerRequestContext, CallerIdentity, ScopedBroker,
 };
@@ -97,6 +112,47 @@ pub const NEXT_APPROVAL_TTL_SECS: u64 = 300;
 pub const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 45;
 /// Maximum allowed bounded JIT wait timeout per agent RPC call (120 seconds).
 pub const MAX_WAIT_TIMEOUT_SECS: u64 = 120;
+/// Maximum allowed TTL (in seconds) for an ephemeral session grant approved via Remote JIT (1 hour).
+pub const MAX_REMOTE_SESSION_TTL_SECS: u64 = 3600;
+/// Default TTL (in seconds) for a remote `AllowSession` decision when Receiver omits `session_ttl_secs`.
+const DEFAULT_REMOTE_SESSION_TTL_SECS: u64 = 3600;
+
+fn default_true_bool() -> bool {
+    true
+}
+
+/// Maps wire tier string (from `RemotePromptKindSpec::JitApproval`) to [`RuleTier`].
+pub(crate) fn parse_remote_rule_tier(raw: &str) -> Option<RuleTier> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "tier1_http" => Some(RuleTier::Tier1Http),
+        "tier1_proxy" => Some(RuleTier::Tier1Proxy),
+        "tier1_ssh" => Some(RuleTier::Tier1Ssh),
+        "tier2_run" => Some(RuleTier::Tier2Run),
+        "tier3_ref" => Some(RuleTier::Tier3Ref),
+        "tier4_edit" => Some(RuleTier::Tier4Edit),
+        _ => None,
+    }
+}
+
+fn rule_tier_wire_code(tier: RuleTier) -> &'static str {
+    match tier {
+        RuleTier::Tier1Http => "tier1_http",
+        RuleTier::Tier1Proxy => "tier1_proxy",
+        RuleTier::Tier1Ssh => "tier1_ssh",
+        RuleTier::Tier2Run => "tier2_run",
+        RuleTier::Tier3Ref => "tier3_ref",
+        RuleTier::Tier4Edit => "tier4_edit",
+    }
+}
+
+fn rule_tier_wire_group(tier: RuleTier) -> &'static str {
+    match tier {
+        RuleTier::Tier1Http | RuleTier::Tier1Proxy | RuleTier::Tier1Ssh => "tier1",
+        RuleTier::Tier2Run => "tier2",
+        RuleTier::Tier3Ref => "tier3",
+        RuleTier::Tier4Edit => "tier4",
+    }
+}
 
 /// Status of a bounded JIT approval ticket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +207,18 @@ pub struct NextPendingApproval {
     pub consumer_id: Option<String>,
     pub status: NextApprovalStatus,
     pub expires_at_unix: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_source: Option<RemotePromptSource>,
+    #[serde(default)]
+    pub remote_return_mode: bool,
+    #[serde(default = "default_true_bool")]
+    pub can_always_allow: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_rule_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_tier_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_tier_label: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,6 +231,13 @@ pub(crate) struct NextApprovalTarget {
     pub consumer_id: Option<String>,
 }
 
+pub(crate) struct ApprovalStatusSnapshot {
+    pub info: NextPendingApproval,
+    pub targets: Vec<NextApprovalTarget>,
+    pub remote_pairing_id: Option<Uuid>,
+    pub remote_nonce_sha256: Option<[u8; 32]>,
+}
+
 struct NextApprovalEntry {
     info: NextPendingApproval,
     targets: Vec<NextApprovalTarget>,
@@ -170,6 +245,15 @@ struct NextApprovalEntry {
     expires_at: Instant,
     consumed: bool,
     notify: Arc<Notify>,
+    remote_pairing_id: Option<Uuid>,
+    remote_client_request_id: Option<Uuid>,
+    remote_nonce_sha256: Option<[u8; 32]>,
+    remote_consumed: bool,
+}
+
+enum RemoteApprovalPollCheck {
+    Ready(RemotePromptPollResult),
+    Wait(std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>),
 }
 
 /// Deduplicated bounded JIT approval queue keeping Decision Cards alive for 5 minutes.
@@ -222,31 +306,386 @@ impl NextApprovalQueue {
             .collect()
     }
 
-    /// Looks up status metadata for `request_id`.
+    /// Looks up status metadata for `request_id` (local tickets only for agent `approval_status`).
     pub fn status(&self, request_id: Uuid) -> Option<(NextPendingApproval, u64)> {
-        let now = Instant::now();
-        let mut guard = self.entries.lock();
-        Self::prune_locked(&mut guard, now);
-        guard.get(&request_id).map(|e| {
-            let rem = e
-                .expires_at
-                .checked_duration_since(now)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            (e.info.clone(), rem)
-        })
-    }
-
-    pub(crate) fn status_with_targets(
-        &self,
-        request_id: Uuid,
-    ) -> Option<(NextPendingApproval, Vec<NextApprovalTarget>)> {
         let now = Instant::now();
         let mut guard = self.entries.lock();
         Self::prune_locked(&mut guard, now);
         guard
             .get(&request_id)
-            .map(|e| (e.info.clone(), e.targets.clone()))
+            .filter(|e| !e.info.remote_return_mode)
+            .map(|e| {
+                let rem = e
+                    .expires_at
+                    .checked_duration_since(now)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                (e.info.clone(), rem)
+            })
+    }
+
+    pub(crate) fn status_with_targets(&self, request_id: Uuid) -> Option<ApprovalStatusSnapshot> {
+        let now = Instant::now();
+        let mut guard = self.entries.lock();
+        Self::prune_locked(&mut guard, now);
+        guard.get(&request_id).map(|e| ApprovalStatusSnapshot {
+            info: e.info.clone(),
+            targets: e.targets.clone(),
+            remote_pairing_id: e.remote_pairing_id,
+            remote_nonce_sha256: e.remote_nonce_sha256,
+        })
+    }
+
+    /// Returns `(pending_for_pairing, pending_global_remote)` counts for remote JIT approvals.
+    pub fn pending_remote_counts(&self, pairing_id: Uuid) -> (usize, usize) {
+        let now = Instant::now();
+        let mut guard = self.entries.lock();
+        Self::prune_locked(&mut guard, now);
+        let mut per_pairing = 0usize;
+        let mut global = 0usize;
+        for entry in guard.values() {
+            if entry.info.remote_return_mode
+                && entry.info.status == NextApprovalStatus::Pending
+                && entry.expires_at > now
+            {
+                global += 1;
+                if entry.remote_pairing_id == Some(pairing_id) {
+                    per_pairing += 1;
+                }
+            }
+        }
+        (per_pairing, global)
+    }
+
+    /// Returns `true` if `request_id` exists in this queue as a remote-return JIT approval.
+    pub fn has_remote_ticket(&self, request_id: Uuid) -> bool {
+        self.entries
+            .lock()
+            .get(&request_id)
+            .is_some_and(|e| e.info.remote_return_mode)
+    }
+
+    /// Returns `true` if a pending remote JIT approval already exists for `(pairing_id, client_request_id)`.
+    pub fn has_remote_client_request(&self, pairing_id: Uuid, client_request_id: Uuid) -> bool {
+        let now = Instant::now();
+        let mut guard = self.entries.lock();
+        Self::prune_locked(&mut guard, now);
+        guard.values().any(|e| {
+            e.info.remote_return_mode
+                && e.remote_pairing_id == Some(pairing_id)
+                && e.remote_client_request_id == Some(client_request_id)
+                && e.info.status == NextApprovalStatus::Pending
+                && e.expires_at > now
+        })
+    }
+
+    /// Enqueues a remote-return JIT approval ticket on the Receiver, strictly forcing
+    /// `can_always_allow = false` (no permanent/autonomous rules can ever be granted remotely).
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_remote_jit_approval(
+        &self,
+        pairing_id: Uuid,
+        client_request_id: Option<Uuid>,
+        remote_source: RemotePromptSource,
+        tier: RuleTier,
+        tier_group: String,
+        tier_label: String,
+        summary: String,
+        rule_preview: String,
+        origins: Vec<String>,
+        executable_name: Option<String>,
+        consumer_id: Option<String>,
+        ttl: Duration,
+    ) -> Result<EnqueuedRemotePrompt, RemoteEnqueueError> {
+        let effective_ttl = ttl.clamp(
+            Duration::from_secs(1),
+            Duration::from_secs(NEXT_APPROVAL_TTL_SECS),
+        );
+        let now = Instant::now();
+        let now_utc = Utc::now();
+        let now_unix = now_utc.timestamp();
+        let fingerprint = sha256_hex(
+            format!(
+                "remote-jit|{:?}|{}|{}|{}|{}|{}",
+                tier,
+                summary,
+                rule_preview,
+                origins.join(","),
+                executable_name.as_deref().unwrap_or(""),
+                consumer_id.as_deref().unwrap_or("")
+            )
+            .as_bytes(),
+        );
+
+        let mut guard = self.entries.lock();
+        Self::prune_locked(&mut guard, now);
+
+        if let Some(req_id) = client_request_id {
+            if let Some(existing) = guard.values_mut().find(|e| {
+                e.info.remote_return_mode
+                    && e.remote_pairing_id == Some(pairing_id)
+                    && e.remote_client_request_id == Some(req_id)
+            }) {
+                if existing.fingerprint != fingerprint {
+                    return Err(RemoteEnqueueError::Conflict(
+                        "client_request_id already used for a different remote JIT approval"
+                            .to_owned(),
+                    ));
+                }
+                if existing.info.status == NextApprovalStatus::Pending && existing.expires_at > now
+                {
+                    let (nonce, nonce_hash) = generate_retrieval_nonce();
+                    existing.remote_nonce_sha256 = Some(nonce_hash);
+                    let rem = existing.expires_at.saturating_duration_since(now);
+                    let expires_at = now_utc
+                        + chrono::Duration::from_std(rem)
+                            .unwrap_or_else(|_| chrono::Duration::seconds(0));
+                    return Ok(EnqueuedRemotePrompt {
+                        prompt_id: existing.info.request_id,
+                        retrieval_nonce: nonce,
+                        expires_at,
+                        newly_enqueued: false,
+                    });
+                }
+                return Err(RemoteEnqueueError::Conflict(
+                    "client_request_id has already been decided or expired".to_owned(),
+                ));
+            }
+        }
+
+        let mut per_pairing = 0usize;
+        let mut global_remote = 0usize;
+        for entry in guard.values() {
+            if entry.info.remote_return_mode
+                && entry.info.status == NextApprovalStatus::Pending
+                && entry.expires_at > now
+            {
+                global_remote += 1;
+                if entry.remote_pairing_id == Some(pairing_id) {
+                    per_pairing += 1;
+                }
+            }
+        }
+        if per_pairing >= MAX_PENDING_REMOTE_PROMPTS_PER_PAIRING
+            || global_remote >= MAX_PENDING_REMOTE_PROMPTS_GLOBAL
+        {
+            return Err(RemoteEnqueueError::CapExceeded);
+        }
+
+        let request_id = Uuid::new_v4();
+        let (retrieval_nonce, nonce_sha256) = generate_retrieval_nonce();
+        let expires_at_utc = now_utc
+            + chrono::Duration::from_std(effective_ttl)
+                .unwrap_or_else(|_| chrono::Duration::seconds(NEXT_APPROVAL_TTL_SECS as i64));
+
+        guard.insert(
+            request_id,
+            NextApprovalEntry {
+                info: NextPendingApproval {
+                    request_id,
+                    tier,
+                    summary,
+                    vault_id: Uuid::nil(),
+                    entry_id: Uuid::nil(),
+                    entry_title: remote_source.pairing_label.clone(),
+                    origins,
+                    executable_name,
+                    consumer_id,
+                    status: NextApprovalStatus::Pending,
+                    expires_at_unix: now_unix + effective_ttl.as_secs() as i64,
+                    remote_source: Some(remote_source),
+                    remote_return_mode: true,
+                    can_always_allow: false,
+                    remote_rule_preview: (!rule_preview.is_empty()).then_some(rule_preview),
+                    remote_tier_group: (!tier_group.is_empty()).then_some(tier_group),
+                    remote_tier_label: (!tier_label.is_empty()).then_some(tier_label),
+                },
+                targets: Vec::new(),
+                fingerprint,
+                expires_at: now + effective_ttl,
+                consumed: false,
+                notify: Arc::new(Notify::new()),
+                remote_pairing_id: Some(pairing_id),
+                remote_client_request_id: client_request_id,
+                remote_nonce_sha256: Some(nonce_sha256),
+                remote_consumed: false,
+            },
+        );
+
+        Ok(EnqueuedRemotePrompt {
+            prompt_id: request_id,
+            retrieval_nonce,
+            expires_at: expires_at_utc,
+            newly_enqueued: true,
+        })
+    }
+
+    /// Long-polls a remote JIT approval up to `wait_secs.min(REMOTE_LONG_POLL_MAX_SECS)` seconds.
+    pub async fn poll_remote_jit_approval(
+        &self,
+        slots: &RemoteReturnSlots,
+        request_id: Uuid,
+        pairing_id: Uuid,
+        retrieval_nonce: &str,
+        wait_secs: u64,
+    ) -> RemotePromptPollResult {
+        let clamped_wait = Duration::from_secs(wait_secs.min(REMOTE_LONG_POLL_MAX_SECS));
+        let supplied_hash = sha256_nonce(retrieval_nonce);
+
+        let notified_opt = {
+            let now = Instant::now();
+            let mut guard = self.entries.lock();
+            Self::prune_locked(&mut guard, now);
+            match Self::check_remote_approval_locked(
+                &mut guard,
+                slots,
+                request_id,
+                pairing_id,
+                retrieval_nonce,
+                &supplied_hash,
+                !clamped_wait.is_zero(),
+            ) {
+                RemoteApprovalPollCheck::Ready(res) => return res,
+                RemoteApprovalPollCheck::Wait(notified) => Some(notified),
+            }
+        };
+
+        if let Some(notified) = notified_opt {
+            let _ = timeout(clamped_wait, notified).await;
+        }
+
+        let now = Instant::now();
+        let mut guard = self.entries.lock();
+        Self::prune_locked(&mut guard, now);
+        match Self::check_remote_approval_locked(
+            &mut guard,
+            slots,
+            request_id,
+            pairing_id,
+            retrieval_nonce,
+            &supplied_hash,
+            false,
+        ) {
+            RemoteApprovalPollCheck::Ready(res) => res,
+            RemoteApprovalPollCheck::Wait(_) => RemotePromptPollResult::Pending,
+        }
+    }
+
+    fn check_remote_approval_locked(
+        guard: &mut HashMap<Uuid, NextApprovalEntry>,
+        slots: &RemoteReturnSlots,
+        request_id: Uuid,
+        pairing_id: Uuid,
+        retrieval_nonce: &str,
+        supplied_hash: &[u8; 32],
+        enable_wait: bool,
+    ) -> RemoteApprovalPollCheck {
+        let Some(entry) = guard.get_mut(&request_id) else {
+            return RemoteApprovalPollCheck::Ready(RemotePromptPollResult::NotFound);
+        };
+        if !entry.info.remote_return_mode || entry.remote_pairing_id != Some(pairing_id) {
+            return RemoteApprovalPollCheck::Ready(RemotePromptPollResult::NotFound);
+        }
+        let Some(expected_hash) = entry.remote_nonce_sha256 else {
+            return RemoteApprovalPollCheck::Ready(RemotePromptPollResult::NotFound);
+        };
+        if !bool::from(expected_hash.ct_eq(supplied_hash)) {
+            return RemoteApprovalPollCheck::Ready(RemotePromptPollResult::WrongNonce);
+        }
+
+        match entry.info.status {
+            NextApprovalStatus::Pending => {
+                if enable_wait {
+                    let mut notified = Box::pin(Arc::clone(&entry.notify).notified_owned());
+                    notified.as_mut().enable();
+                    RemoteApprovalPollCheck::Wait(notified)
+                } else {
+                    RemoteApprovalPollCheck::Ready(RemotePromptPollResult::Pending)
+                }
+            }
+            NextApprovalStatus::Approved => {
+                if entry.remote_consumed {
+                    return RemoteApprovalPollCheck::Ready(RemotePromptPollResult::Gone);
+                }
+                match slots.take(request_id, pairing_id, retrieval_nonce) {
+                    RemoteSlotTakeResult::Taken(payload) => {
+                        entry.remote_consumed = true;
+                        entry.consumed = true;
+                        RemoteApprovalPollCheck::Ready(RemotePromptPollResult::Approved(payload))
+                    }
+                    RemoteSlotTakeResult::Expired => {
+                        entry.remote_consumed = true;
+                        RemoteApprovalPollCheck::Ready(RemotePromptPollResult::Expired)
+                    }
+                    RemoteSlotTakeResult::NotFound => {
+                        entry.remote_consumed = true;
+                        RemoteApprovalPollCheck::Ready(RemotePromptPollResult::Gone)
+                    }
+                    RemoteSlotTakeResult::WrongAuth => {
+                        RemoteApprovalPollCheck::Ready(RemotePromptPollResult::WrongNonce)
+                    }
+                }
+            }
+            NextApprovalStatus::Denied => RemoteApprovalPollCheck::Ready(
+                RemotePromptPollResult::Denied(Some("Declined by remote owner".to_owned())),
+            ),
+            NextApprovalStatus::Expired => {
+                if entry.remote_consumed {
+                    RemoteApprovalPollCheck::Ready(RemotePromptPollResult::Gone)
+                } else {
+                    RemoteApprovalPollCheck::Ready(RemotePromptPollResult::Expired)
+                }
+            }
+        }
+    }
+
+    /// Cancels a remote JIT approval (`DELETE /api/v1/remote/prompts/{id}`), expiring it and
+    /// removing any staged [`RemoteReturnSlots`] payload.
+    pub fn cancel_remote_jit_approval(
+        &self,
+        slots: &RemoteReturnSlots,
+        request_id: Uuid,
+        pairing_id: Uuid,
+        retrieval_nonce: &str,
+    ) -> RemoteCancelResult {
+        let supplied_hash = sha256_nonce(retrieval_nonce);
+        let mut guard = self.entries.lock();
+        let Some(entry) = guard.get_mut(&request_id) else {
+            return RemoteCancelResult::NotFound;
+        };
+        if !entry.info.remote_return_mode || entry.remote_pairing_id != Some(pairing_id) {
+            return RemoteCancelResult::NotFound;
+        }
+        let Some(expected_hash) = entry.remote_nonce_sha256 else {
+            return RemoteCancelResult::NotFound;
+        };
+        if !bool::from(expected_hash.ct_eq(&supplied_hash)) {
+            return RemoteCancelResult::WrongNonce;
+        }
+        entry.info.status = NextApprovalStatus::Expired;
+        entry.remote_consumed = true;
+        slots.remove(request_id);
+        entry.notify.notify_waiters();
+        RemoteCancelResult::Cancelled
+    }
+
+    /// Expires all pending remote JIT approvals and purges any staged [`RemoteReturnSlots`]
+    /// entries for them (called on Receiver lock, pause, or shutdown). Local approvals are untouched.
+    pub fn expire_all_remote_approvals(&self, slots: &RemoteReturnSlots) -> usize {
+        let mut guard = self.entries.lock();
+        let mut expired = 0usize;
+        for (id, entry) in guard.iter_mut() {
+            if entry.info.remote_return_mode {
+                if entry.info.status == NextApprovalStatus::Pending {
+                    entry.info.status = NextApprovalStatus::Expired;
+                    entry.notify.notify_waiters();
+                    expired += 1;
+                }
+                entry.remote_consumed = true;
+                slots.remove(*id);
+            }
+        }
+        expired
     }
 
     /// Submits a new pending approval (or attaches to an existing matching `request_id` or
@@ -304,7 +743,7 @@ impl NextApprovalQueue {
             // 1. Check explicit `request_id` first — strictly enforcing scope fingerprint match!
             if let Some(req_id) = requested_id {
                 if let Some(existing) = guard.get_mut(&req_id) {
-                    if existing.fingerprint != fingerprint {
+                    if existing.info.remote_return_mode || existing.fingerprint != fingerprint {
                         return NextWaitOutcome::ScopeMismatch;
                     }
                     match existing.info.status {
@@ -325,7 +764,8 @@ impl NextApprovalQueue {
                 } else if let Some((existing_id, existing_notify)) = guard
                     .values()
                     .find(|e| {
-                        e.info.status == NextApprovalStatus::Pending
+                        !e.info.remote_return_mode
+                            && e.info.status == NextApprovalStatus::Pending
                             && e.fingerprint == fingerprint
                             && e.expires_at > now
                     })
@@ -355,12 +795,22 @@ impl NextApprovalQueue {
                                 consumer_id: primary.consumer_id,
                                 status: NextApprovalStatus::Pending,
                                 expires_at_unix: now_unix + NEXT_APPROVAL_TTL_SECS as i64,
+                                remote_source: None,
+                                remote_return_mode: false,
+                                can_always_allow: tier != RuleTier::Tier4Edit,
+                                remote_rule_preview: None,
+                                remote_tier_group: None,
+                                remote_tier_label: None,
                             },
                             targets,
                             fingerprint,
                             expires_at: now + Duration::from_secs(NEXT_APPROVAL_TTL_SECS),
                             consumed: false,
                             notify: n,
+                            remote_pairing_id: None,
+                            remote_client_request_id: None,
+                            remote_nonce_sha256: None,
+                            remote_consumed: false,
                         },
                     );
                     (new_id, notified, true)
@@ -368,7 +818,8 @@ impl NextApprovalQueue {
             } else if let Some((existing_id, existing_notify)) = guard
                 .values()
                 .find(|e| {
-                    e.info.status == NextApprovalStatus::Pending
+                    !e.info.remote_return_mode
+                        && e.info.status == NextApprovalStatus::Pending
                         && e.fingerprint == fingerprint
                         && e.expires_at > now
                 })
@@ -398,12 +849,22 @@ impl NextApprovalQueue {
                             consumer_id: primary.consumer_id,
                             status: NextApprovalStatus::Pending,
                             expires_at_unix: now_unix + NEXT_APPROVAL_TTL_SECS as i64,
+                            remote_source: None,
+                            remote_return_mode: false,
+                            can_always_allow: tier != RuleTier::Tier4Edit,
+                            remote_rule_preview: None,
+                            remote_tier_group: None,
+                            remote_tier_label: None,
                         },
                         targets,
                         fingerprint,
                         expires_at: now + Duration::from_secs(NEXT_APPROVAL_TTL_SECS),
                         consumed: false,
                         notify: n,
+                        remote_pairing_id: None,
+                        remote_client_request_id: None,
+                        remote_nonce_sha256: None,
+                        remote_consumed: false,
                     },
                 );
                 (new_id, notified, true)
@@ -490,6 +951,591 @@ pub(crate) enum NextAuthOutcome {
     Pending(Value),
 }
 
+/// Kind-specific local context retained by [`RemotePendingRegistry`] while a background task
+/// long-polls a paired Remote User Prompt Receiver.
+#[derive(Clone)]
+pub(crate) enum RemotePendingKind {
+    VaultCredential {
+        vault_id: Uuid,
+        spec: VaultCredentialPromptSpec,
+    },
+    EphemeralSecret {
+        spec: EphemeralSecretPromptSpec,
+    },
+    JitApproval {
+        tier: RuleTier,
+        targets: Vec<NextApprovalTarget>,
+        session_token: Option<String>,
+        summary: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum RemotePendingOutcome {
+    VaultCredential {
+        uri: String,
+        field_uris: BTreeMap<String, String>,
+        group_path: String,
+        title: String,
+    },
+    EphemeralSecret {
+        ephemeral_ref: String,
+        expires_at: Instant,
+        allowed_origins: Vec<String>,
+    },
+    JitApproval,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum RemotePendingState {
+    Pending,
+    Approved(RemotePendingOutcome),
+    Denied(String),
+    Expired,
+    Failed(ErrorCode, String),
+}
+
+pub(crate) enum RemotePendingWaitResult {
+    Approved {
+        outcome: RemotePendingOutcome,
+        routed_to: String,
+    },
+    AlreadyDelivered,
+    ScopeMismatch,
+    Denied {
+        reason: String,
+    },
+    Expired,
+    Failed(ErrorCode, String),
+    Pending {
+        request_id: Uuid,
+        routed_to: String,
+        remaining_sec: u64,
+    },
+}
+
+pub(crate) enum RemotePendingStatusLookup {
+    CallerMismatch,
+    Pending {
+        remaining_sec: u64,
+        routed_to: String,
+        tier: Option<RuleTier>,
+        summary: Option<String>,
+    },
+    Denied {
+        reason: String,
+        routed_to: String,
+    },
+    Expired,
+    AlreadyDelivered,
+    Failed {
+        code: ErrorCode,
+        detail: String,
+    },
+    ApprovedVault {
+        uri: String,
+        field_uris: BTreeMap<String, String>,
+        group_path: String,
+        title: String,
+        routed_to: String,
+    },
+    ApprovedEphemeral {
+        ephemeral_ref: String,
+        expires_in_sec: u64,
+        allowed_origins: Vec<String>,
+        routed_to: String,
+    },
+    ApprovedJit {
+        tier: RuleTier,
+        summary: String,
+        routed_to: String,
+    },
+}
+
+struct RemotePendingEntry {
+    local_request_id: Uuid,
+    caller_key: String,
+    scope_fingerprint: [u8; 32],
+    routed_to: String,
+    kind: RemotePendingKind,
+    state: RemotePendingState,
+    delivered: bool,
+    expires_at: Instant,
+    notify: Arc<Notify>,
+    cancel_tx: watch::Sender<bool>,
+}
+
+enum RemoteAttachLookup {
+    ExistingPending {
+        local_request_id: Uuid,
+        notified: std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>,
+    },
+    Immediate(RemotePendingWaitResult),
+    NotFound,
+}
+
+/// Broker-side Sender registry tracking in-flight remote prompts and JIT approvals across
+/// background long-poll tasks, `wait_timeout_sec: 0` detached polls, `request_id` deduplication,
+/// caller binding, and single-delivery result retrieval.
+#[derive(Default)]
+pub(crate) struct RemotePendingRegistry {
+    entries: Mutex<HashMap<Uuid, RemotePendingEntry>>,
+}
+
+impl RemotePendingRegistry {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn prune_locked(map: &mut HashMap<Uuid, RemotePendingEntry>, now: Instant) -> Vec<Arc<Notify>> {
+        let mut to_notify = Vec::new();
+        for entry in map.values_mut() {
+            if matches!(entry.state, RemotePendingState::Pending) && entry.expires_at <= now {
+                entry.state = RemotePendingState::Expired;
+                let _ = entry.cancel_tx.send(true);
+                to_notify.push(Arc::clone(&entry.notify));
+            }
+        }
+        let hard_cutoff = Duration::from_secs(600);
+        map.retain(|_, e| {
+            matches!(e.state, RemotePendingState::Pending)
+                || now.saturating_duration_since(e.expires_at) < hard_cutoff
+        });
+        to_notify
+    }
+
+    pub(crate) fn prune_expired(&self) -> usize {
+        let now = Instant::now();
+        let to_notify = {
+            let mut guard = self.entries.lock();
+            Self::prune_locked(&mut guard, now)
+        };
+        let count = to_notify.len();
+        for n in to_notify {
+            n.notify_waiters();
+        }
+        count
+    }
+
+    /// Cancels all currently pending background remote pollers (e.g. during daemon shutdown).
+    pub(crate) fn cancel_all(&self) {
+        let to_notify = {
+            let mut guard = self.entries.lock();
+            let mut notifies = Vec::new();
+            for entry in guard.values_mut() {
+                if matches!(entry.state, RemotePendingState::Pending) {
+                    entry.state = RemotePendingState::Expired;
+                    let _ = entry.cancel_tx.send(true);
+                    notifies.push(Arc::clone(&entry.notify));
+                }
+            }
+            notifies
+        };
+        for n in to_notify {
+            n.notify_waiters();
+        }
+    }
+
+    fn deliver_outcome_locked(
+        entry: &mut RemotePendingEntry,
+        outcome: RemotePendingOutcome,
+        now: Instant,
+    ) -> RemotePendingWaitResult {
+        if entry.delivered {
+            return RemotePendingWaitResult::AlreadyDelivered;
+        }
+        if let RemotePendingOutcome::EphemeralSecret { expires_at, .. } = &outcome {
+            if *expires_at <= now {
+                entry.delivered = true;
+                return RemotePendingWaitResult::Expired;
+            }
+        }
+        entry.delivered = true;
+        RemotePendingWaitResult::Approved {
+            outcome,
+            routed_to: entry.routed_to.clone(),
+        }
+    }
+
+    fn try_attach(
+        &self,
+        requested_id: Option<Uuid>,
+        caller_key: &str,
+        scope_fingerprint: [u8; 32],
+    ) -> RemoteAttachLookup {
+        let now = Instant::now();
+        let (res, expired_notifies) = {
+            let mut guard = self.entries.lock();
+            let expired_notifies = Self::prune_locked(&mut guard, now);
+
+            if let Some(req_id) = requested_id {
+                if let Some(existing) = guard.get_mut(&req_id) {
+                    if existing.caller_key != caller_key
+                        || existing.scope_fingerprint != scope_fingerprint
+                    {
+                        (
+                            RemoteAttachLookup::Immediate(RemotePendingWaitResult::ScopeMismatch),
+                            expired_notifies,
+                        )
+                    } else {
+                        match existing.state.clone() {
+                            RemotePendingState::Approved(outcome) => (
+                                RemoteAttachLookup::Immediate(Self::deliver_outcome_locked(
+                                    existing, outcome, now,
+                                )),
+                                expired_notifies,
+                            ),
+                            RemotePendingState::Denied(reason) => (
+                                RemoteAttachLookup::Immediate(RemotePendingWaitResult::Denied {
+                                    reason,
+                                }),
+                                expired_notifies,
+                            ),
+                            RemotePendingState::Expired => (
+                                RemoteAttachLookup::Immediate(RemotePendingWaitResult::Expired),
+                                expired_notifies,
+                            ),
+                            RemotePendingState::Failed(code, msg) => (
+                                RemoteAttachLookup::Immediate(RemotePendingWaitResult::Failed(
+                                    code, msg,
+                                )),
+                                expired_notifies,
+                            ),
+                            RemotePendingState::Pending => {
+                                let mut notified =
+                                    Box::pin(Arc::clone(&existing.notify).notified_owned());
+                                notified.as_mut().enable();
+                                (
+                                    RemoteAttachLookup::ExistingPending {
+                                        local_request_id: req_id,
+                                        notified,
+                                    },
+                                    expired_notifies,
+                                )
+                            }
+                        }
+                    }
+                } else if let Some((existing_id, existing_notify)) = guard
+                    .values()
+                    .find(|e| {
+                        matches!(e.state, RemotePendingState::Pending)
+                            && e.caller_key == caller_key
+                            && e.scope_fingerprint == scope_fingerprint
+                            && e.expires_at > now
+                    })
+                    .map(|e| (e.local_request_id, Arc::clone(&e.notify)))
+                {
+                    let mut notified = Box::pin(existing_notify.notified_owned());
+                    notified.as_mut().enable();
+                    (
+                        RemoteAttachLookup::ExistingPending {
+                            local_request_id: existing_id,
+                            notified,
+                        },
+                        expired_notifies,
+                    )
+                } else {
+                    (RemoteAttachLookup::NotFound, expired_notifies)
+                }
+            } else if let Some((existing_id, existing_notify)) = guard
+                .values()
+                .find(|e| {
+                    matches!(e.state, RemotePendingState::Pending)
+                        && e.caller_key == caller_key
+                        && e.scope_fingerprint == scope_fingerprint
+                        && e.expires_at > now
+                })
+                .map(|e| (e.local_request_id, Arc::clone(&e.notify)))
+            {
+                let mut notified = Box::pin(existing_notify.notified_owned());
+                notified.as_mut().enable();
+                (
+                    RemoteAttachLookup::ExistingPending {
+                        local_request_id: existing_id,
+                        notified,
+                    },
+                    expired_notifies,
+                )
+            } else {
+                (RemoteAttachLookup::NotFound, expired_notifies)
+            }
+        };
+        for n in expired_notifies {
+            n.notify_waiters();
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_new(
+        &self,
+        local_request_id: Uuid,
+        caller_key: String,
+        scope_fingerprint: [u8; 32],
+        routed_to: String,
+        kind: RemotePendingKind,
+        expires_at: Instant,
+    ) -> (
+        std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>,
+        watch::Receiver<bool>,
+    ) {
+        let notify = Arc::new(Notify::new());
+        let mut notified = Box::pin(Arc::clone(&notify).notified_owned());
+        notified.as_mut().enable();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let mut guard = self.entries.lock();
+        guard.insert(
+            local_request_id,
+            RemotePendingEntry {
+                local_request_id,
+                caller_key,
+                scope_fingerprint,
+                routed_to,
+                kind,
+                state: RemotePendingState::Pending,
+                delivered: false,
+                expires_at,
+                notify,
+                cancel_tx,
+            },
+        );
+        (notified, cancel_rx)
+    }
+
+    fn finish_entry(&self, local_request_id: Uuid, new_state: RemotePendingState) {
+        let notify = {
+            let mut guard = self.entries.lock();
+            if let Some(entry) = guard.get_mut(&local_request_id) {
+                if matches!(entry.state, RemotePendingState::Pending) {
+                    entry.state = new_state;
+                    Some(Arc::clone(&entry.notify))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(n) = notify {
+            n.notify_waiters();
+        }
+    }
+
+    fn read_after_wait(&self, local_request_id: Uuid) -> RemotePendingWaitResult {
+        let now = Instant::now();
+        let (res, post_notifies) = {
+            let mut guard = self.entries.lock();
+            let post_notifies = Self::prune_locked(&mut guard, now);
+            let res = match guard.get_mut(&local_request_id) {
+                None => RemotePendingWaitResult::Expired,
+                Some(entry) => match entry.state.clone() {
+                    RemotePendingState::Approved(outcome) => {
+                        Self::deliver_outcome_locked(entry, outcome, now)
+                    }
+                    RemotePendingState::Denied(reason) => {
+                        RemotePendingWaitResult::Denied { reason }
+                    }
+                    RemotePendingState::Expired => RemotePendingWaitResult::Expired,
+                    RemotePendingState::Failed(code, msg) => {
+                        RemotePendingWaitResult::Failed(code, msg)
+                    }
+                    RemotePendingState::Pending => {
+                        let remaining_sec = entry
+                            .expires_at
+                            .checked_duration_since(now)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        RemotePendingWaitResult::Pending {
+                            request_id: local_request_id,
+                            routed_to: entry.routed_to.clone(),
+                            remaining_sec,
+                        }
+                    }
+                },
+            };
+            (res, post_notifies)
+        };
+        for n in post_notifies {
+            n.notify_waiters();
+        }
+        res
+    }
+
+    pub(crate) fn status_for_caller(
+        &self,
+        request_id: Uuid,
+        caller_key: &str,
+    ) -> Option<RemotePendingStatusLookup> {
+        let now = Instant::now();
+        let (res, expired_notifies) = {
+            let mut guard = self.entries.lock();
+            let expired_notifies = Self::prune_locked(&mut guard, now);
+            let res = guard.get_mut(&request_id).map(|entry| {
+                if entry.caller_key != caller_key {
+                    return RemotePendingStatusLookup::CallerMismatch;
+                }
+                let routed_to = entry.routed_to.clone();
+                match &entry.state {
+                    RemotePendingState::Pending => {
+                        let remaining_sec = entry
+                            .expires_at
+                            .checked_duration_since(now)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        let (tier, summary) = match &entry.kind {
+                            RemotePendingKind::JitApproval { tier, summary, .. } => {
+                                (Some(*tier), Some(summary.clone()))
+                            }
+                            _ => (None, None),
+                        };
+                        RemotePendingStatusLookup::Pending {
+                            remaining_sec,
+                            routed_to,
+                            tier,
+                            summary,
+                        }
+                    }
+                    RemotePendingState::Denied(reason) => RemotePendingStatusLookup::Denied {
+                        reason: reason.clone(),
+                        routed_to,
+                    },
+                    RemotePendingState::Expired => RemotePendingStatusLookup::Expired,
+                    RemotePendingState::Failed(code, detail) => RemotePendingStatusLookup::Failed {
+                        code: *code,
+                        detail: detail.clone(),
+                    },
+                    RemotePendingState::Approved(outcome) => match outcome {
+                        RemotePendingOutcome::VaultCredential {
+                            uri,
+                            field_uris,
+                            group_path,
+                            title,
+                        } => {
+                            if entry.delivered {
+                                return RemotePendingStatusLookup::AlreadyDelivered;
+                            }
+                            entry.delivered = true;
+                            RemotePendingStatusLookup::ApprovedVault {
+                                uri: uri.clone(),
+                                field_uris: field_uris.clone(),
+                                group_path: group_path.clone(),
+                                title: title.clone(),
+                                routed_to,
+                            }
+                        }
+                        RemotePendingOutcome::EphemeralSecret {
+                            ephemeral_ref,
+                            expires_at,
+                            allowed_origins,
+                        } => {
+                            if entry.delivered {
+                                return RemotePendingStatusLookup::AlreadyDelivered;
+                            }
+                            let Some(rem) = expires_at.checked_duration_since(now) else {
+                                entry.delivered = true;
+                                return RemotePendingStatusLookup::Expired;
+                            };
+                            if rem.is_zero() {
+                                entry.delivered = true;
+                                return RemotePendingStatusLookup::Expired;
+                            }
+                            entry.delivered = true;
+                            RemotePendingStatusLookup::ApprovedEphemeral {
+                                ephemeral_ref: ephemeral_ref.clone(),
+                                expires_in_sec: rem.as_secs().max(1),
+                                allowed_origins: allowed_origins.clone(),
+                                routed_to,
+                            }
+                        }
+                        RemotePendingOutcome::JitApproval => {
+                            // Do NOT mark `delivered = true` on `approval_status` for JIT approvals
+                            // so the agent can re-submit its tool call with `request_id` and consume
+                            // the one-time approval there (matching local NextApprovalQueue).
+                            let (tier, summary) = match &entry.kind {
+                                RemotePendingKind::JitApproval { tier, summary, .. } => {
+                                    (*tier, summary.clone())
+                                }
+                                _ => (RuleTier::Tier1Http, String::new()),
+                            };
+                            if entry.delivered {
+                                RemotePendingStatusLookup::AlreadyDelivered
+                            } else {
+                                RemotePendingStatusLookup::ApprovedJit {
+                                    tier,
+                                    summary,
+                                    routed_to,
+                                }
+                            }
+                        }
+                    },
+                }
+            });
+            (res, expired_notifies)
+        };
+        for n in expired_notifies {
+            n.notify_waiters();
+        }
+        res
+    }
+}
+
+fn local_reported_host() -> String {
+    let raw = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "agent-host".to_owned());
+    let clean = sanitize_remote_label(&raw, 64);
+    if clean.is_empty() {
+        "agent-host".to_owned()
+    } else {
+        clean
+    }
+}
+
+fn map_remote_client_error_fail_closed(alias: &str, err: RemoteClientError) -> BrokerError {
+    match err {
+        RemoteClientError::BadRequest(msg) => proto_err(
+            ErrorCode::InvalidRequest,
+            format!("Remote user '{alias}': {msg}"),
+        )
+        .into(),
+        RemoteClientError::DisallowedIp(ip) => proto_err(
+            ErrorCode::InvalidRequest,
+            format!("Remote user '{alias}' resolved to disallowed IP address '{ip}'."),
+        )
+        .into(),
+        RemoteClientError::RateLimited => proto_err(
+            ErrorCode::Busy,
+            format!("Remote user '{alias}' rate limit or pending prompt cap exceeded."),
+        )
+        .into(),
+        RemoteClientError::Unauthorized | RemoteClientError::Forbidden => proto_err(
+            ErrorCode::Declined,
+            format!("Remote user '{alias}' rejected authentication or nonce."),
+        )
+        .into(),
+        RemoteClientError::PinMismatch => proto_err(
+            ErrorCode::Unavailable,
+            format!("Remote user '{alias}' TLS certificate pin mismatch."),
+        )
+        .into(),
+        RemoteClientError::TlsError(msg) => proto_err(
+            ErrorCode::Unavailable,
+            format!("Remote user '{alias}' TLS error: {msg}"),
+        )
+        .into(),
+        other => proto_err(
+            ErrorCode::Unavailable,
+            format!("Remote user '{alias}' failed closed: {other}"),
+        )
+        .into(),
+    }
+}
+
+fn compute_remote_deadline(expires_at_utc: chrono::DateTime<Utc>) -> Instant {
+    let delta_secs = (expires_at_utc - Utc::now()).num_seconds().clamp(5, 360) as u64;
+    Instant::now() + Duration::from_secs(delta_secs)
+}
+
 /// Resolved non-secret entry metadata from [`ScopedBroker`]'s unlocked workspace snapshots.
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedBrokerEntry {
@@ -552,21 +1598,109 @@ impl ScopedBroker {
 
     /// Owner-side helper deciding a pending Next JIT approval request.
     ///
-    /// - `AllowOnce`: approves the single request.
-    /// - `AllowSession`: creates an ephemeral broker-bound [`keeper_policy::SessionGrant`] and approves.
-    /// - `AlwaysAllow`: persists a [`SavedRule`] (strictly enforcing Tier 2 interpreter guardrail!) and approves.
-    /// - `Deny`: declines the request.
+    /// - For remote-return tickets (`remote_return_mode == true`): strictly rejects `AlwaysAllow`,
+    ///   skips Receiver's local `RuleStore`, delivers `AllowOnce` / `AllowSession` into
+    ///   [`RemoteReturnSlots`] (or marks `Denied`), and notifies awaiting long-pollers.
+    /// - For local tickets:
+    ///   - `AllowOnce`: approves the single request.
+    ///   - `AllowSession`: creates an ephemeral broker-bound [`keeper_policy::SessionGrant`] and approves.
+    ///   - `AlwaysAllow`: persists a [`SavedRule`] (strictly enforcing Tier 2 interpreter guardrail!) and approves.
+    ///   - `Deny`: declines the request.
     pub fn decide_next_approval(
         &self,
         request_id: Uuid,
         decision: NextApprovalDecision,
     ) -> BrokerResult<bool> {
-        let Some((info, targets)) = self.next_approvals().status_with_targets(request_id) else {
+        let Some(ApprovalStatusSnapshot {
+            info,
+            targets,
+            remote_pairing_id,
+            remote_nonce_sha256,
+        }) = self.next_approvals().status_with_targets(request_id)
+        else {
             return Ok(false);
         };
         if info.status != NextApprovalStatus::Pending {
             return Ok(false);
         }
+
+        if info.remote_return_mode {
+            match decision {
+                NextApprovalDecision::AlwaysAllow => {
+                    return Err(proto_err(
+                        ErrorCode::Declined,
+                        "Remote JIT approvals cannot create persistent 'Always allow' rules.",
+                    )
+                    .into());
+                }
+                NextApprovalDecision::AllowOnce => {
+                    let (Some(pairing_id), Some(nonce_hash)) =
+                        (remote_pairing_id, remote_nonce_sha256)
+                    else {
+                        return Err(proto_err(
+                            ErrorCode::InvalidRequest,
+                            "Remote JIT approval is missing pairing metadata.",
+                        )
+                        .into());
+                    };
+                    self.remote_return_slots().insert(
+                        request_id,
+                        pairing_id,
+                        nonce_hash,
+                        RemotePromptApprovedPayload::JitApproval {
+                            decision: RemoteJitDecision::AllowOnce,
+                            session_ttl_secs: None,
+                        },
+                        Duration::from_secs(REMOTE_RETURN_SLOT_TTL_SECS),
+                    );
+                    let decided = self.next_approvals().decide(request_id, true).is_some();
+                    if decided {
+                        self.notify_state_changed();
+                    } else {
+                        self.remote_return_slots().remove(request_id);
+                    }
+                    return Ok(decided);
+                }
+                NextApprovalDecision::AllowSession { ttl_secs, .. } => {
+                    let (Some(pairing_id), Some(nonce_hash)) =
+                        (remote_pairing_id, remote_nonce_sha256)
+                    else {
+                        return Err(proto_err(
+                            ErrorCode::InvalidRequest,
+                            "Remote JIT approval is missing pairing metadata.",
+                        )
+                        .into());
+                    };
+                    let clamped_ttl = (ttl_secs.max(1) as u64).min(MAX_REMOTE_SESSION_TTL_SECS);
+                    self.remote_return_slots().insert(
+                        request_id,
+                        pairing_id,
+                        nonce_hash,
+                        RemotePromptApprovedPayload::JitApproval {
+                            decision: RemoteJitDecision::AllowSession,
+                            session_ttl_secs: Some(clamped_ttl),
+                        },
+                        Duration::from_secs(REMOTE_RETURN_SLOT_TTL_SECS),
+                    );
+                    let decided = self.next_approvals().decide(request_id, true).is_some();
+                    if decided {
+                        self.notify_state_changed();
+                    } else {
+                        self.remote_return_slots().remove(request_id);
+                    }
+                    return Ok(decided);
+                }
+                NextApprovalDecision::Deny => {
+                    self.remote_return_slots().remove(request_id);
+                    let decided = self.next_approvals().decide(request_id, false).is_some();
+                    if decided {
+                        self.notify_state_changed();
+                    }
+                    return Ok(decided);
+                }
+            }
+        }
+
         let effective_targets = if targets.is_empty() {
             vec![NextApprovalTarget {
                 vault_id: info.vault_id,
@@ -834,11 +1968,258 @@ impl ScopedBroker {
         }
     }
 
+    fn check_totp_allowed_for_field(&self, field: &SecretField) -> BrokerResult<()> {
+        if matches!(field, SecretField::Totp) {
+            let state = self.lock_state();
+            if !state.workspace.settings.autofill_totp {
+                return Err(proto_err(
+                    ErrorCode::Declined,
+                    "TOTP autofill is disabled in Keeper settings.",
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    fn check_allow_owner_prompts(&self) -> BrokerResult<()> {
+        let state = self.lock_state();
+        if !state.workspace.settings.allow_owner_prompts {
+            return Err(proto_err(
+                ErrorCode::Declined,
+                "Owner prompts are disabled in Keeper settings.",
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Resolves the effective remote user target (`(alias, RemoteClientConfig)`).
+    ///
+    /// - Explicit `target_user`: validated via `validate_remote_alias` (rejects URLs with
+    ///   `InvalidRequest`), looked up in `RemoteUserStore` (unknown or integrity mismatch ->
+    ///   `InvalidRequest`, ZERO fallback!).
+    /// - Omitted `target_user`: uses `default_target_user` if configured (integrity mismatch ->
+    ///   `InvalidRequest`, ZERO fallback!).
+    fn resolve_effective_remote_target(
+        &self,
+        explicit_target_user: Option<&str>,
+    ) -> BrokerResult<Option<(String, RemoteClientConfig)>> {
+        let store = self.remote_users();
+        if let Some(raw_alias) = explicit_target_user {
+            let alias = validate_remote_alias(raw_alias).map_err(|err| {
+                proto_err(
+                    ErrorCode::InvalidRequest,
+                    format!("Invalid target_user '{raw_alias}': {err}"),
+                )
+            })?;
+            let cfg = store
+                .resolve_client_config(&alias)
+                .map_err(|err| map_remote_user_store_error(&alias, err))?;
+            return Ok(Some((alias, cfg)));
+        }
+
+        let Some(default_alias) = store.default_target_user() else {
+            return Ok(None);
+        };
+        let cfg = store
+            .resolve_client_config(&default_alias)
+            .map_err(|err| map_remote_user_store_error(&default_alias, err))?;
+        Ok(Some((default_alias, cfg)))
+    }
+
+    /// Resolves and verifies that the Agent VM has an unlocked writable target vault BEFORE
+    /// dispatching a remote `request_vault_credential` prompt.
+    fn resolve_agent_writable_vault_for_remote(
+        &self,
+        preferred_vault_id: Option<Uuid>,
+    ) -> BrokerResult<Uuid> {
+        let state = self.lock_state();
+        if state.workspace.paused {
+            return Err(proto_err(ErrorCode::Paused, "Agent access is paused.").into());
+        }
+        let check_writable = |reg: &keeper_policy::Registration| -> bool {
+            if state.workspace.owner_session(reg.id).is_none()
+                || !self.vault_provider().is_vault_unlocked(reg.id)
+            {
+                return false;
+            }
+            if !reg.target.database.as_os_str().is_empty() {
+                if let Ok(meta) = std::fs::metadata(&reg.target.database) {
+                    if meta.permissions().readonly() {
+                        return false;
+                    }
+                }
+            }
+            true
+        };
+
+        if let Some(vid) = preferred_vault_id {
+            let Some(reg) = state.workspace.registry.get(vid) else {
+                return Err(proto_err(
+                    ErrorCode::InvalidRequest,
+                    format!("Vault '{vid}' was not found."),
+                )
+                .into());
+            };
+            if state.workspace.owner_session(vid).is_none()
+                || !self.vault_provider().is_vault_unlocked(vid)
+            {
+                return Err(proto_err(
+                    ErrorCode::Unavailable,
+                    format!(
+                        "Vault '{}' is locked. Unlock it in Keeper and retry.",
+                        reg.name
+                    ),
+                )
+                .into());
+            }
+            if !check_writable(reg) {
+                return Err(proto_err(
+                    ErrorCode::Unavailable,
+                    format!("Vault '{}' is read-only.", reg.name),
+                )
+                .into());
+            }
+            return Ok(vid);
+        }
+
+        for reg in state.workspace.registry.registrations() {
+            if check_writable(reg) {
+                return Ok(reg.id);
+            }
+        }
+        Err(proto_err(
+            ErrorCode::Unavailable,
+            "No unlocked writable vault is available to store the credential. Unlock a vault in Keeper and retry.",
+        )
+        .into())
+    }
+
+    /// Dispatches a remote prompt or JIT approval through [`RemotePendingRegistry`] with a
+    /// background long-poll task, strictly enforcing the fallback allowlist on `POST` creation
+    /// and zero fallback after `201 Created`.
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_or_attach_remote(
+        &self,
+        explicit_target_user: Option<&str>,
+        requested_id: Option<Uuid>,
+        caller_key: &str,
+        caller_label: &str,
+        scope_fingerprint: [u8; 32],
+        kind: RemotePendingKind,
+        wire_spec: RemotePromptKindSpec,
+        wait_timeout: Duration,
+    ) -> BrokerResult<RemoteDispatchOutcome> {
+        // 1. Check existing remote pending ticket first (`request_id` or `(caller_key, scope_fingerprint)`).
+        match self
+            .remote_pending()
+            .try_attach(requested_id, caller_key, scope_fingerprint)
+        {
+            RemoteAttachLookup::Immediate(res) => {
+                return Ok(RemoteDispatchOutcome::Remote(res));
+            }
+            RemoteAttachLookup::ExistingPending {
+                local_request_id,
+                notified,
+            } => {
+                if !wait_timeout.is_zero() {
+                    let _ = timeout(wait_timeout, notified).await;
+                }
+                return Ok(RemoteDispatchOutcome::Remote(
+                    self.remote_pending().read_after_wait(local_request_id),
+                ));
+            }
+            RemoteAttachLookup::NotFound => {}
+        }
+
+        // 2. Resolve target user alias (`target_user` or `default_target_user`).
+        let Some((alias, client_cfg)) =
+            self.resolve_effective_remote_target(explicit_target_user)?
+        else {
+            return Ok(RemoteDispatchOutcome::UseLocal {
+                fallback_notice: None,
+            });
+        };
+
+        // 3. For VaultCredential, verify Agent VM target vault is unlocked & writable BEFORE remote POST.
+        if let RemotePendingKind::VaultCredential { vault_id, .. } = &kind {
+            let _ = self.resolve_agent_writable_vault_for_remote(Some(*vault_id))?;
+        }
+
+        let local_request_id = Uuid::new_v4();
+        let create_req = RemotePromptCreateRequest {
+            protocol_version: REMOTE_PROTOCOL_VERSION,
+            client_request_id: Some(local_request_id),
+            reported_host: local_reported_host(),
+            reported_agent: sanitize_remote_label(caller_label, 64),
+            spec: wire_spec,
+        };
+
+        let created = match create_remote_prompt(&client_cfg, &create_req).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                if err.is_fallback_eligible() {
+                    return Ok(RemoteDispatchOutcome::UseLocal {
+                        fallback_notice: Some(format!(
+                            "Remote user '{alias}' unavailable ({err}); fell back to local prompt."
+                        )),
+                    });
+                }
+                return Err(map_remote_client_error_fail_closed(&alias, err));
+            }
+        };
+
+        // 4. POST returned 201 Created -> point of no return (ZERO fallback after this point!).
+        let deadline = compute_remote_deadline(created.expires_at);
+        let (notified, cancel_rx) = self.remote_pending().insert_new(
+            local_request_id,
+            caller_key.to_owned(),
+            scope_fingerprint,
+            alias.clone(),
+            kind.clone(),
+            deadline,
+        );
+
+        let weak_broker = self.downgrade_weak();
+        let remote_prompt_id = created.remote_prompt_id;
+        let retrieval_nonce = created.retrieval_nonce;
+        let caller_key_bg = caller_key.to_owned();
+        let caller_label_bg = caller_label.to_owned();
+        let alias_bg = alias.clone();
+
+        tokio::spawn(async move {
+            run_remote_poll_task(
+                weak_broker,
+                local_request_id,
+                alias_bg,
+                client_cfg,
+                remote_prompt_id,
+                retrieval_nonce,
+                deadline,
+                caller_key_bg,
+                caller_label_bg,
+                kind,
+                cancel_rx,
+            )
+            .await;
+        });
+
+        if !wait_timeout.is_zero() {
+            let _ = timeout(wait_timeout, notified).await;
+        }
+
+        Ok(RemoteDispatchOutcome::Remote(
+            self.remote_pending().read_after_wait(local_request_id),
+        ))
+    }
+
     async fn fetch_resolved_secret(
         &self,
         resolved: &ResolvedBrokerEntry,
         secrets_out: &mut Vec<Zeroizing<String>>,
     ) -> BrokerResult<Zeroizing<Vec<u8>>> {
+        self.check_totp_allowed_for_field(&resolved.field)?;
         let provider = self.vault_provider();
         let bytes = match &resolved.field {
             SecretField::Password => {
@@ -1054,6 +2435,9 @@ impl ScopedBroker {
         request_id: Option<Uuid>,
         wait_timeout_secs: u64,
         summary: String,
+        target_user: Option<&str>,
+        caller_key: &str,
+        caller_label: &str,
     ) -> BrokerResult<NextAuthOutcome> {
         // Deduplicate `(vault_id, entry_id, sorted_origins, executable_name, consumer_id, scope_qualifier)`
         // targets so multi-field bindings on the same entry (e.g. DB_USER + DB_PASS) share ONE authorization.
@@ -1139,14 +2523,6 @@ impl ScopedBroker {
             return Ok(NextAuthOutcome::Authorized { autonomous: false });
         }
 
-        if self.is_headless_mode() {
-            return Err(proto_err(
-                ErrorCode::Declined,
-                "Interactive approval is unavailable in headless mode",
-            )
-            .into());
-        }
-
         // 2. Build ONE deterministic composite fingerprint covering ALL unmatched targets
         //    (including `consumer_id` for Tier3Ref and edit digest for Tier4Edit).
         let mut fp_parts = Vec::with_capacity(unmatched.len());
@@ -1164,6 +2540,7 @@ impl ScopedBroker {
         }
         fp_parts.sort();
         let fingerprint = sha256_hex(fp_parts.join("\n").as_bytes());
+        let scope_fp_bytes: [u8; 32] = Sha256::digest(fingerprint.as_bytes()).into();
         let approval_targets: Vec<NextApprovalTarget> = unmatched
             .iter()
             .map(|t| NextApprovalTarget {
@@ -1176,6 +2553,123 @@ impl ScopedBroker {
             })
             .collect();
         let wait_dur = Duration::from_secs(wait_timeout_secs.min(MAX_WAIT_TIMEOUT_SECS));
+
+        // 3. Attempt remote JIT approval BEFORE checking `is_headless_mode()`!
+        let primary_target = approval_targets.first();
+        let mut all_origins = Vec::new();
+        for t in &approval_targets {
+            for o in &t.origins {
+                if !all_origins.contains(o) {
+                    all_origins.push(o.clone());
+                }
+            }
+        }
+        let preview_rule = SavedRule {
+            id: Uuid::nil(),
+            vault_uuid: primary_target.map(|t| t.vault_id).unwrap_or_else(Uuid::nil),
+            entry_uuid: primary_target.map(|t| t.entry_id).unwrap_or_else(Uuid::nil),
+            entry_title: primary_target
+                .map(|t| t.entry_title.clone())
+                .unwrap_or_default(),
+            tier,
+            origins: all_origins.clone(),
+            executable_name: primary_target.and_then(|t| t.executable_name.clone()),
+            consumer_id: primary_target.and_then(|t| t.consumer_id.clone()),
+            created_at: 0,
+            enabled: true,
+        };
+        let wire_spec = RemotePromptKindSpec::JitApproval {
+            tier: rule_tier_wire_code(tier).to_owned(),
+            tier_group: rule_tier_wire_group(tier).to_owned(),
+            tier_label: tier.plain_english_label().to_owned(),
+            summary: summary.clone(),
+            rule_preview: preview_rule.summary(),
+            origins: all_origins,
+            executable_name: primary_target.and_then(|t| t.executable_name.clone()),
+            consumer_id: primary_target.and_then(|t| t.consumer_id.clone()),
+        };
+
+        let fallback_notice = match self
+            .dispatch_or_attach_remote(
+                target_user,
+                request_id,
+                caller_key,
+                caller_label,
+                scope_fp_bytes,
+                RemotePendingKind::JitApproval {
+                    tier,
+                    targets: approval_targets.clone(),
+                    session_token: session_token.map(str::to_owned),
+                    summary: summary.clone(),
+                },
+                wire_spec,
+                wait_dur,
+            )
+            .await?
+        {
+            RemoteDispatchOutcome::Remote(res) => match res {
+                RemotePendingWaitResult::Approved { .. } => {
+                    self.check_not_paused()?;
+                    return Ok(NextAuthOutcome::Authorized { autonomous: false });
+                }
+                RemotePendingWaitResult::AlreadyDelivered => {
+                    self.check_not_paused()?;
+                    let still_unmatched =
+                        self.evaluate_unmatched_targets(tier, &deduped, session_token)?;
+                    if still_unmatched.is_empty() {
+                        return Ok(NextAuthOutcome::Authorized { autonomous: false });
+                    }
+                    return Err(proto_err(
+                        ErrorCode::Expired,
+                        "The one-time approval was already consumed.",
+                    )
+                    .into());
+                }
+                RemotePendingWaitResult::ScopeMismatch => {
+                    return Err(proto_err(
+                        ErrorCode::InvalidRequest,
+                        "request_id does not match the requested authorization scope.",
+                    )
+                    .into());
+                }
+                RemotePendingWaitResult::Denied { reason } => {
+                    return Err(proto_err(ErrorCode::Declined, reason).into());
+                }
+                RemotePendingWaitResult::Expired => {
+                    return Err(
+                        proto_err(ErrorCode::Expired, "The approval request expired.").into(),
+                    );
+                }
+                RemotePendingWaitResult::Failed(code, msg) => {
+                    return Err(proto_err(code, msg).into());
+                }
+                RemotePendingWaitResult::Pending {
+                    request_id,
+                    routed_to,
+                    remaining_sec,
+                } => {
+                    return Ok(NextAuthOutcome::Pending(json!({
+                        "status": "pending_approval",
+                        "request_id": request_id.hyphenated().to_string(),
+                        "routed_to": routed_to,
+                        "tier": tier,
+                        "summary": summary,
+                        "expires_in_secs": remaining_sec,
+                    })));
+                }
+            },
+            RemoteDispatchOutcome::UseLocal { fallback_notice } => fallback_notice,
+        };
+
+        if self.is_headless_mode() {
+            let detail = match fallback_notice {
+                Some(notice) => {
+                    format!("{notice} Interactive approval is unavailable in headless mode.")
+                }
+                None => "Interactive approval is unavailable in headless mode".to_owned(),
+            };
+            return Err(proto_err(ErrorCode::Declined, detail).into());
+        }
 
         match self
             .next_approvals()
@@ -1225,13 +2719,21 @@ impl ScopedBroker {
                 tier,
                 summary,
                 expires_in_secs,
-            } => Ok(NextAuthOutcome::Pending(json!({
-                "status": "pending_approval",
-                "request_id": request_id.hyphenated().to_string(),
-                "tier": tier,
-                "summary": summary,
-                "expires_in_secs": expires_in_secs,
-            }))),
+            } => {
+                let mut payload = json!({
+                    "status": "pending_approval",
+                    "request_id": request_id.hyphenated().to_string(),
+                    "tier": tier,
+                    "summary": summary,
+                    "expires_in_secs": expires_in_secs,
+                });
+                if let Some(notice) = fallback_notice {
+                    if let Some(map) = payload.as_object_mut() {
+                        map.insert("fallback_notice".to_owned(), Value::String(notice));
+                    }
+                }
+                Ok(NextAuthOutcome::Pending(payload))
+            }
         }
     }
 
@@ -1508,6 +3010,7 @@ impl ScopedBroker {
                 "request_id",
                 "wait_timeout_sec",
                 "session_token",
+                "target_user",
                 "context",
                 "token",
             ],
@@ -1530,6 +3033,7 @@ impl ScopedBroker {
             .map(|v| v.clamp(0, MAX_WAIT_TIMEOUT_SECS as i64) as u64)
             .unwrap_or(DEFAULT_WAIT_TIMEOUT_SECS);
         let session_token = opt_string_field(obj, "session_token")?;
+        let target_user = opt_string_field(obj, "target_user")?;
 
         let headers = parse_string_map(obj.get("headers"))?;
         let json_body = obj.get("json").cloned();
@@ -1712,6 +3216,7 @@ impl ScopedBroker {
         let resolved = self
             .resolve_uri_in_workspace(raw_uri)
             .map_err(ResolveUriError::into_protocol)?;
+        self.check_totp_allowed_for_field(&resolved.field)?;
 
         if !resolved.policy_hints.allows_origin(&target_origin) {
             return Err(proto_err(
@@ -1723,6 +3228,8 @@ impl ScopedBroker {
             .into());
         }
 
+        let caller_key = derive_owner_prompt_caller_key(ctx, obj);
+        let caller_label = derive_owner_prompt_caller_label(attribution);
         let summary = format!(
             "Allow HTTPS-only (secret hidden) {} using '{}' to {}",
             method, resolved.title, target_origin
@@ -1746,6 +3253,9 @@ impl ScopedBroker {
                 request_id,
                 wait_timeout_sec,
                 summary,
+                target_user,
+                &caller_key,
+                &caller_label,
             )
             .await?
         {
@@ -1927,6 +3437,7 @@ impl ScopedBroker {
                 "request_id",
                 "wait_timeout_sec",
                 "session_token",
+                "target_user",
                 "context",
                 "token",
             ],
@@ -1952,6 +3463,7 @@ impl ScopedBroker {
             .map(|v| v.clamp(0, MAX_WAIT_TIMEOUT_SECS as i64) as u64)
             .unwrap_or(DEFAULT_WAIT_TIMEOUT_SECS);
         let session_token = opt_string_field(obj, "session_token")?;
+        let target_user = opt_string_field(obj, "target_user")?;
 
         let secrets_arr = obj
             .get("secrets")
@@ -2073,6 +3585,7 @@ impl ScopedBroker {
                     let resolved = self
                         .resolve_uri_in_workspace(raw_uri)
                         .map_err(ResolveUriError::into_protocol)?;
+                    self.check_totp_allowed_for_field(&resolved.field)?;
                     let raw_origins: Vec<String> = if !item_origins.is_empty() {
                         item_origins
                     } else if !global_origins.is_empty() {
@@ -2179,6 +3692,8 @@ impl ScopedBroker {
                 origins_preview,
                 exe_name.as_deref().unwrap_or(&command[0])
             );
+            let caller_key = derive_owner_prompt_caller_key(ctx, obj);
+            let caller_label = derive_owner_prompt_caller_label(attribution);
             let auto = match self
                 .authorize_next_actions(
                     RuleTier::Tier1Proxy,
@@ -2187,6 +3702,9 @@ impl ScopedBroker {
                     request_id,
                     wait_timeout_sec,
                     summary,
+                    target_user,
+                    &caller_key,
+                    &caller_label,
                 )
                 .await?
             {
@@ -2463,6 +3981,7 @@ impl ScopedBroker {
                 "request_id",
                 "wait_timeout_sec",
                 "session_token",
+                "target_user",
                 "context",
                 "token",
             ],
@@ -2483,6 +4002,7 @@ impl ScopedBroker {
             .map(|v| v.clamp(0, MAX_WAIT_TIMEOUT_SECS as i64) as u64)
             .unwrap_or(DEFAULT_WAIT_TIMEOUT_SECS);
         let session_token = opt_string_field(obj, "session_token")?;
+        let target_user = opt_string_field(obj, "target_user")?;
 
         let env_specs = parse_var_uri_list(obj.get("env"), "env")?;
         let file_specs = parse_file_uri_list(obj.get("files"))?;
@@ -2526,6 +4046,7 @@ impl ScopedBroker {
             let r = self
                 .resolve_uri_in_workspace(&uri)
                 .map_err(ResolveUriError::into_protocol)?;
+            self.check_totp_allowed_for_field(&r.field)?;
             if r.policy_hints.has_malformed_origins() {
                 return Err(proto_err(
                     ErrorCode::Declined,
@@ -2545,6 +4066,7 @@ impl ScopedBroker {
             let r = self
                 .resolve_uri_in_workspace(&uri)
                 .map_err(ResolveUriError::into_protocol)?;
+            self.check_totp_allowed_for_field(&r.field)?;
             if r.policy_hints.has_malformed_origins() {
                 return Err(proto_err(
                     ErrorCode::Declined,
@@ -2563,6 +4085,7 @@ impl ScopedBroker {
                 let r = self
                     .resolve_uri_in_workspace(u)
                     .map_err(ResolveUriError::into_protocol)?;
+                self.check_totp_allowed_for_field(&r.field)?;
                 if r.policy_hints.has_malformed_origins() {
                     return Err(proto_err(
                         ErrorCode::Declined,
@@ -2641,6 +4164,8 @@ impl ScopedBroker {
             .into());
         }
 
+        let caller_key = derive_owner_prompt_caller_key(ctx, obj);
+        let caller_label = derive_owner_prompt_caller_label(attribution);
         let titles_joined = distinct_titles.into_iter().collect::<Vec<_>>().join(", ");
         let summary = format!(
             "Allow Command Runner (process receives secret, output redacted) use of '{}' via '{}'",
@@ -2655,6 +4180,9 @@ impl ScopedBroker {
                 request_id,
                 wait_timeout_sec,
                 summary,
+                target_user,
+                &caller_key,
+                &caller_label,
             )
             .await?
         {
@@ -2927,6 +4455,7 @@ impl ScopedBroker {
                 "request_id",
                 "wait_timeout_sec",
                 "session_token",
+                "target_user",
                 "context",
                 "token",
             ],
@@ -2945,6 +4474,7 @@ impl ScopedBroker {
             .map(|v| v.clamp(0, MAX_WAIT_TIMEOUT_SECS as i64) as u64)
             .unwrap_or(DEFAULT_WAIT_TIMEOUT_SECS);
         let session_token = opt_string_field(obj, "session_token")?;
+        let target_user = opt_string_field(obj, "target_user")?;
 
         let consumer_scope = self.registered_consumer_scope(consumer_id).ok_or_else(|| {
             proto_err(
@@ -3076,6 +4606,7 @@ impl ScopedBroker {
         let resolved = self
             .resolve_uri_in_workspace(raw_uri)
             .map_err(ResolveUriError::into_protocol)?;
+        self.check_totp_allowed_for_field(&resolved.field)?;
         let normalized_origin = validate_policy_origin(raw_origin).map_err(|e| {
             proto_err(
                 ErrorCode::InvalidRequest,
@@ -3116,6 +4647,8 @@ impl ScopedBroker {
             }
         }
 
+        let caller_key = derive_owner_prompt_caller_key(ctx, obj);
+        let caller_label = derive_owner_prompt_caller_label(attribution);
         let summary = format!(
             "Allow Opaque SecretRef (consumer '{}') for '{}' to {}",
             consumer_id, resolved.title, normalized_origin
@@ -3139,6 +4672,9 @@ impl ScopedBroker {
                 request_id,
                 wait_timeout_sec,
                 summary,
+                target_user,
+                &caller_key,
+                &caller_label,
             )
             .await?
         {
@@ -3329,6 +4865,7 @@ impl ScopedBroker {
             .map(|v| v.clamp(0, MAX_WAIT_TIMEOUT_SECS as i64) as u64)
             .unwrap_or(DEFAULT_WAIT_TIMEOUT_SECS);
         let session_token = opt_string_field(obj, "session_token")?;
+        let target_user = opt_string_field(obj, "target_user")?;
 
         enum NextSshOp {
             Exec {
@@ -3374,6 +4911,7 @@ impl ScopedBroker {
                         "request_id",
                         "wait_timeout_sec",
                         "session_token",
+                        "target_user",
                         "context",
                         "token",
                     ],
@@ -3527,6 +5065,7 @@ impl ScopedBroker {
                         "request_id",
                         "wait_timeout_sec",
                         "session_token",
+                        "target_user",
                         "context",
                         "token",
                     ],
@@ -3599,6 +5138,7 @@ impl ScopedBroker {
                         "request_id",
                         "wait_timeout_sec",
                         "session_token",
+                        "target_user",
                         "context",
                         "token",
                     ],
@@ -3747,6 +5287,7 @@ impl ScopedBroker {
                 let r = self
                     .resolve_uri_in_workspace(&u.to_uri_string())
                     .map_err(ResolveUriError::into_protocol)?;
+                self.check_totp_allowed_for_field(&r.field)?;
                 if !r.policy_hints.allows_origin(&origin_url) {
                     return Err(proto_err(
                         ErrorCode::Declined,
@@ -3774,6 +5315,7 @@ impl ScopedBroker {
                 let r = self
                     .resolve_uri_in_workspace(&u.to_uri_string())
                     .map_err(ResolveUriError::into_protocol)?;
+                self.check_totp_allowed_for_field(&r.field)?;
                 if !r.policy_hints.allows_origin(&origin_url) {
                     return Err(proto_err(
                         ErrorCode::Declined,
@@ -3822,6 +5364,8 @@ impl ScopedBroker {
                     remote_path, label_title, origin_url
                 ),
             };
+            let caller_key = derive_owner_prompt_caller_key(ctx, obj);
+            let caller_label = derive_owner_prompt_caller_label(attribution);
             let auto = match self
                 .authorize_next_actions(
                     RuleTier::Tier1Ssh,
@@ -3830,6 +5374,9 @@ impl ScopedBroker {
                     request_id,
                     wait_timeout_sec,
                     summary,
+                    target_user,
+                    &caller_key,
+                    &caller_label,
                 )
                 .await?
             {
@@ -4393,6 +5940,7 @@ impl ScopedBroker {
                 "request",
                 "request_id",
                 "wait_timeout_sec",
+                "target_user",
                 "context",
                 "token",
             ],
@@ -4419,6 +5967,7 @@ impl ScopedBroker {
         let wait_timeout_sec = opt_i64_field(obj, "wait_timeout_sec")?
             .map(|v| v.clamp(0, MAX_WAIT_TIMEOUT_SECS as i64) as u64)
             .unwrap_or(DEFAULT_WAIT_TIMEOUT_SECS);
+        let target_user = opt_string_field(obj, "target_user")?;
 
         let validate_edit_target = || -> BrokerResult<(String, String)> {
             let state = self.lock_state();
@@ -4545,6 +6094,8 @@ impl ScopedBroker {
             vault_name
         );
 
+        let caller_key = derive_owner_prompt_caller_key(ctx, obj);
+        let caller_label = derive_owner_prompt_caller_label(attribution);
         // Tier 4 edits queue for explicit one-time owner approval via NextApprovalQueue on Guarded
         // vaults, or auto-approve on Autonomous Sandbox vaults (preserving Policy Integrity,
         // agent:deny, RecycleGroup subtree protection, and rejecting PasswordSource::Owner).
@@ -4567,6 +6118,9 @@ impl ScopedBroker {
                 request_id,
                 wait_timeout_sec,
                 summary,
+                target_user,
+                &caller_key,
+                &caller_label,
             )
             .await?
         {
@@ -4933,6 +6487,103 @@ impl ScopedBroker {
             };
         }
 
+        if let Some(lookup) = self
+            .remote_pending()
+            .status_for_caller(request_id, &caller_key)
+        {
+            return match lookup {
+                RemotePendingStatusLookup::CallerMismatch => Err(proto_err(
+                    ErrorCode::Declined,
+                    "request_id belongs to a different caller.",
+                )
+                .into()),
+                RemotePendingStatusLookup::Pending {
+                    remaining_sec,
+                    routed_to,
+                    tier,
+                    summary,
+                } => {
+                    let mut out = json!({
+                        "request_id": request_id.hyphenated().to_string(),
+                        "status": "pending",
+                        "routed_to": routed_to,
+                        "expires_in_secs": remaining_sec,
+                    });
+                    if let Some(map) = out.as_object_mut() {
+                        if let Some(t) = tier {
+                            map.insert("tier".to_owned(), json!(t));
+                        }
+                        if let Some(s) = summary {
+                            map.insert("summary".to_owned(), Value::String(s));
+                        }
+                    }
+                    Ok(out)
+                }
+                RemotePendingStatusLookup::Denied { reason, routed_to } => Ok(json!({
+                    "request_id": request_id.hyphenated().to_string(),
+                    "status": "denied",
+                    "reason": reason,
+                    "routed_to": routed_to,
+                    "expires_in_secs": 0,
+                })),
+                RemotePendingStatusLookup::Expired => Ok(json!({
+                    "request_id": request_id.hyphenated().to_string(),
+                    "status": "expired",
+                    "expires_in_secs": 0,
+                })),
+                RemotePendingStatusLookup::AlreadyDelivered => Ok(json!({
+                    "request_id": request_id.hyphenated().to_string(),
+                    "status": "consumed",
+                    "expires_in_secs": 0,
+                })),
+                RemotePendingStatusLookup::Failed { code, detail } => {
+                    Err(proto_err(code, detail).into())
+                }
+                RemotePendingStatusLookup::ApprovedVault {
+                    uri,
+                    field_uris,
+                    group_path,
+                    title,
+                    routed_to,
+                } => Ok(json!({
+                    "request_id": request_id.hyphenated().to_string(),
+                    "status": "approved",
+                    "uri": uri,
+                    "field_uris": field_uris,
+                    "group_path": group_path,
+                    "title": title,
+                    "routed_to": routed_to,
+                    "expires_in_secs": 0,
+                })),
+                RemotePendingStatusLookup::ApprovedEphemeral {
+                    ephemeral_ref,
+                    expires_in_sec,
+                    allowed_origins,
+                    routed_to,
+                } => Ok(json!({
+                    "request_id": request_id.hyphenated().to_string(),
+                    "status": "approved",
+                    "ephemeral_ref": ephemeral_ref,
+                    "expires_in_sec": expires_in_sec,
+                    "expires_in_secs": expires_in_sec,
+                    "allowed_origins": allowed_origins,
+                    "routed_to": routed_to,
+                })),
+                RemotePendingStatusLookup::ApprovedJit {
+                    tier,
+                    summary,
+                    routed_to,
+                } => Ok(json!({
+                    "request_id": request_id.hyphenated().to_string(),
+                    "status": "approved",
+                    "tier": tier,
+                    "summary": summary,
+                    "routed_to": routed_to,
+                    "expires_in_secs": 0,
+                })),
+            };
+        }
+
         Ok(json!({
             "request_id": request_id.hyphenated().to_string(),
             "status": "not_found",
@@ -4960,18 +6611,13 @@ impl ScopedBroker {
                 "vault",
                 "wait_timeout_sec",
                 "request_id",
+                "target_user",
                 "context",
                 "token",
             ],
         )?;
         self.check_not_paused()?;
-        if self.is_headless_mode() && !self.is_owner_plane_enabled() {
-            return Err(proto_err(
-                ErrorCode::Unavailable,
-                "Owner credential prompts require Desktop UI or an active Headless Owner Plane.",
-            )
-            .into());
-        }
+        self.check_allow_owner_prompts()?;
 
         let raw_title = req_nonempty_str(obj, "title")?;
         let title = sanitize_agent_display_text(raw_title, 120);
@@ -5140,10 +6786,11 @@ impl ScopedBroker {
             .map(|v| v.clamp(0, OWNER_PROMPT_MAX_WAIT_SECS as i64) as u64)
             .unwrap_or(OWNER_PROMPT_DEFAULT_WAIT_SECS);
         let request_id = opt_uuid_field(obj, "request_id")?;
+        let target_user = opt_string_field(obj, "target_user")?;
         let caller_key = derive_owner_prompt_caller_key(ctx, obj);
         let caller_label = derive_owner_prompt_caller_label(attribution);
 
-        let spec = OwnerPromptSpec::VaultCredential(VaultCredentialPromptSpec {
+        let vc_spec = VaultCredentialPromptSpec {
             group_path,
             group_path_display,
             title,
@@ -5152,10 +6799,136 @@ impl ScopedBroker {
             allowed_origins,
             fields,
             preferred_vault_id,
-        });
+        };
+        let spec = OwnerPromptSpec::VaultCredential(vc_spec.clone());
         let scope_fingerprint = compute_prompt_fingerprint(&spec);
 
-        match self
+        // Attempt remote user routing BEFORE `is_headless_mode() && !is_owner_plane_enabled()`.
+        let has_remote_or_existing = request_id.is_some()
+            || target_user.is_some()
+            || self.remote_users().default_target_user().is_some();
+
+        let fallback_notice = if has_remote_or_existing {
+            // Check existing remote pending first before checking writable vault (so retries work
+            // cleanly and unknown explicit target_user still fails fast with InvalidRequest).
+            let pre_target_check =
+                if target_user.is_some() || self.remote_users().default_target_user().is_some() {
+                    let _ = self.resolve_effective_remote_target(target_user)?;
+                    Some(self.resolve_agent_writable_vault_for_remote(preferred_vault_id)?)
+                } else {
+                    None
+                };
+            let target_vault_id = pre_target_check.unwrap_or_else(Uuid::nil);
+            let wire_spec = RemotePromptKindSpec::VaultCredential {
+                title: vc_spec.title.clone(),
+                reason: vc_spec.reason.clone(),
+                group_path: vc_spec.group_path_display.clone(),
+                url: vc_spec.url.clone(),
+                allowed_origins: vc_spec.allowed_origins.clone(),
+                fields: vc_spec.fields.clone(),
+            };
+            match self
+                .dispatch_or_attach_remote(
+                    target_user,
+                    request_id,
+                    &caller_key,
+                    &caller_label,
+                    scope_fingerprint,
+                    RemotePendingKind::VaultCredential {
+                        vault_id: target_vault_id,
+                        spec: vc_spec.clone(),
+                    },
+                    wire_spec,
+                    Duration::from_secs(wait_timeout_sec),
+                )
+                .await?
+            {
+                RemoteDispatchOutcome::Remote(res) => match res {
+                    RemotePendingWaitResult::Approved {
+                        outcome:
+                            RemotePendingOutcome::VaultCredential {
+                                uri,
+                                field_uris,
+                                group_path,
+                                title,
+                            },
+                        routed_to,
+                    } => {
+                        return Ok(json!({
+                            "status": "approved",
+                            "uri": uri,
+                            "field_uris": field_uris,
+                            "group_path": group_path,
+                            "title": title,
+                            "routed_to": routed_to,
+                        }));
+                    }
+                    RemotePendingWaitResult::Approved { .. } => {
+                        return Err(proto_err(
+                            ErrorCode::InvalidResponse,
+                            "Unexpected remote prompt outcome kind.",
+                        )
+                        .into());
+                    }
+                    RemotePendingWaitResult::Pending {
+                        request_id,
+                        routed_to,
+                        ..
+                    } => {
+                        return Ok(json!({
+                            "status": "pending_approval",
+                            "request_id": request_id.hyphenated().to_string(),
+                            "routed_to": routed_to,
+                        }));
+                    }
+                    RemotePendingWaitResult::Denied { reason } => {
+                        return Err(proto_err(ErrorCode::Declined, reason).into());
+                    }
+                    RemotePendingWaitResult::Expired => {
+                        return Err(proto_err(
+                            ErrorCode::Expired,
+                            "The remote credential prompt expired.",
+                        )
+                        .into());
+                    }
+                    RemotePendingWaitResult::AlreadyDelivered => {
+                        return Err(proto_err(
+                            ErrorCode::Expired,
+                            "The credential prompt result was already delivered.",
+                        )
+                        .into());
+                    }
+                    RemotePendingWaitResult::ScopeMismatch => {
+                        return Err(proto_err(
+                            ErrorCode::InvalidRequest,
+                            "request_id does not match the caller or credential prompt scope.",
+                        )
+                        .into());
+                    }
+                    RemotePendingWaitResult::Failed(code, msg) => {
+                        return Err(proto_err(code, msg).into());
+                    }
+                },
+                RemoteDispatchOutcome::UseLocal { fallback_notice } => fallback_notice,
+            }
+        } else {
+            None
+        };
+
+        if self.is_headless_mode() && !self.is_owner_plane_enabled() {
+            let detail = match fallback_notice {
+                Some(notice) => format!(
+                    "{notice} Owner credential prompts require Desktop UI or an active Headless Owner Plane."
+                ),
+                None => {
+                    "Owner credential prompts require Desktop UI or an active Headless Owner Plane."
+                        .to_owned()
+                }
+            };
+            return Err(proto_err(ErrorCode::Unavailable, detail).into());
+        }
+
+        let mut response = match self
             .owner_prompts()
             .submit_or_wait(
                 request_id,
@@ -5173,45 +6946,60 @@ impl ScopedBroker {
                 field_uris,
                 group_path,
                 title,
-            }) => Ok(json!({
+            }) => json!({
                 "status": "approved",
                 "uri": uri,
                 "field_uris": field_uris,
                 "group_path": group_path,
                 "title": title,
-            })),
-            OwnerPromptWaitResult::Approved(_) => Err(proto_err(
-                ErrorCode::InvalidResponse,
-                "Unexpected prompt outcome kind.",
-            )
-            .into()),
-            OwnerPromptWaitResult::Pending { request_id, .. } => Ok(json!({
+            }),
+            OwnerPromptWaitResult::Approved(_) => {
+                return Err(proto_err(
+                    ErrorCode::InvalidResponse,
+                    "Unexpected prompt outcome kind.",
+                )
+                .into());
+            }
+            OwnerPromptWaitResult::Pending { request_id, .. } => json!({
                 "status": "pending_approval",
                 "request_id": request_id.hyphenated().to_string(),
-            })),
-            OwnerPromptWaitResult::Denied(reason) => Ok(json!({
+            }),
+            OwnerPromptWaitResult::Denied(reason) => json!({
                 "status": "denied",
                 "reason": reason,
-            })),
+            }),
             OwnerPromptWaitResult::Expired => {
-                Err(proto_err(ErrorCode::Expired, "The credential prompt expired.").into())
+                return Err(proto_err(ErrorCode::Expired, "The credential prompt expired.").into());
             }
-            OwnerPromptWaitResult::AlreadyDelivered => Err(proto_err(
-                ErrorCode::Expired,
-                "The credential prompt result was already delivered.",
-            )
-            .into()),
-            OwnerPromptWaitResult::ScopeMismatch => Err(proto_err(
-                ErrorCode::InvalidRequest,
-                "request_id does not match the caller or credential prompt scope.",
-            )
-            .into()),
-            OwnerPromptWaitResult::QueueFull => Err(proto_err(
-                ErrorCode::Busy,
-                "Too many pending owner prompts; try again shortly.",
-            )
-            .into()),
+            OwnerPromptWaitResult::AlreadyDelivered => {
+                return Err(proto_err(
+                    ErrorCode::Expired,
+                    "The credential prompt result was already delivered.",
+                )
+                .into());
+            }
+            OwnerPromptWaitResult::ScopeMismatch => {
+                return Err(proto_err(
+                    ErrorCode::InvalidRequest,
+                    "request_id does not match the caller or credential prompt scope.",
+                )
+                .into());
+            }
+            OwnerPromptWaitResult::QueueFull => {
+                return Err(proto_err(
+                    ErrorCode::Busy,
+                    "Too many pending owner prompts; try again shortly.",
+                )
+                .into());
+            }
+        };
+
+        if let Some(notice) = fallback_notice {
+            if let Some(map) = response.as_object_mut() {
+                map.insert("fallback_notice".to_owned(), Value::String(notice));
+            }
         }
+        Ok(response)
     }
 
     async fn handle_next_prompt_ephemeral_secret(
@@ -5232,18 +7020,13 @@ impl ScopedBroker {
                 "consumer_id",
                 "wait_timeout_sec",
                 "request_id",
+                "target_user",
                 "context",
                 "token",
             ],
         )?;
         self.check_not_paused()?;
-        if self.is_headless_mode() && !self.is_owner_plane_enabled() {
-            return Err(proto_err(
-                ErrorCode::Unavailable,
-                "Ephemeral secret prompts require Desktop UI or an active Headless Owner Plane.",
-            )
-            .into());
-        }
+        self.check_allow_owner_prompts()?;
 
         let raw_title = req_nonempty_str(obj, "title")?;
         let title = sanitize_agent_display_text(raw_title, 120);
@@ -5311,20 +7094,139 @@ impl ScopedBroker {
             .map(|v| v.clamp(0, OWNER_PROMPT_MAX_WAIT_SECS as i64) as u64)
             .unwrap_or(OWNER_PROMPT_DEFAULT_WAIT_SECS);
         let request_id = opt_uuid_field(obj, "request_id")?;
+        let target_user = opt_string_field(obj, "target_user")?;
         let caller_key = derive_owner_prompt_caller_key(ctx, obj);
         let caller_label = derive_owner_prompt_caller_label(attribution);
 
-        let spec = OwnerPromptSpec::EphemeralSecret(EphemeralSecretPromptSpec {
+        let eph_spec = EphemeralSecretPromptSpec {
             title,
             reason,
             kind,
             allowed_origins,
             consumer_id,
             ttl_sec: EPHEMERAL_SECRET_TTL_SECS,
-        });
+        };
+        let spec = OwnerPromptSpec::EphemeralSecret(eph_spec.clone());
         let scope_fingerprint = compute_prompt_fingerprint(&spec);
 
-        match self
+        // Attempt remote user routing BEFORE `is_headless_mode() && !is_owner_plane_enabled()`.
+        let wire_spec = RemotePromptKindSpec::EphemeralSecret {
+            title: eph_spec.title.clone(),
+            reason: eph_spec.reason.clone(),
+            secret_kind: eph_spec.kind.to_string(),
+            allowed_origins: eph_spec.allowed_origins.clone(),
+            consumer_id: eph_spec.consumer_id.clone(),
+        };
+        let fallback_notice = match self
+            .dispatch_or_attach_remote(
+                target_user,
+                request_id,
+                &caller_key,
+                &caller_label,
+                scope_fingerprint,
+                RemotePendingKind::EphemeralSecret { spec: eph_spec },
+                wire_spec,
+                Duration::from_secs(wait_timeout_sec),
+            )
+            .await?
+        {
+            RemoteDispatchOutcome::Remote(res) => match res {
+                RemotePendingWaitResult::Approved {
+                    outcome:
+                        RemotePendingOutcome::EphemeralSecret {
+                            ephemeral_ref,
+                            expires_at,
+                            allowed_origins,
+                        },
+                    routed_to,
+                } => {
+                    let now = Instant::now();
+                    let Some(remaining) = expires_at.checked_duration_since(now) else {
+                        return Err(proto_err(
+                            ErrorCode::Expired,
+                            "The ephemeral secret expired before delivery.",
+                        )
+                        .into());
+                    };
+                    if remaining.is_zero() {
+                        return Err(proto_err(
+                            ErrorCode::Expired,
+                            "The ephemeral secret expired before delivery.",
+                        )
+                        .into());
+                    }
+                    let expires_in_sec = remaining.as_secs().max(1);
+                    return Ok(json!({
+                        "status": "approved",
+                        "ephemeral_ref": ephemeral_ref,
+                        "expires_in_sec": expires_in_sec,
+                        "allowed_origins": allowed_origins,
+                        "routed_to": routed_to,
+                    }));
+                }
+                RemotePendingWaitResult::Approved { .. } => {
+                    return Err(proto_err(
+                        ErrorCode::InvalidResponse,
+                        "Unexpected remote prompt outcome kind.",
+                    )
+                    .into());
+                }
+                RemotePendingWaitResult::Pending {
+                    request_id,
+                    routed_to,
+                    ..
+                } => {
+                    return Ok(json!({
+                        "status": "pending_approval",
+                        "request_id": request_id.hyphenated().to_string(),
+                        "routed_to": routed_to,
+                    }));
+                }
+                RemotePendingWaitResult::Denied { reason } => {
+                    return Err(proto_err(ErrorCode::Declined, reason).into());
+                }
+                RemotePendingWaitResult::Expired => {
+                    return Err(proto_err(
+                        ErrorCode::Expired,
+                        "The remote ephemeral secret prompt expired.",
+                    )
+                    .into());
+                }
+                RemotePendingWaitResult::AlreadyDelivered => {
+                    return Err(proto_err(
+                        ErrorCode::Expired,
+                        "The ephemeral secret reference was already delivered.",
+                    )
+                    .into());
+                }
+                RemotePendingWaitResult::ScopeMismatch => {
+                    return Err(proto_err(
+                        ErrorCode::InvalidRequest,
+                        "request_id does not match the caller or ephemeral prompt scope.",
+                    )
+                    .into());
+                }
+                RemotePendingWaitResult::Failed(code, msg) => {
+                    return Err(proto_err(code, msg).into());
+                }
+            },
+            RemoteDispatchOutcome::UseLocal { fallback_notice } => fallback_notice,
+        };
+
+        if self.is_headless_mode() && !self.is_owner_plane_enabled() {
+            let detail = match fallback_notice {
+                Some(notice) => format!(
+                    "{notice} Ephemeral secret prompts require Desktop UI or an active Headless Owner Plane."
+                ),
+                None => {
+                    "Ephemeral secret prompts require Desktop UI or an active Headless Owner Plane."
+                        .to_owned()
+                }
+            };
+            return Err(proto_err(ErrorCode::Unavailable, detail).into());
+        }
+
+        let mut response = match self
             .owner_prompts()
             .submit_or_wait(
                 request_id,
@@ -5358,45 +7260,62 @@ impl ScopedBroker {
                     .into());
                 }
                 let expires_in_sec = remaining.as_secs().max(1);
-                Ok(json!({
+                json!({
                     "status": "approved",
                     "ephemeral_ref": ephemeral_ref,
                     "expires_in_sec": expires_in_sec,
                     "allowed_origins": allowed_origins,
-                }))
+                })
             }
-            OwnerPromptWaitResult::Approved(_) => Err(proto_err(
-                ErrorCode::InvalidResponse,
-                "Unexpected prompt outcome kind.",
-            )
-            .into()),
-            OwnerPromptWaitResult::Pending { request_id, .. } => Ok(json!({
+            OwnerPromptWaitResult::Approved(_) => {
+                return Err(proto_err(
+                    ErrorCode::InvalidResponse,
+                    "Unexpected prompt outcome kind.",
+                )
+                .into());
+            }
+            OwnerPromptWaitResult::Pending { request_id, .. } => json!({
                 "status": "pending_approval",
                 "request_id": request_id.hyphenated().to_string(),
-            })),
-            OwnerPromptWaitResult::Denied(reason) => Ok(json!({
+            }),
+            OwnerPromptWaitResult::Denied(reason) => json!({
                 "status": "denied",
                 "reason": reason,
-            })),
+            }),
             OwnerPromptWaitResult::Expired => {
-                Err(proto_err(ErrorCode::Expired, "The ephemeral secret prompt expired.").into())
+                return Err(
+                    proto_err(ErrorCode::Expired, "The ephemeral secret prompt expired.").into(),
+                );
             }
-            OwnerPromptWaitResult::AlreadyDelivered => Err(proto_err(
-                ErrorCode::Expired,
-                "The ephemeral secret reference was already delivered.",
-            )
-            .into()),
-            OwnerPromptWaitResult::ScopeMismatch => Err(proto_err(
-                ErrorCode::InvalidRequest,
-                "request_id does not match the caller or ephemeral prompt scope.",
-            )
-            .into()),
-            OwnerPromptWaitResult::QueueFull => Err(proto_err(
-                ErrorCode::Busy,
-                "Too many pending owner prompts; try again shortly.",
-            )
-            .into()),
+            OwnerPromptWaitResult::AlreadyDelivered => {
+                return Err(proto_err(
+                    ErrorCode::Expired,
+                    "The ephemeral secret reference was already delivered.",
+                )
+                .into());
+            }
+            OwnerPromptWaitResult::ScopeMismatch => {
+                return Err(proto_err(
+                    ErrorCode::InvalidRequest,
+                    "request_id does not match the caller or ephemeral prompt scope.",
+                )
+                .into());
+            }
+            OwnerPromptWaitResult::QueueFull => {
+                return Err(proto_err(
+                    ErrorCode::Busy,
+                    "Too many pending owner prompts; try again shortly.",
+                )
+                .into());
+            }
+        };
+
+        if let Some(notice) = fallback_notice {
+            if let Some(map) = response.as_object_mut() {
+                map.insert("fallback_notice".to_owned(), Value::String(notice));
+            }
         }
+        Ok(response)
     }
 
     async fn handle_next_rules_list(&self, obj: &Map<String, Value>) -> BrokerResult<Value> {
@@ -5485,6 +7404,11 @@ impl ScopedBroker {
                 "total_vault_count": total_vault_count,
                 "startup_retrying_count": startup_retrying_count,
                 "vaults": [],
+                "remote_users": {
+                    "aliases": [],
+                    "default_target_user": null,
+                },
+                "remote_receiver": null,
             }));
         }
 
@@ -5518,6 +7442,12 @@ impl ScopedBroker {
             })
             .collect();
 
+        drop(state);
+        let remote_store = self.remote_users();
+        let remote_aliases = remote_store.list_non_secret_aliases();
+        let default_target_user = remote_store.default_target_user();
+        let remote_receiver = self.remote_receiver_summary();
+
         Ok(json!({
             "agent_paused": false,
             "headless_mode": self.is_headless_mode(),
@@ -5525,6 +7455,11 @@ impl ScopedBroker {
             "total_vault_count": total_vault_count,
             "startup_retrying_count": startup_retrying_count,
             "vaults": vaults,
+            "remote_users": {
+                "aliases": remote_aliases,
+                "default_target_user": default_target_user,
+            },
+            "remote_receiver": remote_receiver,
         }))
     }
 
@@ -6845,4 +8780,391 @@ fn compute_prompt_fingerprint(spec: &OwnerPromptSpec) -> [u8; 32] {
     hasher.update(b"keeper-owner-prompt-v1\0");
     hasher.update(&serialized);
     hasher.finalize().into()
+}
+
+enum RemoteDispatchOutcome {
+    Remote(RemotePendingWaitResult),
+    UseLocal { fallback_notice: Option<String> },
+}
+
+fn map_remote_user_store_error(alias: &str, err: RemoteUserError) -> BrokerError {
+    match err {
+        RemoteUserError::Config(e) => proto_err(
+            ErrorCode::InvalidRequest,
+            format!("Invalid remote user '{alias}': {e}"),
+        )
+        .into(),
+        RemoteUserError::NotFound(_) => proto_err(
+            ErrorCode::InvalidRequest,
+            format!("Remote user '{alias}' is not paired."),
+        )
+        .into(),
+        RemoteUserError::IntegrityMismatch(_) => proto_err(
+            ErrorCode::InvalidRequest,
+            format!("Remote user '{alias}' failed metadata integrity verification."),
+        )
+        .into(),
+        RemoteUserError::Keyring(msg) | RemoteUserError::Storage(msg) => {
+            proto_err(ErrorCode::Unavailable, msg).into()
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_remote_poll_task(
+    weak_broker: std::sync::Weak<crate::scoped::ScopedBrokerInner>,
+    local_request_id: Uuid,
+    alias: String,
+    client_cfg: RemoteClientConfig,
+    remote_prompt_id: Uuid,
+    retrieval_nonce: Zeroizing<String>,
+    deadline: Instant,
+    caller_key: String,
+    caller_label: String,
+    kind: RemotePendingKind,
+    mut cancel_rx: watch::Receiver<bool>,
+) {
+    loop {
+        if *cancel_rx.borrow() {
+            let _ = timeout(
+                Duration::from_secs(3),
+                cancel_remote_prompt(&client_cfg, remote_prompt_id, retrieval_nonce.as_str()),
+            )
+            .await;
+            return;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            if let Some(broker) = ScopedBroker::upgrade_weak(&weak_broker) {
+                broker
+                    .remote_pending()
+                    .finish_entry(local_request_id, RemotePendingState::Expired);
+            }
+            let _ = timeout(
+                Duration::from_secs(3),
+                cancel_remote_prompt(&client_cfg, remote_prompt_id, retrieval_nonce.as_str()),
+            )
+            .await;
+            return;
+        }
+
+        let remaining = deadline.saturating_duration_since(now);
+        let wait_secs = remaining.as_secs().min(REMOTE_LONG_POLL_MAX_SECS);
+
+        let poll_res = tokio::select! {
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    let _ = timeout(
+                        Duration::from_secs(3),
+                        cancel_remote_prompt(&client_cfg, remote_prompt_id, retrieval_nonce.as_str()),
+                    ).await;
+                    return;
+                }
+                continue;
+            }
+            res = poll_remote_prompt(&client_cfg, remote_prompt_id, retrieval_nonce.as_str(), wait_secs) => res,
+        };
+
+        let Some(broker) = ScopedBroker::upgrade_weak(&weak_broker) else {
+            return;
+        };
+
+        match poll_res {
+            Ok(RemotePromptPollResponse::Pending) => {
+                if wait_secs == 0 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                continue;
+            }
+            Ok(RemotePromptPollResponse::Denied { reason }) => {
+                let clean = reason
+                    .as_deref()
+                    .map(|r| sanitize_agent_display_text(r, 240))
+                    .filter(|r| !r.is_empty())
+                    .unwrap_or_else(|| format!("Declined by remote owner '{alias}'"));
+                broker
+                    .remote_pending()
+                    .finish_entry(local_request_id, RemotePendingState::Denied(clean));
+                return;
+            }
+            Ok(RemotePromptPollResponse::Expired) => {
+                broker
+                    .remote_pending()
+                    .finish_entry(local_request_id, RemotePendingState::Expired);
+                return;
+            }
+            Ok(RemotePromptPollResponse::Approved { result }) => {
+                let final_state = process_remote_approved_payload(
+                    &broker,
+                    &alias,
+                    &caller_key,
+                    &caller_label,
+                    &kind,
+                    result,
+                )
+                .await;
+                broker
+                    .remote_pending()
+                    .finish_entry(local_request_id, final_state);
+                return;
+            }
+            Err(RemoteClientError::Gone | RemoteClientError::NotFound) => {
+                broker
+                    .remote_pending()
+                    .finish_entry(local_request_id, RemotePendingState::Expired);
+                return;
+            }
+            Err(
+                err @ (RemoteClientError::Unauthorized
+                | RemoteClientError::Forbidden
+                | RemoteClientError::PinMismatch
+                | RemoteClientError::TlsError(_)
+                | RemoteClientError::DisallowedIp(_)
+                | RemoteClientError::MalformedResponse(_)
+                | RemoteClientError::ResponseTooLarge
+                | RemoteClientError::ProtocolMismatch(_)),
+            ) => {
+                let detail = format!("Remote user '{alias}' poll failed closed: {err}");
+                let code = match err {
+                    RemoteClientError::Unauthorized | RemoteClientError::Forbidden => {
+                        ErrorCode::Declined
+                    }
+                    _ => ErrorCode::Unavailable,
+                };
+                broker
+                    .remote_pending()
+                    .finish_entry(local_request_id, RemotePendingState::Failed(code, detail));
+                return;
+            }
+            Err(_) => {
+                // Transient transport error after 201 Created: NEVER fall back locally; retry
+                // briefly until deadline expires.
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+    }
+}
+
+async fn process_remote_approved_payload(
+    broker: &ScopedBroker,
+    alias: &str,
+    caller_key: &str,
+    caller_label: &str,
+    kind: &RemotePendingKind,
+    payload: RemotePromptApprovedPayload,
+) -> RemotePendingState {
+    // Re-check `!paused` immediately before committing anything locally (zero fallback!).
+    {
+        let state = broker.lock_state();
+        if state.workspace.paused {
+            drop(payload);
+            return RemotePendingState::Failed(
+                ErrorCode::Paused,
+                "Agent access was paused while waiting for remote approval.".to_owned(),
+            );
+        }
+    }
+
+    match (kind, payload) {
+        (
+            RemotePendingKind::VaultCredential { vault_id, spec },
+            RemotePromptApprovedPayload::VaultCredential { values },
+        ) => {
+            // Accept ONLY requested field keys from Agent VM's OWN stored spec, ignoring extra fields!
+            let mut filtered: BTreeMap<String, SecretText> = BTreeMap::new();
+            for (k, v) in values {
+                if spec.fields.iter().any(|allowed| allowed == &k) {
+                    filtered.insert(k, SecretText::new(v.as_str().to_owned()));
+                }
+            }
+
+            let source_label = format!("{caller_label} (via remote:{alias})");
+            match broker
+                .commit_vault_credential_spec(
+                    *vault_id,
+                    spec,
+                    filtered,
+                    &source_label,
+                    "remote_owner_prompt_vault_credential",
+                )
+                .await
+            {
+                Ok(OwnerPromptOutcome::VaultCredential {
+                    uri,
+                    field_uris,
+                    group_path,
+                    title,
+                }) => RemotePendingState::Approved(RemotePendingOutcome::VaultCredential {
+                    uri,
+                    field_uris,
+                    group_path,
+                    title,
+                }),
+                Ok(_) => RemotePendingState::Failed(
+                    ErrorCode::InvalidResponse,
+                    "Unexpected credential commit outcome.".to_owned(),
+                ),
+                Err(OwnerPromptError::Paused(msg)) => {
+                    RemotePendingState::Failed(ErrorCode::Paused, msg)
+                }
+                Err(OwnerPromptError::VaultLocked(msg)) => {
+                    RemotePendingState::Failed(ErrorCode::Unavailable, msg)
+                }
+                Err(OwnerPromptError::InvalidRequest(msg)) => {
+                    RemotePendingState::Failed(ErrorCode::InvalidResponse, msg)
+                }
+                Err(err) => RemotePendingState::Failed(ErrorCode::Unavailable, err.to_string()),
+            }
+        }
+        (
+            RemotePendingKind::EphemeralSecret { spec },
+            RemotePromptApprovedPayload::EphemeralSecret { secret },
+        ) => {
+            let raw_bytes = if spec.kind == EphemeralKind::Otp {
+                let trimmed = secret.as_str().trim();
+                if trimmed.is_empty() {
+                    drop(secret);
+                    return RemotePendingState::Failed(
+                        ErrorCode::InvalidResponse,
+                        "Remote owner supplied an empty one-time code.".to_owned(),
+                    );
+                }
+                Zeroizing::new(trimmed.as_bytes().to_vec())
+            } else {
+                if secret.as_str().is_empty() {
+                    drop(secret);
+                    return RemotePendingState::Failed(
+                        ErrorCode::InvalidResponse,
+                        "Remote owner supplied an empty ephemeral secret.".to_owned(),
+                    );
+                }
+                Zeroizing::new(secret.as_str().as_bytes().to_vec())
+            };
+            drop(secret);
+
+            {
+                let state = broker.lock_state();
+                if state.workspace.paused {
+                    drop(raw_bytes);
+                    return RemotePendingState::Failed(
+                        ErrorCode::Paused,
+                        "Agent access was paused while waiting for remote ephemeral secret."
+                            .to_owned(),
+                    );
+                }
+            }
+
+            let inserted = match broker.ephemeral_store().insert(
+                caller_key,
+                spec.kind,
+                raw_bytes,
+                &spec.allowed_origins,
+                spec.consumer_id.clone(),
+            ) {
+                Ok(ins) => ins,
+                Err(err) => {
+                    return RemotePendingState::Failed(ErrorCode::InvalidResponse, err.to_string());
+                }
+            };
+
+            // Redacted audit row (zero secret values).
+            {
+                let state = broker.lock_state();
+                let origins_joined = inserted.allowed_origins.join(", ");
+                let eph_id_str = inserted.id.hyphenated().to_string();
+                let agent_label = format!("{caller_label} (via remote:{alias})");
+                let attr = Attribution::default();
+                if let Ok(event_id) = state.activity.begin(BeginActivity {
+                    uid: 0,
+                    os_sid: None,
+                    context: &attr,
+                    action: "remote_owner_prompt_ephemeral_secret",
+                    destination: Some(&origins_joined),
+                    entry: Some(&eph_id_str),
+                    vault: Some("ephemeral"),
+                    vault_id: None,
+                    agent: Some(&agent_label),
+                    entry_title: Some(&spec.title),
+                    ..Default::default()
+                }) {
+                    let _ = state.activity.authorize(event_id, "Remote owner prompt");
+                    let detail = format!(
+                        "Remote user '{alias}' supplied single-use ephemeral {} secret (ttl={}s)",
+                        spec.kind, inserted.ttl_secs
+                    );
+                    let _ = state.activity.finish(
+                        event_id,
+                        FinishActivity {
+                            outcome: "Succeeded",
+                            detail: Some(&detail),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+
+            RemotePendingState::Approved(RemotePendingOutcome::EphemeralSecret {
+                ephemeral_ref: inserted.ephemeral_ref,
+                expires_at: inserted.expires_at,
+                allowed_origins: inserted.allowed_origins,
+            })
+        }
+        (
+            RemotePendingKind::JitApproval {
+                tier,
+                targets,
+                session_token,
+                ..
+            },
+            RemotePromptApprovedPayload::JitApproval {
+                decision,
+                session_ttl_secs,
+            },
+        ) => {
+            let clamped_ttl = session_ttl_secs
+                .map(|ttl| ttl.clamp(1, MAX_REMOTE_SESSION_TTL_SECS))
+                .or(if decision == RemoteJitDecision::AllowSession {
+                    Some(DEFAULT_REMOTE_SESSION_TTL_SECS)
+                } else {
+                    None
+                });
+
+            if decision == RemoteJitDecision::AllowSession {
+                if let Some(tok) = session_token.as_deref() {
+                    let ttl_i64 = clamped_ttl.unwrap_or(DEFAULT_REMOTE_SESSION_TTL_SECS) as i64;
+                    let now_unix = now_unix_secs() as i64;
+                    let mut rules = broker.lock_rules();
+                    for target in targets {
+                        if let Err(err) = rules.add_session_grant(
+                            tok,
+                            target.vault_id,
+                            target.entry_id,
+                            &target.entry_title,
+                            *tier,
+                            target.origins.clone(),
+                            target.executable_name.clone(),
+                            target.consumer_id.clone(),
+                            now_unix,
+                            ttl_i64,
+                        ) {
+                            tracing::warn!(
+                                alias = %alias,
+                                error = %err,
+                                "Failed adding remote AllowSession grant to local RuleStore"
+                            );
+                        }
+                    }
+                }
+            }
+
+            RemotePendingState::Approved(RemotePendingOutcome::JitApproval)
+        }
+        (_, mismatched) => {
+            drop(mismatched);
+            RemotePendingState::Failed(
+                ErrorCode::InvalidResponse,
+                format!("Remote user '{alias}' returned mismatched payload kind."),
+            )
+        }
+    }
 }

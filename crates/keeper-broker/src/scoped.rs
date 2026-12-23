@@ -323,12 +323,16 @@ pub struct BrokerState {
     pub activity: ActivityStore,
 }
 
-struct ScopedBrokerInner {
+pub(crate) struct ScopedBrokerInner {
     state: Mutex<BrokerState>,
     rules: Mutex<keeper_policy::RuleStore>,
     next_approvals: Arc<crate::next::NextApprovalQueue>,
     ephemeral_store: Arc<crate::ephemeral::EphemeralSecretStore>,
     owner_prompts: Arc<crate::prompts::OwnerPromptQueue>,
+    remote_users: RwLock<Arc<crate::remote_users::RemoteUserStore>>,
+    remote_return_slots: Arc<crate::prompts::RemoteReturnSlots>,
+    remote_pending: Arc<crate::next::RemotePendingRegistry>,
+    remote_receiver_summary: RwLock<Option<crate::remote_users::RemoteReceiverSummary>>,
     secret_refs: Arc<crate::secret_ref::SecretRefStore>,
     consumers: Arc<crate::secret_ref::ConsumerRegistry>,
     consumer_store: Arc<crate::consumers::ConsumerStore>,
@@ -420,6 +424,9 @@ impl ScopedBroker {
                 crate::consumers::ConsumerStore::empty_at_path(&consumers_path)
             }
         };
+        let remote_users = Arc::new(crate::remote_users::RemoteUserStore::new(
+            &workspace.directory,
+        ));
         Self {
             inner: Arc::new(ScopedBrokerInner {
                 state: Mutex::new(BrokerState {
@@ -431,6 +438,10 @@ impl ScopedBroker {
                 next_approvals: Arc::new(crate::next::NextApprovalQueue::new()),
                 ephemeral_store: Arc::new(crate::ephemeral::EphemeralSecretStore::new()),
                 owner_prompts: Arc::new(crate::prompts::OwnerPromptQueue::new()),
+                remote_users: RwLock::new(remote_users),
+                remote_return_slots: Arc::new(crate::prompts::RemoteReturnSlots::new()),
+                remote_pending: Arc::new(crate::next::RemotePendingRegistry::new()),
+                remote_receiver_summary: RwLock::new(None),
                 secret_refs: Arc::new(crate::secret_ref::SecretRefStore::new()),
                 consumers: Arc::new(crate::secret_ref::ConsumerRegistry::new()),
                 consumer_store: Arc::new(consumer_store),
@@ -473,6 +484,51 @@ impl ScopedBroker {
     /// Returns a reference to the zero-secret-residency [`crate::prompts::OwnerPromptQueue`].
     pub fn owner_prompts(&self) -> &crate::prompts::OwnerPromptQueue {
         &self.inner.owner_prompts
+    }
+
+    /// Returns a handle to the live-reloading [`crate::remote_users::RemoteUserStore`].
+    pub fn remote_users(&self) -> Arc<crate::remote_users::RemoteUserStore> {
+        Arc::clone(&self.inner.remote_users.read())
+    }
+
+    /// Replaces the [`crate::remote_users::RemoteUserStore`] (useful for injecting an isolated
+    /// test keyring backend without modifying the host OS keyring).
+    pub fn set_remote_user_store(&self, store: Arc<crate::remote_users::RemoteUserStore>) {
+        *self.inner.remote_users.write() = store;
+    }
+
+    /// Returns a reference to the Receiver-side [`crate::prompts::RemoteReturnSlots`].
+    pub fn remote_return_slots(&self) -> &crate::prompts::RemoteReturnSlots {
+        &self.inner.remote_return_slots
+    }
+
+    /// Returns a reference to the Sender-side [`crate::next::RemotePendingRegistry`].
+    pub(crate) fn remote_pending(&self) -> &crate::next::RemotePendingRegistry {
+        &self.inner.remote_pending
+    }
+
+    /// Downgrades this broker handle to a weak inner reference for background tasks.
+    pub(crate) fn downgrade_weak(&self) -> Weak<ScopedBrokerInner> {
+        Arc::downgrade(&self.inner)
+    }
+
+    /// Upgrades a weak inner reference back into a [`ScopedBroker`], if still alive.
+    pub(crate) fn upgrade_weak(weak: &Weak<ScopedBrokerInner>) -> Option<Self> {
+        weak.upgrade().map(|inner| Self { inner })
+    }
+
+    /// Updates the non-secret Remote Prompt Receiver summary reported by `next_doctor_status`.
+    pub fn set_remote_receiver_summary(
+        &self,
+        summary: Option<crate::remote_users::RemoteReceiverSummary>,
+    ) {
+        *self.inner.remote_receiver_summary.write() = summary;
+        self.notify_state_changed();
+    }
+
+    /// Returns the currently recorded non-secret Remote Prompt Receiver summary, if set.
+    pub fn remote_receiver_summary(&self) -> Option<crate::remote_users::RemoteReceiverSummary> {
+        self.inner.remote_receiver_summary.read().clone()
     }
 
     /// Configures whether the Headless Server Owner Plane HTTPS listener is actively bound.
@@ -1322,11 +1378,13 @@ impl ScopedBroker {
     }
 
     /// Updates the broker's desktop-locked flag; when transitioning to `locked == true`,
-    /// immediately purges and zeroizes all RAM-only ephemeral secrets and ephemeral `secretRef`s.
+    /// immediately purges and zeroizes all RAM-only ephemeral secrets, ephemeral `secretRef`s,
+    /// pending remote prompts/approvals, and staged [`crate::prompts::RemoteReturnSlots`].
     pub fn set_desktop_locked(&self, locked: bool) {
         self.inner.desktop_locked.store(locked, Ordering::Release);
         if locked {
             self.purge_ephemeral_secrets();
+            self.expire_all_remote_prompts_and_approvals();
         }
         self.notify_state_changed();
     }
@@ -1367,11 +1425,14 @@ impl ScopedBroker {
     }
 
     /// Daemon/desktop shutdown cleanup helper: purges and zeroizes all RAM-only ephemeral
-    /// secrets, clears all live unredeemed `secretRef`s, and expires pending owner prompts.
+    /// secrets, clears all live unredeemed `secretRef`s, expires all pending local & remote
+    /// prompts/approvals, purges `RemoteReturnSlots`, and cancels outbound remote pollers.
     pub fn shutdown_cleanup(&self) {
         self.purge_ephemeral_secrets();
         self.inner.secret_refs.clear();
         self.inner.owner_prompts.expire_all_pending();
+        self.expire_all_remote_prompts_and_approvals();
+        self.inner.remote_pending.cancel_all();
         self.notify_state_changed();
     }
 
@@ -1402,6 +1463,8 @@ impl ScopedBroker {
                 };
                 inner.ephemeral_store.purge_expired();
                 inner.secret_refs.purge_expired();
+                inner.remote_return_slots.purge_expired();
+                inner.remote_pending.prune_expired();
                 if inner.owner_prompts.prune_expired() > 0 {
                     let broker = ScopedBroker { inner };
                     broker.notify_state_changed();
@@ -1438,17 +1501,169 @@ impl ScopedBroker {
         }
     }
 
-    /// Synchronously commits an owner's response to a pending credential or ephemeral prompt.
+    /// Shared atomic vault-credential validation and commit helper reused by both local
+    /// [`ScopedBroker::submit_owner_prompt`] and Agent VM remote credential receipt.
+    pub(crate) async fn commit_vault_credential_spec(
+        &self,
+        vault_id: Uuid,
+        spec: &crate::prompts::VaultCredentialPromptSpec,
+        values: BTreeMap<String, SecretText>,
+        caller_label: &str,
+        audit_action: &str,
+    ) -> Result<crate::prompts::OwnerPromptOutcome, crate::prompts::OwnerPromptError> {
+        use crate::prompts::{
+            build_vault_credential_edit_spec, build_vault_credential_field_uris, OwnerPromptError,
+            OwnerPromptOutcome,
+        };
+
+        let edit_spec = build_vault_credential_edit_spec(spec, values)?;
+
+        // Verify vault exists & is unlocked before acquiring per-vault async lock.
+        let vault_name = {
+            let state = self.inner.state.lock();
+            if state.workspace.paused {
+                drop(edit_spec);
+                return Err(OwnerPromptError::Paused(
+                    "Agent access is paused.".to_owned(),
+                ));
+            }
+            let Some(reg) = state.workspace.registry.get(vault_id) else {
+                drop(edit_spec);
+                return Err(OwnerPromptError::InvalidRequest(format!(
+                    "Vault '{vault_id}' was not found."
+                )));
+            };
+            if state.workspace.owner_session(vault_id).is_none()
+                || !self.inner.vault.is_vault_unlocked(vault_id)
+            {
+                drop(edit_spec);
+                return Err(OwnerPromptError::VaultLocked(format!(
+                    "Vault '{}' is locked. Unlock it in Keeper and retry.",
+                    reg.name
+                )));
+            }
+            reg.name.clone()
+        };
+
+        let _sync_guard = self.lock_vault_sync(vault_id).await;
+
+        // Re-check paused & unlocked after acquiring per-vault serialization lock.
+        {
+            let state = self.inner.state.lock();
+            if state.workspace.paused {
+                drop(edit_spec);
+                return Err(OwnerPromptError::Paused(
+                    "Agent access is paused.".to_owned(),
+                ));
+            }
+            if state.workspace.owner_session(vault_id).is_none()
+                || !self.inner.vault.is_vault_unlocked(vault_id)
+            {
+                drop(edit_spec);
+                return Err(OwnerPromptError::VaultLocked(format!(
+                    "Vault '{vault_name}' is locked. Unlock it in Keeper and retry."
+                )));
+            }
+        }
+
+        // Atomic commit with one FileStamp live-reload retry on VaultChanged.
+        let commit_res = match self
+            .inner
+            .vault
+            .apply_owner_edit(vault_id, &edit_spec)
+            .await
+        {
+            Ok(outcome) => Ok(outcome),
+            Err(keeper_vault::VaultError::VaultChanged) => {
+                let _ = self.check_and_reload_vault(vault_id, true, false).await;
+                self.inner
+                    .vault
+                    .apply_owner_edit(vault_id, &edit_spec)
+                    .await
+            }
+            Err(err) => Err(err),
+        };
+
+        // Zeroize all secret fields inside edit_spec immediately!
+        drop(edit_spec);
+
+        let commit_outcome = match commit_res {
+            Ok(o) => o,
+            Err(keeper_vault::VaultError::InvalidInput(msg)) => {
+                return Err(OwnerPromptError::InvalidRequest(msg));
+            }
+            Err(keeper_vault::VaultError::ReadOnly) => {
+                return Err(OwnerPromptError::InvalidRequest(format!(
+                    "Vault '{vault_name}' is read-only."
+                )));
+            }
+            Err(keeper_vault::VaultError::NotFound(msg)) => {
+                return Err(OwnerPromptError::VaultLocked(msg));
+            }
+            Err(err) => {
+                return Err(OwnerPromptError::Internal(format!(
+                    "Failed saving credential to vault: {err}"
+                )));
+            }
+        };
+
+        let entry_id = commit_outcome.id;
+        if let Err(err) = self.apply_post_edit_workspace_sync(vault_id, commit_outcome) {
+            tracing::warn!("post-edit workspace sync warning for {vault_id}: {err}");
+        }
+
+        let (uri, field_uris) = build_vault_credential_field_uris(vault_id, entry_id, spec);
+
+        // Write redacted audit row (zero secret values).
+        {
+            let state = self.inner.state.lock();
+            let origins_joined = spec.allowed_origins.join(", ");
+            let entry_id_str = entry_id.hyphenated().to_string();
+            let vault_id_str = vault_id.hyphenated().to_string();
+            let attr = Attribution::default();
+            if let Ok(event_id) = state.activity.begin(BeginActivity {
+                uid: 0,
+                os_sid: None,
+                context: &attr,
+                action: audit_action,
+                destination: Some(&origins_joined),
+                entry: Some(&entry_id_str),
+                vault: Some(&vault_name),
+                vault_id: Some(&vault_id_str),
+                agent: Some(caller_label),
+                entry_title: Some(&spec.title),
+                ..Default::default()
+            }) {
+                let _ = state.activity.authorize(event_id, "Owner prompt");
+                let detail = format!(
+                    "Owner saved credential '{}' in folder '{}'",
+                    spec.title, spec.group_path_display
+                );
+                let _ = state.activity.finish(
+                    event_id,
+                    FinishActivity {
+                        outcome: "Succeeded",
+                        detail: Some(&detail),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+
+        Ok(OwnerPromptOutcome::VaultCredential {
+            uri,
+            field_uris,
+            group_path: spec.group_path_display.clone(),
+            title: spec.title.clone(),
+        })
+    }
+
+    /// Synchronously commits an owner's response to a pending LOCAL credential or ephemeral prompt.
     ///
+    /// - Strictly rejects `remote_return_mode == true` tickets (`OwnerPromptError::InvalidRequest`).
     /// - Atomically claims the prompt (`Pending -> Submitting`; concurrent submitter gets `409 Conflict`).
     /// - On recoverable errors (validation failure, `423 VaultLocked`, etc.), rolls back
     ///   `Submitting -> Pending` so the owner can unlock or fix fields and retry.
-    /// - For `VaultCredential`: validates submitted fields (including TOTP via `keeper_core::totp`
-    ///   and `url` origin within `allowed_origins`), commits via `VaultEditSpec::CreateOwnerCredential`
-    ///   (retrying once after live reload on `VaultChanged`), syncs workspace, zeroizes submission
-    ///   immediately, writes a redacted audit row, and wakes the awaiting agent in `<5 ms`.
-    /// - For `EphemeralSecret`: inserts `Zeroizing<Vec<u8>>` into `EphemeralSecretStore`, zeroizes
-    ///   submission immediately, writes a redacted audit row, and wakes the awaiting agent in `<5 ms`.
     pub async fn submit_owner_prompt(
         &self,
         prompt_id: Uuid,
@@ -1456,9 +1671,6 @@ impl ScopedBroker {
     ) -> Result<crate::prompts::OwnerPromptOutcome, crate::prompts::OwnerPromptError> {
         use crate::prompts::{
             OwnerPromptError, OwnerPromptOutcome, OwnerPromptSpec, OwnerPromptSubmission,
-        };
-        use keeper_core::uri::{
-            validate_prompt_origin, SecretField, SecretUri, BUILTIN_CREDENTIAL_FIELDS,
         };
 
         {
@@ -1477,339 +1689,22 @@ impl ScopedBroker {
             (
                 OwnerPromptSpec::VaultCredential(spec),
                 OwnerPromptSubmission::VaultCredential { vault_id, values },
-            ) => {
-                // Validate submitted keys and values strictly against spec.fields & Appendix A.5.
-                for key in values.keys() {
-                    if !spec.fields.iter().any(|f| f == key) {
-                        self.inner.owner_prompts.rollback_submit(prompt_id);
-                        return Err(OwnerPromptError::InvalidRequest(format!(
-                            "Unexpected credential field '{key}'."
-                        )));
-                    }
+            ) => match self
+                .commit_vault_credential_spec(
+                    vault_id,
+                    &spec,
+                    values,
+                    &claimed.caller_label,
+                    "owner_prompt_vault_credential",
+                )
+                .await
+            {
+                Ok(outcome) => Ok(outcome),
+                Err(err) => {
+                    self.inner.owner_prompts.rollback_submit(prompt_id);
+                    return Err(err);
                 }
-                for required_field in &spec.fields {
-                    if required_field == "notes" {
-                        continue;
-                    }
-                    let Some(val) = values.get(required_field) else {
-                        self.inner.owner_prompts.rollback_submit(prompt_id);
-                        return Err(OwnerPromptError::InvalidRequest(format!(
-                            "Required field '{required_field}' is missing."
-                        )));
-                    };
-                    let empty = if matches!(required_field.as_str(), "username" | "url" | "totp") {
-                        val.as_str().trim().is_empty()
-                    } else {
-                        val.as_str().is_empty()
-                    };
-                    if empty {
-                        self.inner.owner_prompts.rollback_submit(prompt_id);
-                        return Err(OwnerPromptError::InvalidRequest(format!(
-                            "Required field '{required_field}' must not be empty."
-                        )));
-                    }
-                }
-
-                // If "url" is in spec.fields, validate its origin stays inside spec.allowed_origins.
-                let final_url: Option<String> = if spec.fields.iter().any(|f| f == "url") {
-                    let submitted_url = values
-                        .get("url")
-                        .map(|v| v.as_str().trim().to_owned())
-                        .unwrap_or_default();
-                    let parsed = url::Url::parse(&submitted_url).map_err(|e| {
-                        self.inner.owner_prompts.rollback_submit(prompt_id);
-                        OwnerPromptError::InvalidRequest(format!("Invalid URL: {e}"))
-                    })?;
-                    let host = parsed.host_str().ok_or_else(|| {
-                        self.inner.owner_prompts.rollback_submit(prompt_id);
-                        OwnerPromptError::InvalidRequest("URL missing host.".to_owned())
-                    })?;
-                    let port = parsed.port_or_known_default().ok_or_else(|| {
-                        self.inner.owner_prompts.rollback_submit(prompt_id);
-                        OwnerPromptError::InvalidRequest("URL missing port.".to_owned())
-                    })?;
-                    let raw_origin = format!("{}://{}:{}", parsed.scheme(), host, port);
-                    let norm_origin = validate_prompt_origin(&raw_origin).map_err(|e| {
-                        self.inner.owner_prompts.rollback_submit(prompt_id);
-                        OwnerPromptError::InvalidRequest(format!("Invalid URL origin: {e}"))
-                    })?;
-                    if !spec.allowed_origins.iter().any(|o| o == &norm_origin) {
-                        self.inner.owner_prompts.rollback_submit(prompt_id);
-                        return Err(OwnerPromptError::InvalidRequest(format!(
-                            "Submitted URL origin '{norm_origin}' is outside the prompt's allowed origins."
-                        )));
-                    }
-                    Some(submitted_url)
-                } else {
-                    spec.url.clone()
-                };
-
-                // Validate TOTP seed / otpauth:// URI if present.
-                let totp_val: Option<SecretText> = if spec.fields.iter().any(|f| f == "totp") {
-                    let raw = values
-                        .get("totp")
-                        .map(|v| v.as_str().trim().to_owned())
-                        .unwrap_or_default();
-                    if let Err(err) = keeper_core::totp::compute_totp(&raw, Some(0)) {
-                        self.inner.owner_prompts.rollback_submit(prompt_id);
-                        return Err(OwnerPromptError::InvalidRequest(format!(
-                            "Invalid TOTP secret: {err}"
-                        )));
-                    }
-                    Some(SecretText::new(raw))
-                } else {
-                    None
-                };
-
-                // Map values per Appendix A.5 table.
-                let has_password_field = spec.fields.iter().any(|f| f == "password");
-                let has_token_field = spec.fields.iter().any(|f| f == "token");
-                let username_val = values.get("username").cloned();
-                let notes_val = values
-                    .get("notes")
-                    .filter(|n| !n.as_str().is_empty())
-                    .cloned();
-                let password_val = if has_password_field {
-                    values.get("password").cloned()
-                } else if has_token_field {
-                    values.get("token").cloned()
-                } else {
-                    None
-                };
-
-                let mut extra_protected_attrs: Vec<(String, SecretText)> = Vec::new();
-                if has_password_field && has_token_field {
-                    if let Some(tok) = values.get("token").cloned() {
-                        extra_protected_attrs.push(("token".to_owned(), tok));
-                    }
-                }
-                for field_name in &spec.fields {
-                    if !BUILTIN_CREDENTIAL_FIELDS.contains(&field_name.as_str()) {
-                        if let Some(val) = values.get(field_name).cloned() {
-                            extra_protected_attrs.push((field_name.clone(), val));
-                        }
-                    }
-                }
-                // Drop submitted values map immediately (SecretText zeroizes on drop).
-                drop(values);
-
-                // Verify vault exists & is unlocked before acquiring per-vault async lock.
-                let vault_name = {
-                    let state = self.inner.state.lock();
-                    if state.workspace.paused {
-                        self.inner.owner_prompts.rollback_submit(prompt_id);
-                        return Err(OwnerPromptError::Paused(
-                            "Agent access is paused.".to_owned(),
-                        ));
-                    }
-                    let Some(reg) = state.workspace.registry.get(vault_id) else {
-                        self.inner.owner_prompts.rollback_submit(prompt_id);
-                        return Err(OwnerPromptError::InvalidRequest(format!(
-                            "Vault '{vault_id}' was not found."
-                        )));
-                    };
-                    if state.workspace.owner_session(vault_id).is_none()
-                        || !self.inner.vault.is_vault_unlocked(vault_id)
-                    {
-                        self.inner.owner_prompts.rollback_submit(prompt_id);
-                        return Err(OwnerPromptError::VaultLocked(format!(
-                            "Vault '{}' is locked. Unlock it in Keeper and retry.",
-                            reg.name
-                        )));
-                    }
-                    reg.name.clone()
-                };
-
-                let edit_spec = VaultEditSpec::CreateOwnerCredential {
-                    group_path: spec.group_path.clone(),
-                    title: spec.title.clone(),
-                    username: username_val,
-                    password: password_val,
-                    url: final_url,
-                    notes: notes_val,
-                    totp: totp_val,
-                    extra_protected_attrs,
-                    allowed_origins: spec.allowed_origins.clone(),
-                    tier: "broker".to_owned(),
-                };
-
-                let _sync_guard = self.lock_vault_sync(vault_id).await;
-
-                // Re-check paused & unlocked after acquiring per-vault serialization lock.
-                {
-                    let state = self.inner.state.lock();
-                    if state.workspace.paused {
-                        drop(edit_spec);
-                        self.inner.owner_prompts.rollback_submit(prompt_id);
-                        return Err(OwnerPromptError::Paused(
-                            "Agent access is paused.".to_owned(),
-                        ));
-                    }
-                    if state.workspace.owner_session(vault_id).is_none()
-                        || !self.inner.vault.is_vault_unlocked(vault_id)
-                    {
-                        drop(edit_spec);
-                        self.inner.owner_prompts.rollback_submit(prompt_id);
-                        return Err(OwnerPromptError::VaultLocked(format!(
-                            "Vault '{vault_name}' is locked. Unlock it in Keeper and retry."
-                        )));
-                    }
-                }
-
-                // Atomic commit with one FileStamp live-reload retry on VaultChanged.
-                let commit_res = match self
-                    .inner
-                    .vault
-                    .apply_owner_edit(vault_id, &edit_spec)
-                    .await
-                {
-                    Ok(outcome) => Ok(outcome),
-                    Err(keeper_vault::VaultError::VaultChanged) => {
-                        let _ = self.check_and_reload_vault(vault_id, true, false).await;
-                        self.inner
-                            .vault
-                            .apply_owner_edit(vault_id, &edit_spec)
-                            .await
-                    }
-                    Err(err) => Err(err),
-                };
-
-                // Zeroize all secret fields inside edit_spec immediately!
-                drop(edit_spec);
-
-                let commit_outcome = match commit_res {
-                    Ok(o) => o,
-                    Err(keeper_vault::VaultError::InvalidInput(msg)) => {
-                        self.inner.owner_prompts.rollback_submit(prompt_id);
-                        return Err(OwnerPromptError::InvalidRequest(msg));
-                    }
-                    Err(keeper_vault::VaultError::ReadOnly) => {
-                        self.inner.owner_prompts.rollback_submit(prompt_id);
-                        return Err(OwnerPromptError::InvalidRequest(format!(
-                            "Vault '{vault_name}' is read-only."
-                        )));
-                    }
-                    Err(keeper_vault::VaultError::NotFound(msg)) => {
-                        self.inner.owner_prompts.rollback_submit(prompt_id);
-                        return Err(OwnerPromptError::VaultLocked(msg));
-                    }
-                    Err(err) => {
-                        self.inner.owner_prompts.rollback_submit(prompt_id);
-                        return Err(OwnerPromptError::Internal(format!(
-                            "Failed saving credential to vault: {err}"
-                        )));
-                    }
-                };
-
-                let entry_id = commit_outcome.id;
-                if let Err(err) = self.apply_post_edit_workspace_sync(vault_id, commit_outcome) {
-                    tracing::warn!("post-edit workspace sync warning for {vault_id}: {err}");
-                }
-
-                let uri = SecretUri::id(vault_id, entry_id, SecretField::Password).to_uri_string();
-                let mut field_uris = BTreeMap::new();
-                for field_name in &spec.fields {
-                    match field_name.as_str() {
-                        "username" => {
-                            field_uris.insert(
-                                "username".to_owned(),
-                                SecretUri::id(vault_id, entry_id, SecretField::Username)
-                                    .to_uri_string_with_field(),
-                            );
-                        }
-                        "password" => {
-                            field_uris.insert(
-                                "password".to_owned(),
-                                SecretUri::id(vault_id, entry_id, SecretField::Password)
-                                    .to_uri_string_with_field(),
-                            );
-                        }
-                        "token" => {
-                            let target_field = if has_password_field {
-                                SecretField::Attr("token".to_owned())
-                            } else {
-                                SecretField::Password
-                            };
-                            field_uris.insert(
-                                "token".to_owned(),
-                                SecretUri::id(vault_id, entry_id, target_field)
-                                    .to_uri_string_with_field(),
-                            );
-                        }
-                        "totp" => {
-                            field_uris.insert(
-                                "totp".to_owned(),
-                                SecretUri::id(vault_id, entry_id, SecretField::Totp)
-                                    .to_uri_string_with_field(),
-                            );
-                        }
-                        "url" => {
-                            field_uris.insert(
-                                "url".to_owned(),
-                                SecretUri::id(vault_id, entry_id, SecretField::Url)
-                                    .to_uri_string_with_field(),
-                            );
-                        }
-                        "notes" => {
-                            // Notes are intentionally omitted from field_uris per Appendix A.5.
-                        }
-                        custom => {
-                            field_uris.insert(
-                                custom.to_owned(),
-                                SecretUri::id(
-                                    vault_id,
-                                    entry_id,
-                                    SecretField::Attr(custom.to_owned()),
-                                )
-                                .to_uri_string_with_field(),
-                            );
-                        }
-                    }
-                }
-
-                // Write redacted audit row (zero secret values).
-                {
-                    let state = self.inner.state.lock();
-                    let origins_joined = spec.allowed_origins.join(", ");
-                    let entry_id_str = entry_id.hyphenated().to_string();
-                    let vault_id_str = vault_id.hyphenated().to_string();
-                    let attr = Attribution::default();
-                    if let Ok(event_id) = state.activity.begin(BeginActivity {
-                        uid: 0,
-                        os_sid: None,
-                        context: &attr,
-                        action: "owner_prompt_vault_credential",
-                        destination: Some(&origins_joined),
-                        entry: Some(&entry_id_str),
-                        vault: Some(&vault_name),
-                        vault_id: Some(&vault_id_str),
-                        agent: Some(&claimed.caller_label),
-                        entry_title: Some(&spec.title),
-                        ..Default::default()
-                    }) {
-                        let _ = state.activity.authorize(event_id, "Owner prompt");
-                        let detail = format!(
-                            "Owner saved credential '{}' in folder '{}'",
-                            spec.title, spec.group_path_display
-                        );
-                        let _ = state.activity.finish(
-                            event_id,
-                            FinishActivity {
-                                outcome: "Succeeded",
-                                detail: Some(&detail),
-                                ..Default::default()
-                            },
-                        );
-                    }
-                }
-
-                Ok(OwnerPromptOutcome::VaultCredential {
-                    uri,
-                    field_uris,
-                    group_path: spec.group_path_display,
-                    title: spec.title,
-                })
-            }
+            },
             (
                 OwnerPromptSpec::EphemeralSecret(spec),
                 OwnerPromptSubmission::EphemeralSecret { secret },
@@ -1917,6 +1812,546 @@ impl ScopedBroker {
             .complete_submit(prompt_id, outcome.clone())?;
         self.notify_state_changed();
         Ok(outcome)
+    }
+
+    /// Commits an owner's response to a pending REMOTE-RETURN prompt (`remote_return_mode == true`).
+    ///
+    /// Security invariants:
+    /// - Strictly rejects local tickets (`remote_return_mode == false`).
+    /// - Takes NO `vault_id`, skips Receiver's local `.kdbx` AND `EphemeralSecretStore`.
+    /// - Does NOT block on Receiver's local `agent_paused` (Receiver's own lock/pause gate handles
+    ///   fail-closed expiration).
+    /// - Runs `validate_vault_credential_submission` and rolls back `Submitting -> Pending` on
+    ///   validation errors so the owner can fix invalid TOTP/URL/fields and retry in the popup.
+    /// - Deposits the secret exclusively into [`crate::prompts::RemoteReturnSlots`] (<= 60s TTL)
+    ///   and completes the queue ticket with non-secret [`crate::prompts::OwnerPromptOutcome::RemoteDelivered`].
+    pub fn submit_remote_owner_prompt(
+        &self,
+        prompt_id: Uuid,
+        submission: crate::prompts::RemoteOwnerPromptSubmission,
+    ) -> Result<(), crate::prompts::OwnerPromptError> {
+        use crate::prompts::{
+            validate_vault_credential_submission, OwnerPromptError, OwnerPromptOutcome,
+            OwnerPromptSpec, RemoteOwnerPromptSubmission, REMOTE_RETURN_SLOT_TTL_SECS,
+        };
+        use keeper_core::remote::{RemotePromptApprovedPayload, SecretWireText};
+
+        let claimed = self.inner.owner_prompts.begin_submit_remote(prompt_id)?;
+        let (Some(pairing_id), Some(nonce_sha256)) =
+            (claimed.remote_pairing_id, claimed.remote_nonce_sha256)
+        else {
+            self.inner.owner_prompts.rollback_submit(prompt_id);
+            return Err(OwnerPromptError::Internal(
+                "Remote prompt is missing pairing authentication metadata.".to_owned(),
+            ));
+        };
+
+        let (payload, audit_action, audit_detail) = match (&claimed.spec, submission) {
+            (
+                OwnerPromptSpec::VaultCredential(spec),
+                RemoteOwnerPromptSubmission::VaultCredential { values },
+            ) => {
+                if let Err(err) = validate_vault_credential_submission(spec, &values) {
+                    self.inner.owner_prompts.rollback_submit(prompt_id);
+                    return Err(err);
+                }
+                let mut wire_values = BTreeMap::new();
+                for (k, v) in values {
+                    wire_values.insert(k, SecretWireText::new(v.as_str().to_owned()));
+                }
+                let detail = format!(
+                    "Delivered remote vault credential '{}' to paired VM",
+                    spec.title
+                );
+                (
+                    RemotePromptApprovedPayload::VaultCredential {
+                        values: wire_values,
+                    },
+                    "remote_prompt_vault_credential",
+                    detail,
+                )
+            }
+            (
+                OwnerPromptSpec::EphemeralSecret(spec),
+                RemoteOwnerPromptSubmission::EphemeralSecret { secret },
+            ) => {
+                let wire_secret = if spec.kind == crate::ephemeral::EphemeralKind::Otp {
+                    let trimmed = secret.as_str().trim();
+                    if trimmed.is_empty() {
+                        drop(secret);
+                        self.inner.owner_prompts.rollback_submit(prompt_id);
+                        return Err(OwnerPromptError::InvalidRequest(
+                            "One-time code must not be empty.".to_owned(),
+                        ));
+                    }
+                    SecretWireText::new(trimmed.to_owned())
+                } else {
+                    if secret.as_str().is_empty() {
+                        drop(secret);
+                        self.inner.owner_prompts.rollback_submit(prompt_id);
+                        return Err(OwnerPromptError::InvalidRequest(
+                            "Ephemeral secret must not be empty.".to_owned(),
+                        ));
+                    }
+                    SecretWireText::new(secret.as_str().to_owned())
+                };
+                drop(secret);
+                let detail = format!(
+                    "Delivered remote ephemeral {} secret to paired VM",
+                    spec.kind
+                );
+                (
+                    RemotePromptApprovedPayload::EphemeralSecret {
+                        secret: wire_secret,
+                    },
+                    "remote_prompt_ephemeral_secret",
+                    detail,
+                )
+            }
+            _ => {
+                self.inner.owner_prompts.rollback_submit(prompt_id);
+                return Err(OwnerPromptError::InvalidRequest(
+                    "Submission payload does not match remote prompt kind.".to_owned(),
+                ));
+            }
+        };
+
+        self.inner.remote_return_slots.insert(
+            prompt_id,
+            pairing_id,
+            nonce_sha256,
+            payload,
+            Duration::from_secs(REMOTE_RETURN_SLOT_TTL_SECS),
+        );
+
+        if let Err(err) = self
+            .inner
+            .owner_prompts
+            .complete_submit(prompt_id, OwnerPromptOutcome::RemoteDelivered)
+        {
+            self.inner.remote_return_slots.remove(prompt_id);
+            return Err(err);
+        }
+
+        // Write redacted audit row (zero secret values).
+        {
+            let state = self.inner.state.lock();
+            let origins_joined = claimed.spec.allowed_origins().join(", ");
+            let prompt_id_str = claimed.id.hyphenated().to_string();
+            let source_label = claimed
+                .remote_source
+                .as_ref()
+                .map(|s| format!("{} ({})", s.pairing_label, s.peer_ip))
+                .unwrap_or_else(|| claimed.caller_label.clone());
+            let attr = Attribution::default();
+            if let Ok(event_id) = state.activity.begin(BeginActivity {
+                uid: 0,
+                os_sid: None,
+                context: &attr,
+                action: audit_action,
+                destination: Some(&origins_joined),
+                entry: Some(&prompt_id_str),
+                vault: Some("remote"),
+                vault_id: None,
+                agent: Some(&source_label),
+                entry_title: Some(claimed.spec.title()),
+                ..Default::default()
+            }) {
+                let _ = state.activity.authorize(event_id, "Remote owner prompt");
+                let _ = state.activity.finish(
+                    event_id,
+                    FinishActivity {
+                        outcome: "Succeeded",
+                        detail: Some(&audit_detail),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+
+        self.notify_state_changed();
+        Ok(())
+    }
+
+    /// Receiver server helper: validates and enqueues an authenticated remote prompt request
+    /// (`POST /api/v1/remote/prompts`) across `OwnerPromptQueue` (vault credential / ephemeral
+    /// secret) or `NextApprovalQueue` (remote JIT approval with `can_always_allow = false`).
+    pub fn enqueue_remote_prompt_request(
+        &self,
+        pairing_id: Uuid,
+        remote_source: keeper_core::remote::RemotePromptSource,
+        req: &keeper_core::remote::RemotePromptCreateRequest,
+    ) -> Result<crate::prompts::EnqueuedRemotePrompt, crate::prompts::RemoteEnqueueError> {
+        use crate::prompts::{
+            EphemeralSecretPromptSpec, OwnerPromptSpec, RemoteEnqueueError,
+            VaultCredentialPromptSpec, MAX_PENDING_REMOTE_PROMPTS_GLOBAL,
+            MAX_PENDING_REMOTE_PROMPTS_PER_PAIRING, OWNER_PROMPT_TTL_SECS,
+        };
+        use keeper_core::remote::{
+            sanitize_remote_label, RemotePromptKindSpec, REMOTE_PROTOCOL_VERSION,
+        };
+        use keeper_core::uri::{
+            sanitize_agent_display_text, validate_credential_field_name, validate_group_path,
+            validate_prompt_origin,
+        };
+        use sha2::{Digest, Sha256};
+
+        if req.protocol_version != REMOTE_PROTOCOL_VERSION {
+            return Err(RemoteEnqueueError::InvalidSpec(format!(
+                "unsupported protocol_version {}",
+                req.protocol_version
+            )));
+        }
+
+        // Combined pending remote cap across OwnerPromptQueue + NextApprovalQueue (4 per pairing,
+        // 16 global), while allowing idempotent client_request_id retries on existing tickets.
+        let is_existing_idempotent = req.client_request_id.is_some_and(|cid| {
+            self.inner
+                .owner_prompts
+                .has_remote_client_request(pairing_id, cid)
+                || self
+                    .inner
+                    .next_approvals
+                    .has_remote_client_request(pairing_id, cid)
+        });
+        if !is_existing_idempotent {
+            let (p_owner, g_owner) = self.inner.owner_prompts.pending_remote_counts(pairing_id);
+            let (p_jit, g_jit) = self.inner.next_approvals.pending_remote_counts(pairing_id);
+            if p_owner.saturating_add(p_jit) >= MAX_PENDING_REMOTE_PROMPTS_PER_PAIRING
+                || g_owner.saturating_add(g_jit) >= MAX_PENDING_REMOTE_PROMPTS_GLOBAL
+            {
+                return Err(RemoteEnqueueError::CapExceeded);
+            }
+        }
+
+        let enqueued = match &req.spec {
+            RemotePromptKindSpec::VaultCredential {
+                title,
+                reason,
+                group_path,
+                url,
+                allowed_origins,
+                fields,
+            } => {
+                let clean_title = sanitize_agent_display_text(title, 120);
+                if clean_title.is_empty() {
+                    return Err(RemoteEnqueueError::InvalidSpec(
+                        "title must contain at least one printable character".to_owned(),
+                    ));
+                }
+                let clean_reason = sanitize_agent_display_text(reason, 500);
+                if clean_reason.is_empty() {
+                    return Err(RemoteEnqueueError::InvalidSpec(
+                        "reason must contain at least one printable character".to_owned(),
+                    ));
+                }
+                let parsed_group = validate_group_path(group_path)
+                    .map_err(|e| RemoteEnqueueError::InvalidSpec(e.to_string()))?;
+                let group_path_display = parsed_group.join("/");
+
+                if allowed_origins.len() > 8 {
+                    return Err(RemoteEnqueueError::InvalidSpec(
+                        "allowed_origins supports at most 8 entries".to_owned(),
+                    ));
+                }
+                let mut norm_origins = Vec::with_capacity(allowed_origins.len());
+                for raw in allowed_origins {
+                    let norm = validate_prompt_origin(raw)
+                        .map_err(|e| RemoteEnqueueError::InvalidSpec(e.to_string()))?;
+                    if !norm_origins.contains(&norm) {
+                        norm_origins.push(norm);
+                    }
+                }
+                if let Some(raw_url) = url.as_deref() {
+                    let parsed_url = url::Url::parse(raw_url).map_err(|e| {
+                        RemoteEnqueueError::InvalidSpec(format!("invalid url: {e}"))
+                    })?;
+                    let host = parsed_url.host_str().ok_or_else(|| {
+                        RemoteEnqueueError::InvalidSpec("url missing host".to_owned())
+                    })?;
+                    let port = parsed_url.port_or_known_default().ok_or_else(|| {
+                        RemoteEnqueueError::InvalidSpec("url missing port".to_owned())
+                    })?;
+                    let norm_url_origin = validate_prompt_origin(&format!(
+                        "{}://{}:{}",
+                        parsed_url.scheme(),
+                        host,
+                        port
+                    ))
+                    .map_err(|e| RemoteEnqueueError::InvalidSpec(e.to_string()))?;
+                    if norm_origins.is_empty() {
+                        norm_origins.push(norm_url_origin);
+                    } else if !norm_origins.contains(&norm_url_origin) {
+                        return Err(RemoteEnqueueError::InvalidSpec(
+                            "url origin must be included in allowed_origins".to_owned(),
+                        ));
+                    }
+                }
+                if norm_origins.is_empty() {
+                    return Err(RemoteEnqueueError::InvalidSpec(
+                        "at least one of url or allowed_origins is required".to_owned(),
+                    ));
+                }
+
+                if fields.is_empty() || fields.len() > 8 {
+                    return Err(RemoteEnqueueError::InvalidSpec(
+                        "fields must contain between 1 and 8 valid field names".to_owned(),
+                    ));
+                }
+                let mut norm_fields = Vec::with_capacity(fields.len());
+                for raw_field in fields {
+                    let validated = validate_credential_field_name(raw_field)
+                        .map_err(|e| RemoteEnqueueError::InvalidSpec(e.to_string()))?;
+                    if !norm_fields.contains(&validated) {
+                        norm_fields.push(validated);
+                    }
+                }
+
+                let spec = OwnerPromptSpec::VaultCredential(VaultCredentialPromptSpec {
+                    group_path: parsed_group,
+                    group_path_display,
+                    title: clean_title,
+                    reason: clean_reason,
+                    url: url.clone(),
+                    allowed_origins: norm_origins,
+                    fields: norm_fields,
+                    preferred_vault_id: None,
+                });
+                let mut hasher = Sha256::new();
+                hasher.update(b"keeper-remote-owner-prompt-v1\0");
+                hasher.update(serde_json::to_vec(&spec).unwrap_or_default());
+                let fp: [u8; 32] = hasher.finalize().into();
+
+                self.inner.owner_prompts.enqueue_remote_prompt(
+                    pairing_id,
+                    req.client_request_id,
+                    remote_source,
+                    fp,
+                    spec,
+                    OWNER_PROMPT_TTL_SECS,
+                )?
+            }
+            RemotePromptKindSpec::EphemeralSecret {
+                title,
+                reason,
+                secret_kind,
+                allowed_origins,
+                consumer_id,
+            } => {
+                let clean_title = sanitize_agent_display_text(title, 120);
+                if clean_title.is_empty() {
+                    return Err(RemoteEnqueueError::InvalidSpec(
+                        "title must contain at least one printable character".to_owned(),
+                    ));
+                }
+                let clean_reason = sanitize_agent_display_text(reason, 500);
+                if clean_reason.is_empty() {
+                    return Err(RemoteEnqueueError::InvalidSpec(
+                        "reason must contain at least one printable character".to_owned(),
+                    ));
+                }
+                let kind: crate::ephemeral::EphemeralKind = secret_kind
+                    .parse()
+                    .map_err(RemoteEnqueueError::InvalidSpec)?;
+                if allowed_origins.is_empty() || allowed_origins.len() > 8 {
+                    return Err(RemoteEnqueueError::InvalidSpec(
+                        "allowed_origins must contain between 1 and 8 valid origins".to_owned(),
+                    ));
+                }
+                let mut norm_origins = Vec::with_capacity(allowed_origins.len());
+                for raw in allowed_origins {
+                    let norm = validate_prompt_origin(raw)
+                        .map_err(|e| RemoteEnqueueError::InvalidSpec(e.to_string()))?;
+                    if !norm_origins.contains(&norm) {
+                        norm_origins.push(norm);
+                    }
+                }
+                let clean_consumer = match consumer_id.as_deref() {
+                    Some(cid) => {
+                        if cid.is_empty()
+                            || cid.len() > 128
+                            || cid.contains('\0')
+                            || cid.bytes().any(|b| b < 0x20 || b == 0x7f)
+                        {
+                            return Err(RemoteEnqueueError::InvalidSpec(
+                                "consumer_id must be 1..=128 printable characters".to_owned(),
+                            ));
+                        }
+                        Some(cid.to_owned())
+                    }
+                    None => None,
+                };
+
+                let spec = OwnerPromptSpec::EphemeralSecret(EphemeralSecretPromptSpec {
+                    title: clean_title,
+                    reason: clean_reason,
+                    kind,
+                    allowed_origins: norm_origins,
+                    consumer_id: clean_consumer,
+                    ttl_sec: crate::ephemeral::EPHEMERAL_SECRET_TTL_SECS,
+                });
+                let mut hasher = Sha256::new();
+                hasher.update(b"keeper-remote-owner-prompt-v1\0");
+                hasher.update(serde_json::to_vec(&spec).unwrap_or_default());
+                let fp: [u8; 32] = hasher.finalize().into();
+
+                self.inner.owner_prompts.enqueue_remote_prompt(
+                    pairing_id,
+                    req.client_request_id,
+                    remote_source,
+                    fp,
+                    spec,
+                    OWNER_PROMPT_TTL_SECS,
+                )?
+            }
+            RemotePromptKindSpec::JitApproval {
+                tier,
+                tier_group,
+                tier_label,
+                summary,
+                rule_preview,
+                origins,
+                executable_name,
+                consumer_id,
+            } => {
+                let parsed_tier = crate::next::parse_remote_rule_tier(tier).ok_or_else(|| {
+                    RemoteEnqueueError::InvalidSpec(format!("unsupported JIT tier '{tier}'"))
+                })?;
+                let clean_summary = sanitize_agent_display_text(summary, 500);
+                if clean_summary.is_empty() {
+                    return Err(RemoteEnqueueError::InvalidSpec(
+                        "summary must contain at least one printable character".to_owned(),
+                    ));
+                }
+                let clean_rule_preview = sanitize_agent_display_text(rule_preview, 500);
+                let clean_tier_group = sanitize_remote_label(tier_group, 64);
+                let clean_tier_label = sanitize_remote_label(tier_label, 120);
+                if origins.len() > 16 {
+                    return Err(RemoteEnqueueError::InvalidSpec(
+                        "origins supports at most 16 entries".to_owned(),
+                    ));
+                }
+                let clean_origins: Vec<String> = origins
+                    .iter()
+                    .map(|o| sanitize_agent_display_text(o, 256))
+                    .filter(|o| !o.is_empty())
+                    .collect();
+                let clean_exe = executable_name
+                    .as_deref()
+                    .map(|s| sanitize_remote_label(s, 128))
+                    .filter(|s| !s.is_empty());
+                let clean_consumer = consumer_id
+                    .as_deref()
+                    .map(|s| sanitize_remote_label(s, 128))
+                    .filter(|s| !s.is_empty());
+
+                self.inner.next_approvals.enqueue_remote_jit_approval(
+                    pairing_id,
+                    req.client_request_id,
+                    remote_source,
+                    parsed_tier,
+                    clean_tier_group,
+                    clean_tier_label,
+                    clean_summary,
+                    clean_rule_preview,
+                    clean_origins,
+                    clean_exe,
+                    clean_consumer,
+                    Duration::from_secs(crate::next::NEXT_APPROVAL_TTL_SECS),
+                )?
+            }
+        };
+
+        if enqueued.newly_enqueued {
+            self.notify_state_changed();
+        }
+        Ok(enqueued)
+    }
+
+    /// Receiver server helper: long-polls an authenticated remote prompt (`GET /api/v1/remote/prompts/{id}?wait=...`).
+    pub async fn poll_remote_prompt_request(
+        &self,
+        prompt_id: Uuid,
+        pairing_id: Uuid,
+        retrieval_nonce: &str,
+        wait_secs: u64,
+    ) -> crate::prompts::RemotePromptPollResult {
+        if self.inner.owner_prompts.has_remote_ticket(prompt_id) {
+            return self
+                .inner
+                .owner_prompts
+                .poll_remote_prompt_wait(
+                    &self.inner.remote_return_slots,
+                    prompt_id,
+                    pairing_id,
+                    retrieval_nonce,
+                    wait_secs,
+                )
+                .await;
+        }
+        if self.inner.next_approvals.has_remote_ticket(prompt_id) {
+            return self
+                .inner
+                .next_approvals
+                .poll_remote_jit_approval(
+                    &self.inner.remote_return_slots,
+                    prompt_id,
+                    pairing_id,
+                    retrieval_nonce,
+                    wait_secs,
+                )
+                .await;
+        }
+        crate::prompts::RemotePromptPollResult::NotFound
+    }
+
+    /// Receiver server helper: cancels an authenticated remote prompt (`DELETE /api/v1/remote/prompts/{id}`).
+    pub fn cancel_remote_prompt_request(
+        &self,
+        prompt_id: Uuid,
+        pairing_id: Uuid,
+        retrieval_nonce: &str,
+    ) -> crate::prompts::RemoteCancelResult {
+        let res = if self.inner.owner_prompts.has_remote_ticket(prompt_id) {
+            self.inner.owner_prompts.cancel_remote_prompt(
+                &self.inner.remote_return_slots,
+                prompt_id,
+                pairing_id,
+                retrieval_nonce,
+            )
+        } else if self.inner.next_approvals.has_remote_ticket(prompt_id) {
+            self.inner.next_approvals.cancel_remote_jit_approval(
+                &self.inner.remote_return_slots,
+                prompt_id,
+                pairing_id,
+                retrieval_nonce,
+            )
+        } else {
+            crate::prompts::RemoteCancelResult::NotFound
+        };
+        if res == crate::prompts::RemoteCancelResult::Cancelled {
+            self.notify_state_changed();
+        }
+        res
+    }
+
+    /// Receiver fail-closed helper: immediately expires ALL pending remote prompts and remote JIT
+    /// approvals and purges/zeroizes ALL staged [`crate::prompts::RemoteReturnSlots`] entries.
+    pub fn expire_all_remote_prompts_and_approvals(&self) -> usize {
+        let prompts_expired = self
+            .inner
+            .owner_prompts
+            .expire_all_remote_prompts(&self.inner.remote_return_slots);
+        let approvals_expired = self
+            .inner
+            .next_approvals
+            .expire_all_remote_approvals(&self.inner.remote_return_slots);
+        let slots_purged = self.inner.remote_return_slots.purge_all();
+        let total = prompts_expired + approvals_expired;
+        if total > 0 || slots_purged > 0 {
+            self.notify_state_changed();
+        }
+        total
     }
 
     /// Declines a pending owner prompt, records a redacted audit row, and wakes any awaiting

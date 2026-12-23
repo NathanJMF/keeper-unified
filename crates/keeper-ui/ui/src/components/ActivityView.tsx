@@ -307,17 +307,20 @@ export const ActivityView: React.FC<ActivityViewProps> = ({ rows, filter, onFilt
                 </div>
               </div>
 
-              <details className="keeper-event-section">
-                <summary style={{ cursor: "pointer", fontWeight: 700 }}>Technical Details</summary>
-                <div className="keeper-facts-grid" style={{ marginTop: 8 }}>
-                  <span className="keeper-facts-label">Token Record</span>
-                  <span>{selectedEvent.token_id ?? "—"}</span>
-                  <span className="keeper-facts-label">Vault ID</span>
-                  <span>{selectedEvent.vault_id ?? "—"}</span>
-                  <span className="keeper-facts-label">Entry ID</span>
-                  <span>{selectedEvent.entry_id ?? "—"}</span>
-                  <span className="keeper-facts-label">Recorded Scope</span>
-                  <span>{selectedEvent.scope ?? "—"}</span>
+              <details className="keeper-tech-disclosure">
+                <summary>
+                  <span>Technical Details</span>
+                  <ChevronDownIcon size={13} />
+                </summary>
+                <div className="keeper-tech-body">
+                  <span className="keeper-tech-k">Token Record</span>
+                  <span className="keeper-tech-v">{selectedEvent.token_id ?? "—"}</span>
+                  <span className="keeper-tech-k">Vault ID</span>
+                  <span className="keeper-tech-v">{selectedEvent.vault_id ?? "—"}</span>
+                  <span className="keeper-tech-k">Entry ID</span>
+                  <span className="keeper-tech-v">{selectedEvent.entry_id ?? "—"}</span>
+                  <span className="keeper-tech-k">Recorded Scope</span>
+                  <span className="keeper-tech-v">{selectedEvent.scope ?? "—"}</span>
                 </div>
               </details>
             </div>

@@ -36,7 +36,7 @@ Start every task with `search_secrets` (zero approval required) to discover cano
 | **Tier 1** *(Green Shield)* | `http_request`, `proxy_run`, `ssh_exec`, `ssh_transfer` | **Real secret NEVER enters the child process, env, memory, or disk.** Supports `kp://` and single-use RAM-only `kp-eph://<uuid>`. `proxy_run` injects `KP_PH_...` placeholders, requires per-run `Proxy-Authorization`, pins `CONNECT == SNI == Host`, validates DNS+IP SSRF, blocks unapproved origins with `403`, and scrubs response headers + body. `http_request` disables `3xx` redirects by default. *Boundary:* cannot stop an authorized write to an already-approved origin (scope with method/path rules). |
 | **Tier 2** *(Amber Warning)* | `run_command` | **Accidental-leak redaction & audit — child process receives raw secret (NOT adversarial containment).** **`kp-eph://` is strictly hard-blocked.** Supports MCP properties `env`, `files`, and `stdin_uri` (CLI flags: `--env`, `--env-file`, ephemeral `--file` backed by RAM `tmpfs` `0700`/`0600` + `setpgid`/`killpg` on Linux or private owner-DACL + Job Object on Windows, and `--stdin`). Streaming multi-variant redactor replaces leaked secrets with `[REDACTED:kp://...]`. Auto-Approve is off by default; `"Always allow"` is prohibited for generic shells/interpreters (`bash`, `sh`, `zsh`, `pwsh`, `powershell`, `cmd`, `python`, `node`, `ruby`, `perl`). |
 | **Tier 3** *(Isolated Ref)* | `resolve_check`, `mint_secret_ref`, `pair_consumer` | `resolve_check` verifies unlock & URI without returning bytes. `mint_secret_ref` issues a single-use, TTL-bounded opaque `kpref_...` token from `kp://` or `kp-eph://<uuid>` bound to `(consumer_id, origin)` (TTL clamped to remaining ephemeral TTL; optional `field`: `password` \| `totp`). **Agents can NEVER redeem `secretRef`s** (out-of-band authenticated consumers only, e.g. `--consumer fish` for browser autofill). `pair_consumer` pairs a local consumer with `autonomous_only` scope without GUI prompts when Autonomous Sandbox Mode is enabled on at least one unlocked vault; paired consumers are restricted exclusively to autonomous vaults. |
-| **Tier 4** *(Vault Writes & Owner Prompts)* | `vault_edit`, `request_vault_credential`, `prompt_ephemeral_secret` | `vault_edit` performs owner-reviewed `create_entry`, `update_entry`, `replace_password` (`generate` \| `owner`), move/recycle (policy attributes are immutable). `request_vault_credential` asks the owner to enter a new permanent account saved atomically into `.kdbx` and returns the canonical `kp://` + `kp://id/...` URI without exposing secrets. `prompt_ephemeral_secret` asks the owner for a one-time RAM-only `kp-eph://<uuid>` secret (120s TTL, single-use, Tier 1 only). Never ask for passwords in chat. |
+| **Tier 4** *(Vault Writes & Owner Prompts)* | `vault_edit`, `request_vault_credential`, `prompt_ephemeral_secret` | `vault_edit` performs owner-reviewed `create_entry`, `update_entry`, `replace_password` (`generate` \| `owner`), move/recycle (policy attributes are immutable). `request_vault_credential` asks the owner (locally or via optional `target_user` over private LAN/Tailscale) to enter a new permanent account saved atomically into the Agent host's `.kdbx` (`keeper.tier=broker`) and returns canonical `kp://` + `kp://id/...` URIs without exposing secrets. `prompt_ephemeral_secret` asks the owner for a one-time RAM-only `kp-eph://<uuid>` secret (120s TTL, single-use, Tier 1 only). Never ask for passwords in chat. |
 
 **Windows TLS note for `proxy_run`:** Keeper automatically sets `GIT_HTTP_SSLBACKEND=openssl`, `GIT_SSL_CAINFO`, `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, and `REQUESTS_CA_BUNDLE`. If a Schannel/CryptoAPI binary (`curl.exe`, Go tools) rejects the ephemeral session CA, use `http_request` or Tier 2 `run_command`.
 
@@ -46,8 +46,9 @@ Direct tool calls match Saved Rules and Session Grants in **1 round-trip**. Unma
 
 1. If the owner hasn't decided within `wait_timeout_sec`, Keeper returns `{ "status": "pending_approval", "request_id": "<uuid>" }` (or `pending_owner_prompt`) and keeps the prompt alive until timeout.
 2. Poll `approval_status` with `request_id`, or retry the original call passing the same `request_id` to attach cleanly without spawning duplicate popups.
-3. **Headless Owner Plane (`keeper-daemon`):** On headless Linux hosts without a desktop GUI, `keeper-daemon` serves a self-signed HTTPS Owner Plane web page (`--owner-plane-bind`, `--owner-plane-host`, `--owner-plane-disable`, `--owner-plane-passphrase-stdin`) so the owner can approve JIT requests and submit `request_vault_credential` / `prompt_ephemeral_secret` forms remotely over TLS.
-4. If Keeper reports the broker is unavailable or agent access is paused, ask the owner to start/resume Keeper — never modify Keeper config or services.
+3. **Remote User Prompts over Private LAN / Tailscale (`target_user`):** Pass optional `target_user: "<alias>"` (or configure a default remote user) on `request_vault_credential` and `prompt_ephemeral_secret` to ping that paired user's Keeper Desktop over pinned TLS 1.3 (strict private LAN / Tailscale IPs only, per-VM pairing tokens). Their desktop pops its native `"owner-prompt"` window and returns the answer directly to the Agent host (saving to the Agent host's local `.kdbx` or minting `<50ms` RAM-only `kp-eph://`, zero `.kdbx` syncing). If the target user is offline/unreachable (4s connect timeout) or paused/locked, Keeper cleanly falls back to the local popup or Headless Owner Plane with a `fallback_notice`. Explicit `Deny`, `401`, TLS pin mismatch, or unknown `target_user` always fail closed.
+4. **Headless Owner Plane (`keeper-daemon`):** On headless Linux hosts without a desktop GUI, `keeper-daemon` serves a self-signed HTTPS Owner Plane web page (`--owner-plane-bind`, `--owner-plane-host`, `--owner-plane-disable`, `--owner-plane-passphrase-stdin`) so the owner can approve JIT requests and submit `request_vault_credential` / `prompt_ephemeral_secret` forms remotely over TLS.
+5. If Keeper reports the broker is unavailable or agent access is paused, ask the owner to start/resume Keeper — never modify Keeper config or services.
 
 ## Diagnostics (`keeper-agent doctor`)
 
@@ -76,9 +77,15 @@ keeper-agent ref mint kp://sandbox/API/Key --consumer deploy-bot --origin https:
 keeper-agent ref mint kp-eph://<uuid> --consumer fish --origin https://portal.example.com --ttl 120
 keeper-agent consumer pair --id fish --exe /usr/bin/fish-browser --json
 
-# Interactive owner prompts: save new .kdbx account or request one-time RAM-only kp-eph:// secret
-keeper-agent request-credential --title "Portal Admin" --reason "Create deployment account" --group-path "Sandbox/Web" --origin https://portal.example.com --field username --field password --json
-keeper-agent prompt-ephemeral --title "Portal 2FA Code" --reason "Complete one-time sign-in" --kind otp --origin https://portal.example.com --consumer fish --json
+# Interactive owner prompts: save new .kdbx account or request one-time RAM-only kp-eph:// secret (local or via --target-user)
+keeper-agent request-credential --title "Portal Admin" --reason "Create deployment account" --group-path "Sandbox/Web" --origin https://portal.example.com --field username --field password --target-user alice --json
+keeper-agent prompt-ephemeral --title "Portal 2FA Code" --reason "Complete one-time sign-in" --kind otp --origin https://portal.example.com --consumer fish --target-user alice --json
+
+# Owner-only Remote User pairing (run by owner via keeper / keeper-daemon; tokens passed via stdin, never argv)
+keeper remote-receiver enable --label alice --bind 192.168.50.10:17435
+keeper remote-receiver pair --label dev-vm-01 --json
+printf '%s' "$PAIR_URI" | keeper remote-user add alice --uri-stdin --default
+keeper remote-user list && keeper remote-user test alice --json
 
 # Manage saved rules & run diagnostics
 keeper-agent rules list

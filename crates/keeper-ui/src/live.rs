@@ -15,7 +15,10 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use keeper_broker::consumers::{ConsumerScope, ConsumerStoreError};
 use keeper_broker::next::{NextApprovalDecision, NextPendingApproval};
-use keeper_broker::prompts::{OwnerPromptOutcome, OwnerPromptSubmission, OwnerPromptsListDto};
+use keeper_broker::prompts::{
+    OwnerPromptOutcome, OwnerPromptSubmission, OwnerPromptsListDto, RemoteOwnerPromptSubmission,
+};
+use keeper_broker::remote_users::{PairedRemoteUserSummary, RemoteUserError, RemoteUserStore};
 use keeper_broker::scoped::{
     BrokerState, SandboxCommandRunner, ScopedBroker, DEFAULT_EPHEMERAL_PURGE_INTERVAL,
 };
@@ -23,6 +26,7 @@ use keeper_broker::server::{BrokerServer, BrokerServerConfig, BrokerService};
 use keeper_broker::vault_provider::{
     InProcessKdbxProvider, VaultSecretProvider, VaultWorkerProvider,
 };
+use keeper_core::remote::{validate_remote_alias, PairingUri};
 use keeper_core::scrub::{scrub_error_text, DEFAULT_SCRUB_MAX_LEN};
 use keeper_core::totp::{compute_totp, entry_totp, generate_totp, TotpAlgorithm, TotpConfig};
 use keeper_core::uri::{
@@ -64,9 +68,11 @@ use keeper_platform::linux::{
 use keeper_platform::session::windows_session::{
     Win32ClipboardBackend, WinSessionLockProbe, WtsSessionWatcher,
 };
+#[cfg(target_os = "linux")]
+use keeper_platform::session::DEFAULT_IDLE_AUTO_LOCK_TIMEOUT;
 use keeper_platform::session::{
     MockClipboardBackend, MockSessionLockMonitor, PasswordClipboard, SessionLockMonitor,
-    SessionLockState, DEFAULT_IDLE_AUTO_LOCK_TIMEOUT,
+    SessionLockState,
 };
 use keeper_policy::{
     group_location, is_blocked_tier2_interpreter, mint_session_token, now_unix_secs,
@@ -87,6 +93,12 @@ use tokio::sync::watch;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::remote_cli::detect_endpoint_transport;
+use crate::remote_receiver::{
+    create_pairing, load_remote_receiver_config, revoke_pairing, save_remote_receiver_config,
+    status_dto_from_config, validate_advertise_host, validate_receiver_bind_addr,
+    RemoteReceiverHandle,
+};
 use crate::security::{
     require_mouse_decisions, ReviewDecisionInput, ReviewDecisionKind, ReviewKind, ReviewModalGuard,
     SecretInput,
@@ -95,16 +107,18 @@ use crate::service::{
     current_epoch_ms, current_epoch_secs, format_lifespan, generate_unambiguous_owner_password,
     map_owner_prompt_error, sync_option_metadata,
     validate_next_decision_interaction_with_server_elapsed, validate_trusted_ui_interaction,
-    AccessSettingsDto, ActivityFilter, ActivityRow, AgentStatusDto, ClientIntegrationInstallResult,
-    ClipboardCopyReceipt, CreateEntryInput, CreateGroupInput, CredentialActionSummary,
-    EditFieldDiffDto, EditSummaryDto, EntryDetail, EntryRow, ExtensionSummaryDto, GrantRow,
-    GrantStatus, GroupNode, MoveEntryOutcome, MoveEntryToVaultInput, NextApprovalDecisionChoice,
-    NextApprovalDecisionInput, NextApprovalDecisionOutcome, NextPendingApprovalDto,
-    PairConsumerResponseDto, PairedConsumerDto, PendingReviewItem, PermissionDiffDto,
-    ReviewCandidateDto, ReviewDecisionOutcome, ReviewPermissionDetailDto, ReviewResourceDto,
-    SavedRuleDto, ScopeRow, ServiceError, SettingsUpdateDto, TrustedUiInteractionDto,
-    UpdateEntryInput, UsageSummaryDto, VaultSummary, WorkspaceService, MAX_DAYS_SETTING,
-    MIN_DAYS_SETTING, PASSWORD_CLIPBOARD_TTL_SECS,
+    AccessSettingsDto, ActivityFilter, ActivityRow, AddPairedRemoteUserInput, AgentStatusDto,
+    ClientIntegrationInstallResult, ClipboardCopyReceipt, CreateEntryInput, CreateGroupInput,
+    CreatedRemotePairingDto, CredentialActionSummary, EditFieldDiffDto, EditSummaryDto,
+    EntryDetail, EntryRow, ExtensionSummaryDto, GrantRow, GrantStatus, GroupNode, MoveEntryOutcome,
+    MoveEntryToVaultInput, NextApprovalDecisionChoice, NextApprovalDecisionInput,
+    NextApprovalDecisionOutcome, NextPendingApprovalDto, PairConsumerResponseDto,
+    PairedConsumerDto, PairedRemoteUserDto, PendingReviewItem, PermissionDiffDto,
+    RemoteReceiverStatusDto, RemoteUserTestResultDto, ReviewCandidateDto, ReviewDecisionOutcome,
+    ReviewPermissionDetailDto, ReviewResourceDto, SavedRuleDto, ScopeRow, ServiceError,
+    SettingsUpdateDto, TrustedUiInteractionDto, UpdateEntryInput, UpdateRemoteReceiverInput,
+    UsageSummaryDto, VaultSummary, WorkspaceService, MAX_DAYS_SETTING, MIN_DAYS_SETTING,
+    PAIRING_CLIPBOARD_TTL_SECS, PASSWORD_CLIPBOARD_TTL_SECS,
 };
 use crate::setup::{build_windows_client_setup, install_client_integration};
 use crate::updates::{
@@ -467,6 +481,11 @@ impl ClipboardDriver {
         Self::Mock { backend, clipboard }
     }
 
+    fn new_mock_with_backend(backend: Arc<MockClipboardBackend>, ttl: Duration) -> Self {
+        let clipboard = PasswordClipboard::with_timeout(Arc::clone(&backend), ttl, None);
+        Self::Mock { backend, clipboard }
+    }
+
     fn copy<F>(&self, secret: &str, is_current: F) -> Result<bool, ServiceError>
     where
         F: Fn() -> bool + Send + Sync + 'static,
@@ -541,11 +560,13 @@ pub struct LiveWorkspaceService {
     vault_driver: VaultDriver,
     keyring: Option<Arc<dyn KeyringBackend>>,
     clipboard: Arc<ClipboardDriver>,
+    pairing_clipboard: Arc<ClipboardDriver>,
     startup_backend: Arc<dyn StartupRegistrationBackend>,
     session_monitor: Arc<dyn SessionLockMonitor>,
     #[cfg(target_os = "linux")]
     linux_session_monitor: Option<Arc<LinuxSessionLockMonitor>>,
     desktop_locked: Arc<AtomicBool>,
+    last_activity: Mutex<Instant>,
     pending_startup_restore: AtomicBool,
     broker_enabled: AtomicBool,
     modal_guard: Mutex<ReviewModalGuard>,
@@ -563,6 +584,8 @@ pub struct LiveWorkspaceService {
     in_flight_keyring_items: Arc<Mutex<HashSet<String>>>,
     vault_reload_poller_stop: Mutex<Option<watch::Sender<bool>>>,
     ephemeral_purge_sweeper_stop: Mutex<Option<watch::Sender<bool>>>,
+    remote_receiver: Arc<tokio::sync::Mutex<Option<RemoteReceiverHandle>>>,
+    remote_receiver_last_error: RwLock<Option<String>>,
 }
 
 struct InFlightKeyringGuard {
@@ -795,12 +818,36 @@ impl LiveWorkspaceService {
         if let Some(ref ep) = config.consumer_endpoint {
             broker.scoped().set_consumer_endpoint(ep.clone());
         }
+        if let Some(ref kr) = keyring {
+            broker
+                .scoped()
+                .set_remote_user_store(Arc::new(RemoteUserStore::new_with_keyring(
+                    &config.data_dir,
+                    Arc::clone(kr),
+                )));
+        }
 
-        let clipboard = Arc::new(if use_mock_clipboard {
-            ClipboardDriver::new_mock(config.clipboard_ttl)
+        let (clipboard, pairing_clipboard) = if use_mock_clipboard {
+            let clip = Arc::new(ClipboardDriver::new_mock(config.clipboard_ttl));
+            let pair_clip = if let Some(backend) = clip.mock_backend() {
+                Arc::new(ClipboardDriver::new_mock_with_backend(
+                    backend,
+                    Duration::from_secs(PAIRING_CLIPBOARD_TTL_SECS),
+                ))
+            } else {
+                Arc::new(ClipboardDriver::new_mock(Duration::from_secs(
+                    PAIRING_CLIPBOARD_TTL_SECS,
+                )))
+            };
+            (clip, pair_clip)
         } else {
-            ClipboardDriver::new_platform(config.clipboard_ttl)
-        });
+            (
+                Arc::new(ClipboardDriver::new_platform(config.clipboard_ttl)),
+                Arc::new(ClipboardDriver::new_platform(Duration::from_secs(
+                    PAIRING_CLIPBOARD_TTL_SECS,
+                ))),
+            )
+        };
 
         let startup_backend: Arc<dyn StartupRegistrationBackend> = match startup_backend_override {
             Some(backend) => backend,
@@ -877,11 +924,13 @@ impl LiveWorkspaceService {
             vault_driver,
             keyring,
             clipboard,
+            pairing_clipboard,
             startup_backend,
             session_monitor: monitor,
             #[cfg(target_os = "linux")]
             linux_session_monitor,
             desktop_locked: Arc::new(AtomicBool::new(initial_locked)),
+            last_activity: Mutex::new(Instant::now()),
             pending_startup_restore: AtomicBool::new(initial_locked),
             broker_enabled: AtomicBool::new(broker_enabled),
             modal_guard: Mutex::new(modal_guard),
@@ -899,12 +948,15 @@ impl LiveWorkspaceService {
             in_flight_keyring_items: Arc::new(Mutex::new(HashSet::new())),
             vault_reload_poller_stop: Mutex::new(None),
             ephemeral_purge_sweeper_stop: Mutex::new(None),
+            remote_receiver: Arc::new(tokio::sync::Mutex::new(None)),
+            remote_receiver_last_error: RwLock::new(None),
         };
 
         if initial_locked {
             service.broker.scoped().set_desktop_locked(true);
             let mut state = service.broker.scoped().lock_state();
-            if !state.workspace.has_any_autonomous_vault() {
+            if state.workspace.settings.lock_on_sleep && !state.workspace.has_any_autonomous_vault()
+            {
                 state.workspace.lock_all();
             }
         }
@@ -1012,18 +1064,148 @@ impl LiveWorkspaceService {
         self.clipboard.mock_backend()
     }
 
-    /// Polls [`SessionLockMonitor`] and reconciles desktop/vault lock state on change.
+    /// Polls [`SessionLockMonitor`] and reconciles desktop/vault lock state on change,
+    /// also enforcing optional idle auto-lock when `auto_lock_idle_minutes` is configured.
     pub async fn sync_session_lock_from_monitor(&self) -> Result<AgentStatusDto, ServiceError> {
         let locked = self.session_monitor.probe_state().is_locked();
         if locked != self.desktop_locked.load(Ordering::SeqCst) {
             return self.set_desktop_locked(locked).await;
         }
+        let _ = self.check_idle_auto_lock().await;
         self.get_status().await
+    }
+
+    /// Records user/owner activity for the optional idle auto-lock timer.
+    pub fn record_activity(&self) {
+        *self.last_activity.lock() = Instant::now();
+    }
+
+    /// Enforces `auto_lock_idle_minutes` when explicitly configured (`Some(minutes)`).
+    /// When `None` (default), performs NO idle auto-locking.
+    pub async fn check_idle_auto_lock(&self) -> Result<bool, ServiceError> {
+        let idle_mins = {
+            let state = self.broker.scoped().lock_state();
+            state.workspace.settings.auto_lock_idle_minutes
+        };
+        let Some(mins) = idle_mins else {
+            return Ok(false);
+        };
+        let threshold = Duration::from_secs(u64::from(mins).saturating_mul(60));
+        if self.last_activity.lock().elapsed() < threshold {
+            return Ok(false);
+        }
+        self.lock_non_autonomous_vaults_if_unlocked().await
+    }
+
+    async fn lock_non_autonomous_vaults_if_unlocked(&self) -> Result<bool, ServiceError> {
+        let unlocked_guarded: Vec<Uuid> = {
+            let state = self.broker.scoped().lock_state();
+            state
+                .workspace
+                .registry
+                .registrations()
+                .iter()
+                .filter(|r| !r.autonomous_sandbox && state.workspace.owner_session(r.id).is_some())
+                .map(|r| r.id)
+                .collect()
+        };
+        if unlocked_guarded.is_empty() {
+            return Ok(false);
+        }
+        self.clipboard.clear();
+        self.pairing_clipboard.clear();
+        for vid in unlocked_guarded {
+            let op_lock = self.vault_op_lock(vid);
+            let _op_guard = op_lock.lock().await;
+            let _ = self.broker.scoped().lock_vault(vid).await;
+        }
+        self.broker.scoped().notify_state_changed();
+        Ok(true)
+    }
+
+    /// Starts the Remote User Prompt Receiver if enabled in `<data_dir>/remote-receiver.json`.
+    pub async fn start_remote_receiver_if_enabled(&self) {
+        let cfg = match load_remote_receiver_config(&self.config.data_dir) {
+            Ok(c) => c,
+            Err(err) => {
+                *self.remote_receiver_last_error.write() = Some(err.clone());
+                tracing::error!(error = %err, "Failed loading remote-receiver.json");
+                return;
+            }
+        };
+        if !cfg.enabled {
+            return;
+        }
+        let mode = if self.config.headless_mode {
+            "headless"
+        } else {
+            "desktop"
+        };
+        match RemoteReceiverHandle::start(
+            self.config.data_dir.clone(),
+            self.broker.scoped().clone(),
+            mode,
+            cfg,
+            false,
+        )
+        .await
+        {
+            Ok(handle) => {
+                *self.remote_receiver_last_error.write() = None;
+                tracing::info!(
+                    bind = %handle.bound_addr(),
+                    "Keeper Remote User Prompt Receiver started."
+                );
+                self.install_remote_receiver_handle(handle).await;
+            }
+            Err(err) => {
+                *self.remote_receiver_last_error.write() = Some(err.clone());
+                tracing::error!(error = %err, "Failed starting Keeper Remote User Prompt Receiver");
+            }
+        }
+    }
+
+    /// Installs an already-started [`RemoteReceiverHandle`] (shuts down any prior handle first).
+    pub async fn install_remote_receiver_handle(&self, handle: RemoteReceiverHandle) {
+        let prev = {
+            let mut slot = self.remote_receiver.lock().await;
+            slot.replace(handle)
+        };
+        if let Some(old) = prev {
+            old.shutdown().await;
+        }
+    }
+
+    /// Gracefully stops any running [`RemoteReceiverHandle`].
+    pub async fn stop_remote_receiver(&self) {
+        let existing = {
+            let mut slot = self.remote_receiver.lock().await;
+            slot.take()
+        };
+        if let Some(handle) = existing {
+            handle.shutdown().await;
+        }
+    }
+
+    /// Returns `(endpoint_url, bind_addr, cert_sha256)` if a Remote Receiver is currently running.
+    pub async fn running_remote_receiver_endpoints(
+        &self,
+    ) -> (Option<String>, Option<String>, Option<String>) {
+        let slot = self.remote_receiver.lock().await;
+        match slot.as_ref() {
+            Some(h) => (
+                Some(h.endpoint_url()),
+                Some(h.bound_addr().to_string()),
+                Some(h.cert_sha256().to_owned()),
+            ),
+            None => (None, None, None),
+        }
     }
 
     /// Clears the protected clipboard immediately (used by synchronous OS session-lock hooks).
     pub fn clear_clipboard_now(&self) {
         self.clipboard.clear();
+        self.pairing_clipboard.clear();
     }
 
     fn has_saved_password(&self, reg: &Registration) -> bool {
@@ -2307,11 +2489,7 @@ impl LiveWorkspaceService {
         }
         .to_owned();
         let session_lock_unavailable = lock_state.is_unavailable();
-        let idle_auto_lock_minutes = if session_lock_unavailable {
-            Some((DEFAULT_IDLE_AUTO_LOCK_TIMEOUT.as_secs() / 60).max(1) as u32)
-        } else {
-            None
-        };
+        let idle_auto_lock_minutes = state.workspace.settings.auto_lock_idle_minutes;
         let paused = state.workspace.paused;
         let base_desc = if paused {
             "Agent access paused"
@@ -2368,6 +2546,10 @@ impl LiveWorkspaceService {
             auto_approve_expanded_scoped_actions: s.auto_approve_expanded_scoped_actions,
             auto_approve_unscoped_edits: s.auto_approve_unscoped_edits,
             auto_approve_tier2: s.auto_approve_tier2,
+            auto_lock_idle_minutes: s.auto_lock_idle_minutes,
+            lock_on_sleep: s.lock_on_sleep,
+            allow_owner_prompts: s.allow_owner_prompts,
+            autofill_totp: s.autofill_totp,
             token_lifespan_days: clamp_u32_to_u16(s.token_lifespan_days),
             retention_days: clamp_u32_to_u16(s.retention_days),
             start_on_startup,
@@ -4280,6 +4462,12 @@ impl WorkspaceService for LiveWorkspaceService {
             .scoped()
             .set_paused(paused, true)
             .map_err(|e| ServiceError::Conflict(e.to_string()))?;
+        {
+            let receiver_guard = self.remote_receiver.lock().await;
+            if let Some(ref handle) = *receiver_guard {
+                handle.set_paused(paused);
+            }
+        }
         *self.notice.write() = None;
         self.get_status().await
     }
@@ -4922,6 +5110,36 @@ impl WorkspaceService for LiveWorkspaceService {
             ws.access_store.write(&persisted).map_err(map_policy_err)?;
             ws.settings.auto_approve_tier2 = val;
         }
+        if let Some(val) = patch.auto_lock_idle_minutes {
+            if val == Some(0) {
+                return Err(ServiceError::Validation(
+                    "Idle auto-lock timeout must be at least 1 minute when enabled.".to_owned(),
+                ));
+            }
+            let mut persisted = ws.access_store.read().map_err(map_policy_err)?;
+            persisted.auto_lock_idle_minutes = val;
+            ws.access_store.write(&persisted).map_err(map_policy_err)?;
+            ws.settings.auto_lock_idle_minutes = val;
+            self.record_activity();
+        }
+        if let Some(val) = patch.lock_on_sleep {
+            let mut persisted = ws.access_store.read().map_err(map_policy_err)?;
+            persisted.lock_on_sleep = val;
+            ws.access_store.write(&persisted).map_err(map_policy_err)?;
+            ws.settings.lock_on_sleep = val;
+        }
+        if let Some(val) = patch.allow_owner_prompts {
+            let mut persisted = ws.access_store.read().map_err(map_policy_err)?;
+            persisted.allow_owner_prompts = val;
+            ws.access_store.write(&persisted).map_err(map_policy_err)?;
+            ws.settings.allow_owner_prompts = val;
+        }
+        if let Some(val) = patch.autofill_totp {
+            let mut persisted = ws.access_store.read().map_err(map_policy_err)?;
+            persisted.autofill_totp = val;
+            ws.access_store.write(&persisted).map_err(map_policy_err)?;
+            ws.settings.autofill_totp = val;
+        }
         if let Some(days) = patch.token_lifespan_days {
             ws.set_token_lifespan_days(u32::from(days))
                 .map_err(map_policy_err)?;
@@ -4975,10 +5193,17 @@ impl WorkspaceService for LiveWorkspaceService {
         self.broker.scoped().set_desktop_locked(locked);
         if locked {
             self.clipboard.clear();
+            self.pairing_clipboard.clear();
+            // Receiver desktop-lock fail-closed ALWAYS expires pending remote prompts/approvals
+            // and purges staged remote payloads regardless of `lock_on_sleep`.
+            self.broker
+                .scoped()
+                .expire_all_remote_prompts_and_approvals();
             let active_retry_ids: HashSet<Uuid> =
                 self.startup_retry_tasks.lock().keys().copied().collect();
-            let (has_autonomous, guarded_vault_ids, retrying_guarded_ids) = {
+            let (lock_on_sleep, has_autonomous, guarded_vault_ids, retrying_guarded_ids) = {
                 let state = self.broker.scoped().lock_state();
+                let lock_on_sleep = state.workspace.settings.lock_on_sleep;
                 let has_auto = state.workspace.has_any_autonomous_vault();
                 let guarded: Vec<Uuid> = state
                     .workspace
@@ -4997,44 +5222,49 @@ impl WorkspaceService for LiveWorkspaceService {
                                 == Some(&StartupUnlockStatus::Retrying)
                     })
                     .collect();
-                (has_auto, guarded, retrying_guarded)
+                (lock_on_sleep, has_auto, guarded, retrying_guarded)
             };
-            if !has_autonomous {
-                let _ = self.broker.scoped().set_paused(true, false);
-                self.lock_all_vaults().await?;
-                if !retrying_guarded_ids.is_empty() {
-                    self.paused_desktop_lock_retries
-                        .lock()
-                        .extend(retrying_guarded_ids);
+            if lock_on_sleep {
+                if !has_autonomous {
+                    let _ = self.broker.scoped().set_paused(true, false);
+                    self.lock_all_vaults().await?;
+                    if !retrying_guarded_ids.is_empty() {
+                        self.paused_desktop_lock_retries
+                            .lock()
+                            .extend(retrying_guarded_ids);
+                    }
+                } else {
+                    let mut sorted_guarded = guarded_vault_ids;
+                    sorted_guarded.sort();
+                    for vid in sorted_guarded {
+                        self.cancel_startup_retry(vid);
+                        let op_lock = self.vault_op_lock(vid);
+                        let _op_guard = op_lock.lock().await;
+                        self.cancel_startup_retry(vid);
+                        let _ = self.broker.scoped().lock_vault(vid).await;
+                        let mut state = self.broker.scoped().lock_state();
+                        if matches!(
+                            state.workspace.startup_unlock_status.get(&vid),
+                            Some(StartupUnlockStatus::Retrying | StartupUnlockStatus::Unlocked)
+                        ) {
+                            state
+                                .workspace
+                                .startup_unlock_status
+                                .insert(vid, StartupUnlockStatus::Idle);
+                        }
+                    }
+                    if !retrying_guarded_ids.is_empty() {
+                        self.paused_desktop_lock_retries
+                            .lock()
+                            .extend(retrying_guarded_ids);
+                    }
+                    self.broker.scoped().notify_state_changed();
                 }
             } else {
-                let mut sorted_guarded = guarded_vault_ids;
-                sorted_guarded.sort();
-                for vid in sorted_guarded {
-                    self.cancel_startup_retry(vid);
-                    let op_lock = self.vault_op_lock(vid);
-                    let _op_guard = op_lock.lock().await;
-                    self.cancel_startup_retry(vid);
-                    let _ = self.broker.scoped().lock_vault(vid).await;
-                    let mut state = self.broker.scoped().lock_state();
-                    if matches!(
-                        state.workspace.startup_unlock_status.get(&vid),
-                        Some(StartupUnlockStatus::Retrying | StartupUnlockStatus::Unlocked)
-                    ) {
-                        state
-                            .workspace
-                            .startup_unlock_status
-                            .insert(vid, StartupUnlockStatus::Idle);
-                    }
-                }
-                if !retrying_guarded_ids.is_empty() {
-                    self.paused_desktop_lock_retries
-                        .lock()
-                        .extend(retrying_guarded_ids);
-                }
                 self.broker.scoped().notify_state_changed();
             }
         } else {
+            self.record_activity();
             let completing_startup = self.pending_startup_restore.swap(false, Ordering::SeqCst);
             let paused_retry_ids: HashSet<Uuid> =
                 std::mem::take(&mut *self.paused_desktop_lock_retries.lock());
@@ -5136,10 +5366,23 @@ impl WorkspaceService for LiveWorkspaceService {
         prompt_id: Uuid,
         submission: OwnerPromptSubmission,
     ) -> Result<OwnerPromptOutcome, ServiceError> {
+        self.record_activity();
         self.broker
             .scoped()
             .submit_owner_prompt(prompt_id, submission)
             .await
+            .map_err(map_owner_prompt_error)
+    }
+
+    async fn submit_remote_owner_prompt(
+        &self,
+        prompt_id: Uuid,
+        submission: RemoteOwnerPromptSubmission,
+    ) -> Result<(), ServiceError> {
+        self.record_activity();
+        self.broker
+            .scoped()
+            .submit_remote_owner_prompt(prompt_id, submission)
             .map_err(map_owner_prompt_error)
     }
 
@@ -5148,6 +5391,7 @@ impl WorkspaceService for LiveWorkspaceService {
         prompt_id: Uuid,
         reason: Option<String>,
     ) -> Result<(), ServiceError> {
+        self.record_activity();
         self.broker
             .scoped()
             .deny_owner_prompt(prompt_id, reason)
@@ -5156,6 +5400,351 @@ impl WorkspaceService for LiveWorkspaceService {
 
     async fn generate_owner_password(&self) -> Result<Zeroizing<String>, ServiceError> {
         Ok(generate_unambiguous_owner_password())
+    }
+
+    async fn get_remote_receiver_status(&self) -> Result<RemoteReceiverStatusDto, ServiceError> {
+        let slot = self.remote_receiver.lock().await;
+        if let Some(ref handle) = *slot {
+            return Ok(handle.status_dto());
+        }
+        let cfg =
+            load_remote_receiver_config(&self.config.data_dir).map_err(ServiceError::Conflict)?;
+        let last_error = self.remote_receiver_last_error.read().clone();
+        Ok(status_dto_from_config(
+            &self.config.data_dir,
+            &cfg,
+            false,
+            false,
+            None,
+            None,
+            last_error,
+        ))
+    }
+
+    async fn update_remote_receiver(
+        &self,
+        input: UpdateRemoteReceiverInput,
+    ) -> Result<RemoteReceiverStatusDto, ServiceError> {
+        if self.desktop_locked.load(Ordering::SeqCst) {
+            return Err(ServiceError::Locked("Desktop session is locked.".into()));
+        }
+        self.record_activity();
+        let owner_label = validate_remote_alias(&input.owner_label)
+            .map_err(|e| ServiceError::Validation(e.to_string()))?;
+        validate_receiver_bind_addr(&input.bind_addr).map_err(ServiceError::Validation)?;
+        let advertise_host = match input.advertise_host {
+            Some(ref adv) if !adv.trim().is_empty() => {
+                Some(validate_advertise_host(adv).map_err(ServiceError::Validation)?)
+            }
+            _ => None,
+        };
+
+        let mut cfg =
+            load_remote_receiver_config(&self.config.data_dir).map_err(ServiceError::Conflict)?;
+        cfg.enabled = input.enabled;
+        cfg.owner_label = owner_label;
+        cfg.bind_addr = input.bind_addr.trim().to_owned();
+        cfg.advertise_host = advertise_host;
+        if let Some(allow_lb) = input.allow_loopback {
+            cfg.allow_loopback = allow_lb;
+        }
+        save_remote_receiver_config(&self.config.data_dir, &cfg).map_err(ServiceError::Conflict)?;
+
+        self.stop_remote_receiver().await;
+        if cfg.enabled {
+            let mode = if self.config.headless_mode {
+                "headless"
+            } else {
+                "desktop"
+            };
+            match RemoteReceiverHandle::start(
+                self.config.data_dir.clone(),
+                self.broker.scoped().clone(),
+                mode,
+                cfg.clone(),
+                false,
+            )
+            .await
+            {
+                Ok(handle) => {
+                    *self.remote_receiver_last_error.write() = None;
+                    let dto = handle.status_dto();
+                    self.install_remote_receiver_handle(handle).await;
+                    return Ok(dto);
+                }
+                Err(err) => {
+                    *self.remote_receiver_last_error.write() = Some(err.clone());
+                    return Err(ServiceError::Conflict(err));
+                }
+            }
+        }
+        *self.remote_receiver_last_error.write() = None;
+        Ok(status_dto_from_config(
+            &self.config.data_dir,
+            &cfg,
+            false,
+            false,
+            None,
+            None,
+            None,
+        ))
+    }
+
+    async fn create_remote_receiver_pairing(
+        &self,
+        label: &str,
+    ) -> Result<CreatedRemotePairingDto, ServiceError> {
+        if self.desktop_locked.load(Ordering::SeqCst) {
+            return Err(ServiceError::Locked("Desktop session is locked.".into()));
+        }
+        self.record_activity();
+        let actual_bound = {
+            let slot = self.remote_receiver.lock().await;
+            slot.as_ref().map(|h| h.bound_addr())
+        };
+        let (pairing, pairing_uri, updated_cfg) =
+            create_pairing(&self.config.data_dir, label, actual_bound)
+                .map_err(ServiceError::Validation)?;
+        {
+            let slot = self.remote_receiver.lock().await;
+            if let Some(ref handle) = *slot {
+                handle.reload_config(updated_cfg);
+            }
+        }
+        Ok(CreatedRemotePairingDto {
+            pairing,
+            pairing_uri: (*pairing_uri).clone(),
+        })
+    }
+
+    async fn copy_pairing_uri_protected(&self, uri: SecretInput) -> Result<(), ServiceError> {
+        if self.desktop_locked.load(Ordering::SeqCst) {
+            return Err(ServiceError::Locked("Desktop session is locked.".into()));
+        }
+        if uri.as_str().trim().is_empty() {
+            return Err(ServiceError::Validation(
+                "Pairing URI cannot be empty.".into(),
+            ));
+        }
+        self.record_activity();
+        let desktop_locked = Arc::clone(&self.desktop_locked);
+        let predicate = move || !desktop_locked.load(Ordering::SeqCst);
+        let copied = self.pairing_clipboard.copy(uri.as_str(), predicate)?;
+        drop(uri);
+        if !copied {
+            return Err(ServiceError::Conflict(
+                "Failed to place pairing URI on protected clipboard.".into(),
+            ));
+        }
+        *self.notice.write() = Some(format!(
+            "Pairing URI copied to protected clipboard. Auto-clears in {PAIRING_CLIPBOARD_TTL_SECS}s."
+        ));
+        Ok(())
+    }
+
+    async fn revoke_remote_receiver_pairing(
+        &self,
+        id: &str,
+    ) -> Result<RemoteReceiverStatusDto, ServiceError> {
+        if self.desktop_locked.load(Ordering::SeqCst) {
+            return Err(ServiceError::Locked("Desktop session is locked.".into()));
+        }
+        self.record_activity();
+        let (removed, updated_cfg) =
+            revoke_pairing(&self.config.data_dir, id).map_err(ServiceError::Validation)?;
+        if !removed {
+            return Err(ServiceError::NotFound(format!("Remote pairing {id}")));
+        }
+        {
+            let slot = self.remote_receiver.lock().await;
+            if let Some(ref handle) = *slot {
+                handle.reload_config(updated_cfg);
+                return Ok(handle.status_dto());
+            }
+        }
+        let last_error = self.remote_receiver_last_error.read().clone();
+        Ok(status_dto_from_config(
+            &self.config.data_dir,
+            &updated_cfg,
+            false,
+            false,
+            None,
+            None,
+            last_error,
+        ))
+    }
+
+    async fn list_remote_users(&self) -> Result<Vec<PairedRemoteUserDto>, ServiceError> {
+        if self.desktop_locked.load(Ordering::SeqCst) {
+            return Err(ServiceError::Locked("Desktop session is locked.".into()));
+        }
+        Ok(self
+            .broker
+            .scoped()
+            .remote_users()
+            .list_users()
+            .into_iter()
+            .map(map_paired_remote_user)
+            .collect())
+    }
+
+    async fn add_remote_user(
+        &self,
+        input: AddPairedRemoteUserInput,
+    ) -> Result<PairedRemoteUserDto, ServiceError> {
+        if self.desktop_locked.load(Ordering::SeqCst) {
+            return Err(ServiceError::Locked("Desktop session is locked.".into()));
+        }
+        self.record_activity();
+        let store = self.broker.scoped().remote_users();
+        let set_default = input.set_default.unwrap_or(false);
+        let allow_loopback = input.allow_loopback.unwrap_or(false);
+        let summary = if let Some(raw_uri) = input
+            .pairing_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let parsed =
+                PairingUri::parse(raw_uri).map_err(|e| ServiceError::Validation(e.to_string()))?;
+            store
+                .add_user_from_pairing_uri(
+                    &parsed,
+                    input
+                        .alias
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                    input
+                        .display_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                    set_default,
+                    allow_loopback,
+                )
+                .map_err(map_remote_user_err)?
+        } else {
+            let alias = input
+                .alias
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ServiceError::Validation("Alias is required when pairing manually.".into())
+                })?;
+            let endpoint_url = input
+                .endpoint_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ServiceError::Validation(
+                        "Endpoint URL is required when pairing manually.".into(),
+                    )
+                })?;
+            let cert_sha256 = input
+                .cert_sha256
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ServiceError::Validation(
+                        "Certificate SHA-256 pin is required when pairing manually.".into(),
+                    )
+                })?;
+            let token = input
+                .token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ServiceError::Validation(
+                        "Pairing token is required when pairing manually.".into(),
+                    )
+                })?;
+            store
+                .add_user(
+                    alias,
+                    input
+                        .display_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                    endpoint_url,
+                    cert_sha256,
+                    token,
+                    set_default,
+                    allow_loopback,
+                )
+                .map_err(map_remote_user_err)?
+        };
+        Ok(map_paired_remote_user(summary))
+    }
+
+    async fn remove_remote_user(&self, alias: &str) -> Result<(), ServiceError> {
+        if self.desktop_locked.load(Ordering::SeqCst) {
+            return Err(ServiceError::Locked("Desktop session is locked.".into()));
+        }
+        self.record_activity();
+        let removed = self
+            .broker
+            .scoped()
+            .remote_users()
+            .remove_user(alias)
+            .map_err(map_remote_user_err)?;
+        if !removed {
+            return Err(ServiceError::NotFound(format!("Remote user '{alias}'")));
+        }
+        Ok(())
+    }
+
+    async fn set_default_remote_user(&self, alias: Option<&str>) -> Result<(), ServiceError> {
+        if self.desktop_locked.load(Ordering::SeqCst) {
+            return Err(ServiceError::Locked("Desktop session is locked.".into()));
+        }
+        self.record_activity();
+        self.broker
+            .scoped()
+            .remote_users()
+            .set_default_user(alias)
+            .map_err(map_remote_user_err)
+    }
+
+    async fn test_remote_user(&self, alias: &str) -> Result<RemoteUserTestResultDto, ServiceError> {
+        if self.desktop_locked.load(Ordering::SeqCst) {
+            return Err(ServiceError::Locked("Desktop session is locked.".into()));
+        }
+        self.record_activity();
+        let cfg = self
+            .broker
+            .scoped()
+            .remote_users()
+            .resolve_client_config(alias)
+            .map_err(map_remote_user_err)?;
+        let transport = detect_endpoint_transport(&cfg.endpoint_url).await;
+        match keeper_transports::remote_client::ping_remote_user(&cfg).await {
+            Ok((pong, latency_ms)) => Ok(RemoteUserTestResultDto {
+                alias: alias.to_owned(),
+                reachable: true,
+                latency_ms: Some(latency_ms),
+                owner_label: Some(pong.owner_label),
+                pairing_label: Some(pong.pairing_label),
+                remote_version: Some(pong.keeper_version),
+                transport,
+                error: None,
+            }),
+            Err(err) => Ok(RemoteUserTestResultDto {
+                alias: alias.to_owned(),
+                reachable: false,
+                latency_ms: None,
+                owner_label: None,
+                pairing_label: None,
+                remote_version: None,
+                transport,
+                error: Some(err.to_string()),
+            }),
+        }
     }
 }
 
@@ -6919,31 +7508,41 @@ fn map_next_pending_approval(pending: NextPendingApproval) -> NextPendingApprova
         enabled: true,
     };
     let rule_preview = preview_rule.summary();
-    let (can_always_allow, always_allow_blocked_reason) = match pending.tier {
-        RuleTier::Tier4Edit => (
+    let (can_always_allow, always_allow_blocked_reason) = if pending.remote_return_mode {
+        (
             false,
             Some(
-                "Tier 4 vault edits always require explicit one-time approval and cannot be saved as an 'Always allow' rule."
+                "Remote JIT approvals cannot create permanent 'Always allow' rules on this device."
                     .to_owned(),
             ),
-        ),
-        RuleTier::Tier2Run => match pending.executable_name.as_deref() {
-            None => (
+        )
+    } else {
+        match pending.tier {
+            RuleTier::Tier4Edit => (
                 false,
                 Some(
-                    "Tier 2 'Always allow' rules require pinning a specific non-interpreter executable."
+                    "Tier 4 vault edits always require explicit one-time approval and cannot be saved as an 'Always allow' rule."
                         .to_owned(),
                 ),
             ),
-            Some(exe) if is_blocked_tier2_interpreter(exe) => (
-                false,
-                Some(format!(
-                    "'Always allow' rules are blocked for generic shell/interpreter '{exe}'. Use Allow Session instead."
-                )),
-            ),
-            Some(_) => (true, None),
-        },
-        _ => (true, None),
+            RuleTier::Tier2Run => match pending.executable_name.as_deref() {
+                None => (
+                    false,
+                    Some(
+                        "Tier 2 'Always allow' rules require pinning a specific non-interpreter executable."
+                            .to_owned(),
+                    ),
+                ),
+                Some(exe) if is_blocked_tier2_interpreter(exe) => (
+                    false,
+                    Some(format!(
+                        "'Always allow' rules are blocked for generic shell/interpreter '{exe}'. Use Allow Session instead."
+                    )),
+                ),
+                Some(_) => (true, None),
+            },
+            _ => (true, None),
+        }
     };
 
     NextPendingApprovalDto {
@@ -6963,6 +7562,35 @@ fn map_next_pending_approval(pending: NextPendingApproval) -> NextPendingApprova
         consumer_id: pending.consumer_id,
         status: pending.status.as_str().to_owned(),
         expires_at_unix: pending.expires_at_unix,
+        remote_source: pending.remote_source,
+        remote_return_mode: pending.remote_return_mode,
+    }
+}
+
+fn map_paired_remote_user(summary: PairedRemoteUserSummary) -> PairedRemoteUserDto {
+    PairedRemoteUserDto {
+        alias: summary.alias,
+        display_name: summary.display_name,
+        endpoint_url: summary.endpoint_url,
+        cert_sha256: summary.cert_sha256,
+        is_default: summary.is_default,
+        allow_loopback: summary.allow_loopback,
+        created_at: summary.created_at,
+    }
+}
+
+fn map_remote_user_err(err: RemoteUserError) -> ServiceError {
+    match err {
+        RemoteUserError::Config(e) => ServiceError::Validation(e.to_string()),
+        RemoteUserError::NotFound(alias) => {
+            ServiceError::NotFound(format!("Remote user '{alias}'"))
+        }
+        RemoteUserError::IntegrityMismatch(alias) => ServiceError::Conflict(format!(
+            "Remote user '{alias}' failed metadata integrity verification."
+        )),
+        RemoteUserError::Keyring(msg) | RemoteUserError::Storage(msg) => {
+            ServiceError::Conflict(msg)
+        }
     }
 }
 

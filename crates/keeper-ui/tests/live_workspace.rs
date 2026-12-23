@@ -315,6 +315,12 @@ async fn live_desktop_lock_and_session_monitor_lock_vaults_and_clear_clipboard()
     svc.unlock_vault(&vid, Some(MASTER_PW.to_owned()), false)
         .await
         .expect("unlock");
+    svc.update_settings(SettingsUpdateDto {
+        lock_on_sleep: Some(true),
+        ..Default::default()
+    })
+    .await
+    .expect("enable lock_on_sleep");
     svc.set_agent_paused(false).await.expect("unpause agent");
     svc.copy_entry_password(&vid, &eid)
         .await
@@ -818,9 +824,10 @@ async fn live_desktop_unlock_preserves_manual_pause_and_resumes_when_previously_
     let cfg = LiveWorkspaceConfig::for_data_dir(&fixture.data_dir);
     let svc = LiveWorkspaceService::open_for_testing(cfg, None).expect("open live service");
 
-    // Enable resume_on_desktop_unlock.
+    // Enable resume_on_desktop_unlock + lock_on_sleep.
     svc.update_settings(SettingsUpdateDto {
         resume_on_desktop_unlock: Some(true),
+        lock_on_sleep: Some(true),
         ..Default::default()
     })
     .await
@@ -2303,6 +2310,7 @@ async fn live_deferred_arso_initial_locked_startup_restores_once_then_obeys_desk
             start_unlocked: Some(true),
             unlock_on_desktop_unlock: Some(false),
             resume_on_desktop_unlock: Some(false),
+            lock_on_sleep: Some(true),
             review_usage: Some(false),
             ..Default::default()
         })
@@ -2630,12 +2638,21 @@ async fn live_entry_agent_policy_fields_and_session_lock_unavailable_status() {
     )
     .expect("register vault");
 
-    // SessionLockState::Unavailable surfaces cleanly with 15-minute idle auto-lock awareness.
+    // SessionLockState::Unavailable surfaces cleanly; Optional Locking defaults to None until enabled.
     let status = svc.get_status().await.expect("status");
     assert!(!status.desktop_locked);
     assert_eq!(status.session_lock_state, "unavailable");
     assert!(status.session_lock_unavailable);
-    assert_eq!(status.idle_auto_lock_minutes, Some(15));
+    assert_eq!(status.idle_auto_lock_minutes, None);
+
+    svc.update_settings(SettingsUpdateDto {
+        auto_lock_idle_minutes: Some(Some(15)),
+        ..Default::default()
+    })
+    .await
+    .expect("enable 15m idle auto-lock");
+    let status_with_idle = svc.get_status().await.expect("status with idle");
+    assert_eq!(status_with_idle.idle_auto_lock_minutes, Some(15));
 
     let vid = fixture.vault_id.to_string();
     svc.unlock_vault(&vid, Some(MASTER_PW.to_owned()), false)
@@ -3500,6 +3517,14 @@ async fn live_rdp_desktop_lock_partitions_autonomous_vs_guarded_vaults_and_purge
         .expect("mint guarded ref");
     assert_eq!(svc.scoped_broker().secret_refs().live_count(), 2);
 
+    // Enable lock_on_sleep so guarded vaults lock on RDP disconnect while autonomous survives.
+    svc.update_settings(SettingsUpdateDto {
+        lock_on_sleep: Some(true),
+        ..Default::default()
+    })
+    .await
+    .expect("enable lock_on_sleep");
+
     // Simulate WTS_REMOTE_DISCONNECT / WTS_SESSION_LOCK!
     let status_locked = svc
         .set_desktop_locked(true)
@@ -3984,6 +4009,14 @@ async fn desktop_lock_unlock_respects_unlock_on_desktop_unlock_false_while_resum
     assert!(!v_online.locked, "online guarded vault unlocks at startup");
     assert!(v_offline.locked);
     assert_eq!(v_offline.startup_unlock_status, "retrying");
+
+    // Enable lock_on_sleep before testing workstation lock on guarded vaults.
+    svc.update_settings(SettingsUpdateDto {
+        lock_on_sleep: Some(true),
+        ..Default::default()
+    })
+    .await
+    .expect("enable lock_on_sleep");
 
     // 3. Workstation lock: online vault locks; offline vault retry pauses ("idle").
     svc.set_desktop_locked(true).await.expect("lock desktop");

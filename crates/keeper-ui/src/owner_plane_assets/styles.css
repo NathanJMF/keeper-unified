@@ -1,100 +1,107 @@
-/* Keeper Owner Plane — Slate-Obsidian + Cobalt Design System */
+/* Keeper Owner Plane — Warm Alabaster Light / Neutral Graphite Dark + Vault Emerald Design System */
 
 :root,
 [data-theme="dark"] {
   color-scheme: dark;
-  --keeper-cobalt: #456de7;
-  --keeper-cobalt-mark: #3f63d4;
-  --keeper-cobalt-hover: #3558c5;
-  --keeper-cobalt-active: #304fad;
-  --keeper-surface: #171923;
-  --keeper-fg: #edf1f8;
-  --keeper-canvas: #1c1f2b;
-  --keeper-elevated: #222634;
-  --keeper-line: rgba(237, 241, 248, 0.13);
-  --keeper-card-line: rgba(237, 241, 248, 0.21);
-  --keeper-muted: #a4adc0;
-  --keeper-accent: #7f9ef1;
-  --keeper-accent-bg: rgba(69, 109, 231, 0.14);
-  --keeper-accent-border: rgba(127, 158, 241, 0.34);
-  --keeper-selection: rgba(69, 109, 231, 0.24);
-  --keeper-success: #5cd29f;
-  --keeper-success-bg: rgba(49, 167, 119, 0.14);
-  --keeper-success-border: rgba(92, 210, 159, 0.35);
-  --keeper-warning: #dbad59;
-  --keeper-warning-bg: rgba(179, 132, 54, 0.14);
-  --keeper-warning-border: rgba(219, 173, 89, 0.36);
-  --keeper-failure: #ea7885;
-  --keeper-failure-bg: rgba(212, 79, 94, 0.14);
-  --keeper-failure-border: rgba(234, 120, 133, 0.40);
-  --keeper-hover-surface: #252938;
-  --keeper-input-bg: #13151e;
-  --keeper-scrollbar-thumb: rgba(237, 241, 248, 0.18);
-  --keeper-scrollbar-thumb-hover: rgba(237, 241, 248, 0.32);
+  --keeper-emerald: #14b8a6;
+  --keeper-emerald-mark: #0f766e;
+  --keeper-emerald-hover: #0d9488;
+  --keeper-emerald-active: #0f766e;
+  --keeper-primary-fg: #07221f;
+  --keeper-surface: #1a1f26;
+  --keeper-fg: #f1f4f8;
+  --keeper-canvas: #0f1215;
+  --keeper-elevated: #14181d;
+  --keeper-line: rgba(255, 255, 255, 0.08);
+  --keeper-card-line: rgba(255, 255, 255, 0.15);
+  --keeper-muted: #a5b0be;
+  --keeper-accent: #14b8a6;
+  --keeper-accent-bg: rgba(20, 184, 166, 0.13);
+  --keeper-accent-border: rgba(20, 184, 166, 0.32);
+  --keeper-selection: rgba(20, 184, 166, 0.22);
+  --keeper-success: #5eead4;
+  --keeper-success-bg: rgba(20, 184, 166, 0.12);
+  --keeper-success-border: rgba(94, 234, 212, 0.30);
+  --keeper-warning: #f5b963;
+  --keeper-warning-bg: rgba(245, 158, 11, 0.13);
+  --keeper-warning-border: rgba(245, 158, 11, 0.28);
+  --keeper-failure: #f07b70;
+  --keeper-failure-bg: rgba(240, 123, 112, 0.12);
+  --keeper-failure-border: rgba(240, 123, 112, 0.26);
+  --keeper-hover-surface: #212730;
+  --keeper-input-bg: #13171c;
+  --keeper-scrollbar-thumb: rgba(241, 244, 248, 0.18);
+  --keeper-scrollbar-thumb-hover: rgba(241, 244, 248, 0.32);
   --keeper-shadow: 0 16px 40px rgba(0, 0, 0, 0.48);
 }
 
 [data-theme="light"] {
   color-scheme: light;
-  --keeper-cobalt: #456de7;
-  --keeper-cobalt-mark: #3f63d4;
-  --keeper-cobalt-hover: #3558c5;
-  --keeper-cobalt-active: #304fad;
+  --keeper-emerald: #0f766e;
+  --keeper-emerald-mark: #0f766e;
+  --keeper-emerald-hover: #115e59;
+  --keeper-emerald-active: #0d4f4a;
+  --keeper-primary-fg: #ffffff;
   --keeper-surface: #ffffff;
-  --keeper-fg: #1b2230;
-  --keeper-canvas: #f8f9fb;
-  --keeper-elevated: #f1f3f7;
-  --keeper-line: rgba(27, 34, 48, 0.13);
-  --keeper-card-line: rgba(27, 34, 48, 0.20);
-  --keeper-muted: #606878;
-  --keeper-accent: #3659cf;
-  --keeper-accent-bg: rgba(69, 109, 231, 0.09);
-  --keeper-accent-border: rgba(69, 109, 231, 0.30);
-  --keeper-selection: rgba(69, 109, 231, 0.20);
-  --keeper-success: #22845d;
-  --keeper-success-bg: rgba(49, 167, 119, 0.12);
-  --keeper-success-border: rgba(49, 167, 119, 0.36);
-  --keeper-warning: #976d24;
-  --keeper-warning-bg: rgba(179, 132, 54, 0.12);
-  --keeper-warning-border: rgba(179, 132, 54, 0.36);
-  --keeper-failure: #bc3e4d;
-  --keeper-failure-bg: rgba(212, 79, 94, 0.12);
-  --keeper-failure-border: rgba(212, 79, 94, 0.38);
-  --keeper-hover-surface: #eef1f6;
+  --keeper-fg: #14181d;
+  --keeper-canvas: #f6f6f3;
+  --keeper-elevated: #efefe9;
+  --keeper-line: rgba(15, 23, 32, 0.085);
+  --keeper-card-line: rgba(15, 23, 32, 0.15);
+  --keeper-muted: #4e5865;
+  --keeper-accent: #0f766e;
+  --keeper-accent-bg: rgba(15, 118, 110, 0.095);
+  --keeper-accent-border: rgba(15, 118, 110, 0.24);
+  --keeper-selection: rgba(15, 118, 110, 0.16);
+  --keeper-success: #116b55;
+  --keeper-success-bg: #ecf7f4;
+  --keeper-success-border: rgba(17, 107, 85, 0.28);
+  --keeper-warning: #9a5b07;
+  --keeper-warning-bg: #fef5e7;
+  --keeper-warning-border: rgba(180, 109, 9, 0.22);
+  --keeper-failure: #b9382c;
+  --keeper-failure-bg: rgba(185, 56, 44, 0.08);
+  --keeper-failure-border: rgba(185, 56, 44, 0.22);
+  --keeper-hover-surface: #f3f4f1;
   --keeper-input-bg: #ffffff;
-  --keeper-scrollbar-thumb: rgba(27, 34, 48, 0.22);
-  --keeper-scrollbar-thumb-hover: rgba(27, 34, 48, 0.36);
-  --keeper-shadow: 0 12px 32px rgba(15, 23, 42, 0.14);
+  --keeper-scrollbar-thumb: rgba(15, 23, 32, 0.20);
+  --keeper-scrollbar-thumb-hover: rgba(15, 23, 32, 0.34);
+  --keeper-shadow: 0 12px 32px rgba(15, 23, 32, 0.09), 0 2px 6px rgba(15, 23, 32, 0.04);
 }
 
 @media (prefers-color-scheme: light) {
   :root:not([data-theme="dark"]) {
     color-scheme: light;
+    --keeper-emerald: #0f766e;
+    --keeper-emerald-mark: #0f766e;
+    --keeper-emerald-hover: #115e59;
+    --keeper-emerald-active: #0d4f4a;
+    --keeper-primary-fg: #ffffff;
     --keeper-surface: #ffffff;
-    --keeper-fg: #1b2230;
-    --keeper-canvas: #f8f9fb;
-    --keeper-elevated: #f1f3f7;
-    --keeper-line: rgba(27, 34, 48, 0.13);
-    --keeper-card-line: rgba(27, 34, 48, 0.20);
-    --keeper-muted: #606878;
-    --keeper-accent: #3659cf;
-    --keeper-accent-bg: rgba(69, 109, 231, 0.09);
-    --keeper-accent-border: rgba(69, 109, 231, 0.30);
-    --keeper-selection: rgba(69, 109, 231, 0.20);
-    --keeper-success: #22845d;
-    --keeper-success-bg: rgba(49, 167, 119, 0.12);
-    --keeper-success-border: rgba(49, 167, 119, 0.36);
-    --keeper-warning: #976d24;
-    --keeper-warning-bg: rgba(179, 132, 54, 0.12);
-    --keeper-warning-border: rgba(179, 132, 54, 0.36);
-    --keeper-failure: #bc3e4d;
-    --keeper-failure-bg: rgba(212, 79, 94, 0.12);
-    --keeper-failure-border: rgba(212, 79, 94, 0.38);
-    --keeper-hover-surface: #eef1f6;
+    --keeper-fg: #14181d;
+    --keeper-canvas: #f6f6f3;
+    --keeper-elevated: #efefe9;
+    --keeper-line: rgba(15, 23, 32, 0.085);
+    --keeper-card-line: rgba(15, 23, 32, 0.15);
+    --keeper-muted: #4e5865;
+    --keeper-accent: #0f766e;
+    --keeper-accent-bg: rgba(15, 118, 110, 0.095);
+    --keeper-accent-border: rgba(15, 118, 110, 0.24);
+    --keeper-selection: rgba(15, 118, 110, 0.16);
+    --keeper-success: #116b55;
+    --keeper-success-bg: #ecf7f4;
+    --keeper-success-border: rgba(17, 107, 85, 0.28);
+    --keeper-warning: #9a5b07;
+    --keeper-warning-bg: #fef5e7;
+    --keeper-warning-border: rgba(180, 109, 9, 0.22);
+    --keeper-failure: #b9382c;
+    --keeper-failure-bg: rgba(185, 56, 44, 0.08);
+    --keeper-failure-border: rgba(185, 56, 44, 0.22);
+    --keeper-hover-surface: #f3f4f1;
     --keeper-input-bg: #ffffff;
-    --keeper-scrollbar-thumb: rgba(27, 34, 48, 0.22);
-    --keeper-scrollbar-thumb-hover: rgba(27, 34, 48, 0.36);
-    --keeper-shadow: 0 12px 32px rgba(15, 23, 42, 0.14);
+    --keeper-scrollbar-thumb: rgba(15, 23, 32, 0.20);
+    --keeper-scrollbar-thumb-hover: rgba(15, 23, 32, 0.34);
+    --keeper-shadow: 0 12px 32px rgba(15, 23, 32, 0.09), 0 2px 6px rgba(15, 23, 32, 0.04);
   }
 }
 
@@ -203,14 +210,13 @@ body {
   width: 26px;
   height: 26px;
   border-radius: 7px;
-  background: var(--keeper-cobalt-mark);
-  color: #ffffff;
+  background: transparent;
   flex-shrink: 0;
 }
 
 .keeper-brand-mark-lg {
-  width: 42px;
-  height: 42px;
+  width: 44px;
+  height: 44px;
   border-radius: 11px;
 }
 
@@ -332,20 +338,20 @@ body {
 }
 
 .keeper-btn-primary {
-  background: var(--keeper-cobalt-mark);
-  border-color: var(--keeper-cobalt-mark);
-  color: #ffffff;
+  background: var(--keeper-emerald);
+  border-color: var(--keeper-emerald);
+  color: var(--keeper-primary-fg);
   font-weight: 700;
 }
 
 .keeper-btn-primary:hover:not(:disabled) {
-  background: var(--keeper-cobalt-hover);
-  border-color: var(--keeper-cobalt-hover);
+  background: var(--keeper-emerald-hover);
+  border-color: var(--keeper-emerald-hover);
 }
 
 .keeper-btn-primary:active:not(:disabled) {
-  background: var(--keeper-cobalt-active);
-  border-color: var(--keeper-cobalt-active);
+  background: var(--keeper-emerald-active);
+  border-color: var(--keeper-emerald-active);
 }
 
 .keeper-btn-block {
@@ -493,7 +499,7 @@ body {
   height: 24px;
   border-radius: 50%;
   border: 2.5px solid var(--keeper-line);
-  border-top-color: var(--keeper-cobalt);
+  border-top-color: var(--keeper-emerald);
   animation: keeper-spin 0.8s linear infinite;
 }
 
@@ -880,7 +886,7 @@ body {
 .keeper-input:focus,
 .keeper-select:focus,
 .keeper-textarea:focus {
-  border-color: var(--keeper-cobalt);
+  border-color: var(--keeper-emerald);
 }
 
 .keeper-input:disabled,
