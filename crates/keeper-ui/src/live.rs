@@ -5495,18 +5495,18 @@ pub fn start_mcp_connect_bridge(
 
     let broker_endpoint = service.config().broker_endpoint.clone();
     let project_profiles_dir = service.config().data_dir.join("project-profiles");
-    let (connect_endpoint, is_explicit_override) = match service
+    let connect_endpoint_override = service
         .config()
         .connect_endpoint
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        Some(explicit) => (explicit.to_owned(), true),
-        None => (
-            LiveWorkspaceConfig::default_connect_endpoint(&service.config().data_dir)?,
-            false,
-        ),
+        .map(str::to_owned);
+    #[cfg(windows)]
+    let is_explicit_override = connect_endpoint_override.is_some();
+    let connect_endpoint = match connect_endpoint_override {
+        Some(explicit) => explicit,
+        None => LiveWorkspaceConfig::default_connect_endpoint(&service.config().data_dir)?,
     };
 
     // When installed via MSI, the OS-isolated `NT SERVICE\KeeperRunner` Windows service owns

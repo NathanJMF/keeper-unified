@@ -1630,7 +1630,7 @@ impl ScopedBroker {
                     totp: totp_val,
                     extra_protected_attrs,
                     allowed_origins: spec.allowed_origins.clone(),
-                    tier: "proxy".to_owned(),
+                    tier: "broker".to_owned(),
                 };
 
                 let _sync_guard = self.lock_vault_sync(vault_id).await;

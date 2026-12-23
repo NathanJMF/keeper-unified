@@ -4221,9 +4221,9 @@ fn create_owner_credential_in_db(
         }
     }
 
-    if tier != "proxy" {
+    if tier != "broker" && tier != "proxy" {
         return Err(VaultError::InvalidInput(
-            "CreateOwnerCredential requires tier to be 'proxy'.".to_string(),
+            "CreateOwnerCredential requires tier to be 'broker' or 'proxy'.".to_string(),
         ));
     }
 
@@ -4335,7 +4335,7 @@ fn create_owner_credential_in_db(
         &canonical_origins.join(","),
         false,
     );
-    set_entry_field(&mut entry, POLICY_ATTR_TIER, "proxy", false);
+    set_entry_field(&mut entry, POLICY_ATTR_TIER, tier, false);
 
     let entry_id = entry.uuid;
     current.entries.push(entry);

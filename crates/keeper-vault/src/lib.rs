@@ -1484,7 +1484,7 @@ mod tests {
             totp: Some(SecretText::new("JBSWY3DPEHPK3PXP")),
             extra_protected_attrs: vec![("api_key".to_string(), SecretText::new("ak_live_999"))],
             allowed_origins: vec!["https://api.example.com".to_string()],
-            tier: "proxy".to_string(),
+            tier: "broker".to_string(),
         };
 
         // Defense-in-depth: agent edit MUST be rejected in-process.
@@ -1515,7 +1515,7 @@ mod tests {
         );
         assert_eq!(
             created.policy_hints.tier,
-            Some(keeper_core::uri::PreferredTier::Proxy)
+            Some(keeper_core::uri::PreferredTier::Broker)
         );
         assert_eq!(
             reopened.entry_password(entry_id).unwrap().as_str(),
@@ -1561,6 +1561,31 @@ mod tests {
             .filter(|e| e.group_path == vec!["Business", "Hosting"] && e.title == "Cloud Hosting")
             .collect();
         assert_eq!(hosting_entries.len(), 2);
+        let created2 = outcome2
+            .snapshot
+            .entries
+            .iter()
+            .find(|e| e.id == outcome2.id)
+            .unwrap();
+        assert_eq!(
+            created2.policy_hints.tier,
+            Some(keeper_core::uri::PreferredTier::Proxy)
+        );
+
+        // Reject tier = "run" (CreateOwnerCredential must never enable autonomous Tier 2).
+        let bad_tier = VaultEditSpec::CreateOwnerCredential {
+            group_path: vec!["Work".to_string()],
+            title: "Bad Tier".to_string(),
+            username: None,
+            password: Some(SecretText::new("pw")),
+            url: None,
+            notes: None,
+            totp: None,
+            extra_protected_attrs: Vec::new(),
+            allowed_origins: vec!["https://api.example.com".to_string()],
+            tier: "run".to_string(),
+        };
+        assert!(vault2.stage_edit(&bad_tier, false).is_err());
 
         // Reject invalid extra_protected_attrs (standard KDBX keys & immutable policy keys) and Recycle Bin.
         for bad_key in [

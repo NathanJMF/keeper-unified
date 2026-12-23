@@ -253,6 +253,20 @@ fn setup_env() -> TestEnv {
     }
 }
 
+#[cfg(windows)]
+fn trusted_non_interpreter_command() -> Vec<String> {
+    vec![r"C:\Windows\System32\whoami.exe".to_owned()]
+}
+
+#[cfg(not(windows))]
+fn trusted_non_interpreter_command() -> Vec<String> {
+    if std::path::Path::new("/usr/bin/true").is_file() {
+        vec!["/usr/bin/true".to_owned()]
+    } else {
+        vec!["/bin/true".to_owned()]
+    }
+}
+
 fn caller_ctx(uid: i64, client_key: &str) -> BrokerRequestContext {
     BrokerRequestContext {
         caller: CallerIdentity { uid, os_sid: None },
@@ -434,11 +448,110 @@ async fn path1_request_vault_credential_lifecycle_rollback_atomic_save_and_confl
     assert_eq!(e.policy_hints.origins, vec!["https://api.example.com:443/"]);
     assert_eq!(
         e.policy_hints.tier,
-        Some(keeper_core::uri::PreferredTier::Proxy)
+        Some(keeper_core::uri::PreferredTier::Broker)
     );
     assert_eq!(
         reopened.entry_password(e.id).unwrap().as_str(),
         "S3cret!VaultPass"
+    );
+
+    // 6. Newly created Path 1 entry (`keeper.tier=broker`) MUST:
+    //    (a) succeed on Tier-3 `next_mint_secret_ref --consumer fish` in headless autonomous mode, AND
+    //    (b) STILL be blocked from autonomous Tier-2 `next_run_command`!
+    scoped
+        .set_vault_autonomous_mode(env.vault_id, true)
+        .unwrap();
+    let fish_exe = if cfg!(windows) {
+        PathBuf::from(r"C:\Program Files\Fish\fish-runtime.exe")
+    } else {
+        PathBuf::from("/opt/fish/fish-runtime")
+    };
+    let (_fish_summary, fish_secret) = scoped
+        .consumer_store()
+        .pair_consumer_with_scope("fish", &fish_exe, ConsumerScope::AutonomousOnly)
+        .unwrap();
+
+    let pw_uri = field_uris["password"].as_str().unwrap().to_owned();
+    let minted_resp = env
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "next_mint_secret_ref",
+                "uri": pw_uri,
+                "consumer_id": "fish",
+                "origin": "https://api.example.com",
+                "ttl_secs": 120
+            }),
+            ctx.clone(),
+        )
+        .await;
+    let secret_ref = minted_resp["secret_ref"]
+        .as_str()
+        .unwrap_or_else(|| panic!("Path 1 entry must allow autonomous fish mint_secret_ref in headless mode: {minted_resp}"))
+        .to_owned();
+    assert!(secret_ref.starts_with("kpref_"));
+    assert_eq!(minted_resp["field"], "password");
+
+    // Redeem minted ref via Fish Consumer Pipe to verify the real secret value is delivered.
+    let fish_peer = PeerIdentity {
+        pid: 4243,
+        sid: "S-1-5-21-1000".to_owned(),
+        exe_path: Some(fish_exe),
+        appcontainer_sid: None,
+    };
+    let redeemed = scoped.handle_consumer_request(
+        &fish_peer,
+        &json!({
+            "version": 1,
+            "operation": "consumer_redeem_secret_ref",
+            "consumer_id": "fish",
+            "consumer_secret": fish_secret.as_str(),
+            "origin": "https://api.example.com",
+            "secret_ref": secret_ref
+        }),
+    );
+    assert_eq!(redeemed["ok"], true);
+    assert_eq!(redeemed["value_b64"], "UzNjcmV0IVZhdWx0UGFzcw==");
+
+    // Tier-2 `next_run_command` MUST STILL refuse autonomous auto-approval for `PreferredTier::Broker`:
+    // In headless mode this fails closed with `declined`...
+    let headless_tier2 = env
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "next_run_command",
+                "command": trusted_non_interpreter_command(),
+                "env": { "DEPLOY_PASS": pw_uri },
+                "wait_timeout_sec": 0
+            }),
+            ctx.clone(),
+        )
+        .await;
+    assert_eq!(
+        headless_tier2["error"], "declined",
+        "Path 1 entry (keeper.tier=broker) must block autonomous Tier-2 run_command in headless mode: {headless_tier2}"
+    );
+
+    // ...and even in interactive mode it must fall through to `pending_approval` (never auto-approve).
+    scoped.set_headless_mode(false);
+    let interactive_tier2 = env
+        .service
+        .dispatch(
+            json!({
+                "version": 1,
+                "operation": "next_run_command",
+                "command": trusted_non_interpreter_command(),
+                "env": { "DEPLOY_PASS": pw_uri },
+                "wait_timeout_sec": 0
+            }),
+            ctx.clone(),
+        )
+        .await;
+    assert_eq!(
+        interactive_tier2["status"], "pending_approval",
+        "Path 1 entry (keeper.tier=broker) must never auto-approve Tier-2 run_command: {interactive_tier2}"
     );
 }
 

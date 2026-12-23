@@ -1008,7 +1008,7 @@
 
     if (prompt.kind === "vault_credential" && prompt.vault_credential) {
       addRow("Folder path", String(prompt.vault_credential.group_path || ""));
-      addRow("Policy", "keeper.tier=proxy");
+      addRow("Policy", "keeper.tier=broker");
     } else if (prompt.kind === "ephemeral_secret" && prompt.ephemeral) {
       const ttl = Number(prompt.ephemeral.ttl_sec) || 120;
       addRow("Secret TTL", ttl + "s (RAM-only, single-use)");

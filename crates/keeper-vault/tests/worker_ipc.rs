@@ -561,7 +561,7 @@ async fn live_worker_create_owner_credential_succeeds_for_owner_and_blocks_agent
         )),
         extra_protected_attrs: vec![("api_token".to_string(), SecretText::new("tok_worker_42"))],
         allowed_origins: vec!["https://deploy.example.com".to_string()],
-        tier: "proxy".to_string(),
+        tier: "broker".to_string(),
     };
 
     // Worker MUST reject CreateOwnerCredential on AgentEdit.
@@ -589,7 +589,7 @@ async fn live_worker_create_owner_credential_succeeds_for_owner_and_blocks_agent
     );
     assert_eq!(
         created.policy_hints.tier,
-        Some(keeper_core::uri::PreferredTier::Proxy)
+        Some(keeper_core::uri::PreferredTier::Broker)
     );
 
     // Verify secrets via worker secret_for_action and reopened KDBX.
