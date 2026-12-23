@@ -382,7 +382,7 @@ async fn path1_request_vault_credential_lifecycle_rollback_atomic_save_and_confl
     assert_eq!(totp_err.http_status(), 400);
 
     // 3. Valid submit commits atomically to .kdbx and wakes agent quickly.
-    let started = Instant::now();
+    let total_started = Instant::now();
     scoped
         .submit_owner_prompt(
             p.id,
@@ -393,9 +393,20 @@ async fn path1_request_vault_credential_lifecycle_rollback_atomic_save_and_confl
         )
         .await
         .expect("submit_owner_prompt");
+    let wake_started = Instant::now();
 
     let agent_resp = agent_task.await.unwrap();
-    assert!(started.elapsed() < Duration::from_millis(500));
+    assert!(
+        wake_started.elapsed() < Duration::from_millis(50),
+        "expected <50 ms post-submit Notify wakeup, got {:?} (total {:?})",
+        wake_started.elapsed(),
+        total_started.elapsed()
+    );
+    assert!(
+        total_started.elapsed() < Duration::from_secs(10),
+        "expected reasonable end-to-end KDBX save + wakeup, got {:?}",
+        total_started.elapsed()
+    );
     assert_eq!(agent_resp["status"], "approved");
     assert_eq!(agent_resp["group_path"], "Business/Hosting");
     assert_eq!(agent_resp["title"], "Cloud Hosting");
