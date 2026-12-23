@@ -129,6 +129,11 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
     onMoveEntryToVault && vault && allVaults.some((v) => v.id !== vault.id),
   );
 
+  const vaultId = vault?.id ?? null;
+  const vaultLocked = vault?.locked ?? true;
+  const drawerDetailId = drawerDetail?.id ?? null;
+  const drawerDetailVaultId = drawerDetail?.vault_id ?? null;
+
   useEffect(() => {
     unlockSessionRef.current += 1;
     setUnlockOpen(false);
@@ -137,17 +142,17 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
     setUnlockBusy(false);
     setVaultActionError(null);
     setMovingEntry(null);
-  }, [vault?.id]);
+  }, [vaultId]);
 
   useEffect(() => {
-    if (!vault || vault.locked) {
+    if (!vaultId || vaultLocked) {
       setMovingEntry(null);
     }
-  }, [vault?.id, vault?.locked]);
+  }, [vaultId, vaultLocked]);
 
   useEffect(() => {
-    if (!drawerDetail) return;
-    if (!vault || vault.locked || vault.id !== drawerDetail.vault_id) {
+    if (!drawerDetailId || !drawerDetailVaultId) return;
+    if (!vaultId || vaultLocked || vaultId !== drawerDetailVaultId) {
       setDrawerDetail(null);
       setSelectedEntryId(null);
       return;
@@ -157,7 +162,7 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
     }
     drawerRefreshRef.current = refreshVersion;
     let cancelled = false;
-    void onLoadDetail(drawerDetail.vault_id, drawerDetail.id)
+    void onLoadDetail(drawerDetailVaultId, drawerDetailId)
       .then((fresh) => {
         if (!cancelled) {
           setDrawerDetail(fresh);
@@ -172,7 +177,7 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [refreshVersion, vault?.id, vault?.locked, drawerDetail?.id, drawerDetail?.vault_id, onLoadDetail]);
+  }, [refreshVersion, vaultId, vaultLocked, drawerDetailId, drawerDetailVaultId, onLoadDetail]);
 
   const handleSort = (col: SortColumn) => {
     if (sortCol !== col) {
@@ -594,7 +599,7 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
           </div>
         ) : (
           <div className="keeper-table-scroll">
-            <table className="keeper-table">
+            <table className="keeper-table keeper-vault-table">
               <thead>
                 <tr>
                   <th className="sortable" onClick={() => handleSort("created_at")}>
@@ -617,7 +622,7 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
                   <th className="sortable" onClick={() => handleSort("url")}>
                     URL{sortArrow("url")}
                   </th>
-                  {canMoveAcrossVaults && <th style={{ width: 92 }}>Actions</th>}
+                  {canMoveAcrossVaults && <th style={{ width: 82 }}>Actions</th>}
                 </tr>
               </thead>
               <tbody>
@@ -627,24 +632,38 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
                     className={selectedEntryId === row.id ? "selected" : undefined}
                     onClick={() => openEntry(row)}
                   >
-                    <td className="keeper-muted">{formatTableTime(row.created_at)}</td>
-                    <td className="keeper-muted">{formatTableTime(row.modified_at)}</td>
+                    <td className="keeper-muted keeper-col-date">{formatTableTime(row.created_at)}</td>
+                    <td className="keeper-muted keeper-col-date">{formatTableTime(row.modified_at)}</td>
                     {!selectedGroup && (
-                      <td className="keeper-muted">{row.group_path.join(" / ") || "Top Level"}</td>
+                      <td
+                        className="keeper-muted keeper-col-folder"
+                        title={row.group_path.join(" / ") || "Top Level"}
+                      >
+                        {row.group_path.join(" / ") || "Top Level"}
+                      </td>
                     )}
-                    <td style={{ fontWeight: 600 }}>
-                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <td className="keeper-col-title">
+                      <span className="keeper-col-title-inner">
                         <KeyMarkIcon size={14} />
-                        {row.title || "(Untitled entry)"}
+                        <span
+                          className="keeper-col-title-text"
+                          title={row.title || "(Untitled entry)"}
+                        >
+                          {row.title || "(Untitled entry)"}
+                        </span>
                         {row.has_totp && (
-                          <span className="keeper-badge accent" style={{ fontSize: 10.5, padding: "1px 5px" }}>
+                          <span className="keeper-badge accent" style={{ fontSize: 10.5, padding: "1px 5px", flexShrink: 0 }}>
                             TOTP
                           </span>
                         )}
                       </span>
                     </td>
-                    <td className="keeper-muted">{row.username || "—"}</td>
-                    <td className="keeper-muted">{row.url || "—"}</td>
+                    <td className="keeper-muted keeper-col-user" title={row.username || undefined}>
+                      {row.username || "—"}
+                    </td>
+                    <td className="keeper-muted keeper-col-url" title={row.url || undefined}>
+                      {row.url || "—"}
+                    </td>
                     {canMoveAcrossVaults && (
                       <td onClick={(e) => e.stopPropagation()}>
                         <button

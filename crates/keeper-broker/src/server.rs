@@ -607,21 +607,30 @@ impl BrokerServer {
                 _ => 0,
             })
             .min(300);
-        let wait_timeout = obj
-            .get("wait_timeout_sec")
-            .and_then(Value::as_u64)
-            .unwrap_or(match op {
-                "next_http_request"
-                | "next_proxy_run"
-                | "next_run_command"
-                | "next_mint_secret_ref"
-                | "next_ssh_exec"
-                | "next_ssh_upload"
-                | "next_ssh_download"
-                | "next_vault_edit" => crate::next::DEFAULT_WAIT_TIMEOUT_SECS,
-                _ => 0,
-            })
-            .min(crate::next::MAX_WAIT_TIMEOUT_SECS);
+        let wait_timeout = if matches!(
+            op,
+            "next_request_vault_credential" | "next_prompt_ephemeral_secret"
+        ) {
+            obj.get("wait_timeout_sec")
+                .and_then(Value::as_u64)
+                .unwrap_or(crate::prompts::OWNER_PROMPT_DEFAULT_WAIT_SECS)
+                .min(crate::prompts::OWNER_PROMPT_MAX_WAIT_SECS)
+        } else {
+            obj.get("wait_timeout_sec")
+                .and_then(Value::as_u64)
+                .unwrap_or(match op {
+                    "next_http_request"
+                    | "next_proxy_run"
+                    | "next_run_command"
+                    | "next_mint_secret_ref"
+                    | "next_ssh_exec"
+                    | "next_ssh_upload"
+                    | "next_ssh_download"
+                    | "next_vault_edit" => crate::next::DEFAULT_WAIT_TIMEOUT_SECS,
+                    _ => 0,
+                })
+                .min(crate::next::MAX_WAIT_TIMEOUT_SECS)
+        };
         let computed = Duration::from_secs(
             exec_timeout
                 .saturating_add(wait_timeout)

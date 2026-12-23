@@ -3,9 +3,11 @@
 
 pub mod console;
 pub mod consumers;
+pub mod ephemeral;
 pub mod error;
 pub mod guest;
 pub mod next;
+pub mod prompts;
 pub mod scoped;
 pub mod secret_ref;
 pub mod server;
@@ -27,22 +29,35 @@ pub use consumers::{
     ConsumerStore, ConsumerStoreError, ConsumerWireError, PairedConsumerSummary,
     CONSUMERS_FILE_NAME, CONSUMER_PING_OPERATION, CONSUMER_REDEEM_OPERATION,
 };
+pub use ephemeral::{
+    ConsumedEphemeral, EphemeralError, EphemeralKind, EphemeralSecretStore, InsertedEphemeral,
+    EPHEMERAL_SECRET_TTL_SECS, MAX_LIVE_EPHEMERAL_SECRETS,
+};
 pub use error::{protocol_error_to_json, BrokerError, BrokerResult};
 pub use guest::{GuestAccess, GUEST_JOB_SECONDS, MAX_GUEST_JOBS, MAX_JOBS_PER_TOKEN};
 pub use next::{
     NextApprovalDecision, NextApprovalQueue, NextApprovalStatus, NextPendingApproval,
     DEFAULT_WAIT_TIMEOUT_SECS, MAX_WAIT_TIMEOUT_SECS, NEXT_APPROVAL_TTL_SECS, NEXT_OPERATIONS,
 };
+pub use prompts::{
+    ClaimedOwnerPrompt, EphemeralSecretPromptSpec, OwnerPromptDto, OwnerPromptEphemeralDto,
+    OwnerPromptError, OwnerPromptOutcome, OwnerPromptQueue, OwnerPromptSpec, OwnerPromptState,
+    OwnerPromptStatusLookup, OwnerPromptSubmission, OwnerPromptVaultCredentialDto,
+    OwnerPromptVaultDto, OwnerPromptWaitResult, OwnerPromptsListDto, VaultCredentialPromptSpec,
+    MAX_PENDING_OWNER_PROMPTS, OWNER_PROMPT_DEFAULT_WAIT_SECS, OWNER_PROMPT_MAX_WAIT_SECS,
+    OWNER_PROMPT_TTL_SECS,
+};
 pub use scoped::{
     access_details, convert_owner_snapshot, BrokerRequestContext, BrokerState,
     BrokerVaultReloadStatus, CallerIdentity, CommandOutcome, CommandRequest, CommandRunner,
     SandboxCommandRunner, ScopedBroker, BROKER_RATE_LIMIT, COMMAND_SEMAPHORE_LIMIT,
-    DEFAULT_OPPORTUNISTIC_RELOAD_COOLDOWN, DEFAULT_VAULT_RELOAD_POLL_INTERVAL,
-    RATE_LIMIT_WINDOW_SECS, TOKEN_RATE_LIMIT,
+    DEFAULT_EPHEMERAL_PURGE_INTERVAL, DEFAULT_OPPORTUNISTIC_RELOAD_COOLDOWN,
+    DEFAULT_VAULT_RELOAD_POLL_INTERVAL, RATE_LIMIT_WINDOW_SECS, TOKEN_RATE_LIMIT,
 };
 pub use secret_ref::{
-    ConsumerRegistry, MintedSecretRef, RedeemedSecretRef, SecretRefError, SecretRefStore,
-    DEFAULT_SECRET_REF_TTL_SECS, MAX_SECRET_REF_TTL_SECS, SECRET_REF_PREFIX,
+    ConsumerRegistry, MintedSecretRef, RedeemedSecretRef, SecretRefError, SecretRefMeta,
+    SecretRefSource, SecretRefStore, DEFAULT_SECRET_REF_TTL_SECS, MAX_SECRET_REF_TTL_SECS,
+    SECRET_REF_PREFIX,
 };
 pub use server::{BrokerServer, BrokerServerConfig, BrokerService, PeerCallerMapping};
 pub use ssh::{SshAccess, MAX_SSH_DOWNLOAD_BYTES, MAX_SSH_PERMITS};

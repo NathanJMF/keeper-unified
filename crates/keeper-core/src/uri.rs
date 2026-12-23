@@ -17,6 +17,13 @@ use crate::origin::{Destination, Scheme};
 /// URI scheme prefix for canonical Keeper secret URIs.
 pub const KP_URI_SCHEME: &str = "kp://";
 
+/// URI scheme prefix for RAM-only single-use ephemeral secret URIs (`kp-eph://<uuid>`).
+pub const KP_EPH_URI_SCHEME: &str = "kp-eph://";
+
+/// Built-in credential field names accepted by `request_vault_credential` (Appendix A.5).
+pub const BUILTIN_CREDENTIAL_FIELDS: &[&str] =
+    &["username", "password", "token", "totp", "url", "notes"];
+
 /// KeePass tag/attribute marking an entry or group completely hidden from AI agents.
 pub const AGENT_DENY_TAG: &str = "agent:deny";
 
@@ -70,8 +77,14 @@ pub enum UriError {
     InvalidPercentEncoding(String),
     #[error("invalid kp://id/<vault_uuid>/<entry_uuid> UUID URI: {0}")]
     InvalidIdUri(String),
+    #[error("invalid kp-eph://<uuid> ephemeral secret URI: {0}")]
+    InvalidEphemeralUri(String),
     #[error("unsupported or malformed URI field fragment '#{0}'")]
     InvalidField(String),
+    #[error("invalid group path: {0}")]
+    InvalidGroupPath(String),
+    #[error("invalid credential field name '{0}'")]
+    InvalidCredentialFieldName(String),
 }
 
 /// Secret field selector (`#<field>`) on a [`SecretUri`]. Defaults to `Password`.
@@ -367,6 +380,149 @@ impl<'de> Deserialize<'de> for SecretUri {
     }
 }
 
+/// Strict RAM-only ephemeral secret URI (`kp-eph://<canonical-lowercase-uuid>`).
+///
+/// Rejects paths, queries, fragments, non-canonical UUID formatting, and control characters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EphemeralSecretUri {
+    id: Uuid,
+}
+
+impl EphemeralSecretUri {
+    /// Constructs an [`EphemeralSecretUri`] from an existing [`Uuid`].
+    pub const fn new(id: Uuid) -> Self {
+        Self { id }
+    }
+
+    /// Returns the underlying [`Uuid`].
+    pub const fn id(&self) -> Uuid {
+        self.id
+    }
+
+    /// Strictly parses `kp-eph://<canonical-uuid>` (no path, query, or fragment).
+    pub fn parse(raw: &str) -> Result<Self, UriError> {
+        if raw.is_empty() || raw.len() > 2048 {
+            return Err(UriError::InvalidLength);
+        }
+        if !raw.chars().all(is_printable_char) {
+            return Err(UriError::ControlCharacters);
+        }
+        let Some(after_scheme) = raw.strip_prefix(KP_EPH_URI_SCHEME) else {
+            return Err(UriError::InvalidScheme);
+        };
+        if after_scheme.contains('/')
+            || after_scheme.contains('?')
+            || after_scheme.contains('#')
+            || after_scheme.contains('\\')
+            || after_scheme.contains(' ')
+        {
+            return Err(UriError::InvalidEphemeralUri(
+                "ephemeral URI must not contain path, query, fragment, or whitespace".into(),
+            ));
+        }
+        let uuid = Uuid::parse_str(after_scheme)
+            .map_err(|_| UriError::InvalidEphemeralUri(format!("invalid UUID '{after_scheme}'")))?;
+        let canonical = uuid.hyphenated().to_string();
+        if after_scheme != canonical {
+            return Err(UriError::InvalidEphemeralUri(
+                "UUID must be in canonical lowercase hyphenated format".into(),
+            ));
+        }
+        Ok(Self { id: uuid })
+    }
+
+    /// Formats the canonical `kp-eph://<uuid>` string.
+    pub fn to_uri_string(&self) -> String {
+        format!("{KP_EPH_URI_SCHEME}{}", self.id.hyphenated())
+    }
+}
+
+impl fmt::Display for EphemeralSecretUri {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_uri_string())
+    }
+}
+
+impl FromStr for EphemeralSecretUri {
+    type Err = UriError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl Serialize for EphemeralSecretUri {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_uri_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for EphemeralSecretUri {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Self::parse(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Union URI type permitted exclusively by Tier-1 tools (`http_request`, `proxy_run`,
+/// `ssh_exec`, `mint_secret_ref`). Tier-2 `run_command` strictly rejects `kp-eph://`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Tier1SecretUri {
+    Vault(SecretUri),
+    Ephemeral(EphemeralSecretUri),
+}
+
+impl Tier1SecretUri {
+    /// Parses either a `kp://...` vault URI or a `kp-eph://<uuid>` ephemeral URI.
+    pub fn parse(raw: &str) -> Result<Self, UriError> {
+        if raw.starts_with(KP_EPH_URI_SCHEME) {
+            EphemeralSecretUri::parse(raw).map(Self::Ephemeral)
+        } else {
+            SecretUri::parse(raw).map(Self::Vault)
+        }
+    }
+
+    /// Formats the canonical URI string.
+    pub fn to_uri_string(&self) -> String {
+        match self {
+            Self::Vault(u) => u.to_uri_string(),
+            Self::Ephemeral(u) => u.to_uri_string(),
+        }
+    }
+
+    /// Returns `true` when this URI points to a RAM-only ephemeral secret.
+    pub const fn is_ephemeral(&self) -> bool {
+        matches!(self, Self::Ephemeral(_))
+    }
+}
+
+impl fmt::Display for Tier1SecretUri {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_uri_string())
+    }
+}
+
+impl FromStr for Tier1SecretUri {
+    type Err = UriError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl Serialize for Tier1SecretUri {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_uri_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for Tier1SecretUri {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Self::parse(&s).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Percent-encodes URI-structural characters (`/`, `#`, `%`, space, and control chars) inside a segment
 /// while keeping human-readable UTF-8 characters intact.
 pub fn percent_encode_segment(input: &str) -> String {
@@ -598,6 +754,162 @@ fn parse_nonzero_port(raw: &str, full: &str) -> Result<u16, PolicyOriginError> {
         ));
     }
     Ok(port)
+}
+
+/// Validates and normalizes an origin accepted by owner credential/ephemeral prompts.
+///
+/// Delegates to [`validate_policy_origin`] and restricts schemes strictly to `https://`,
+/// `ssh://`, and loopback-only `http://(localhost|127.0.0.1|[::1])` (rejecting `tcp://` and
+/// remote cleartext `http://`).
+pub fn validate_prompt_origin(raw: &str) -> Result<String, PolicyOriginError> {
+    let normalized = validate_policy_origin(raw)?;
+    if normalized.starts_with("https://")
+        || normalized.starts_with("ssh://")
+        || normalized.starts_with("http://")
+    {
+        Ok(normalized)
+    } else {
+        Err(PolicyOriginError::UnsupportedScheme(raw.trim().to_owned()))
+    }
+}
+
+fn is_forbidden_bidi_or_zero_width(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x061C | 0x180E | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x2069 | 0xFEFF
+    )
+}
+
+/// Sanitizes agent-supplied display text (`title`, `reason`, etc.) for owner UI surfaces.
+///
+/// Strips bidi-control (`U+061C`, `U+180E`, `U+2028..=U+202E`, `U+2060..=U+2069`),
+/// zero-width (`U+200B..=U+200F`, `U+FEFF`), and ASCII/C1 control characters (`0x00..=0x1F`,
+/// `0x7F..=0x9F`), collapsing runs of whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`) into single
+/// ASCII spaces, trimming ends, and truncating to `max_chars` Unicode scalar values.
+pub fn sanitize_agent_display_text(input: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(input.len().min(max_chars));
+    let mut pending_space = false;
+    let mut count = 0usize;
+
+    for ch in input.chars() {
+        if is_forbidden_bidi_or_zero_width(ch) {
+            continue;
+        }
+        if matches!(ch, ' ' | '\t' | '\n' | '\r') {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if ch.is_control() || !is_printable_char(ch) {
+            continue;
+        }
+        if pending_space {
+            if count >= max_chars {
+                break;
+            }
+            out.push(' ');
+            count += 1;
+            pending_space = false;
+        }
+        if count >= max_chars {
+            break;
+        }
+        out.push(ch);
+        count += 1;
+    }
+
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Validates a `/`-separated KeePass target group path (1..=8 segments, 1..=64 chars each).
+///
+/// Rejects empty paths, leading/trailing `/`, empty segments, backslashes, `.` / `..`,
+/// `"Recycle Bin"` (case-insensitive), ASCII/C1 control characters, and bidi/zero-width marks.
+pub fn validate_group_path(raw: &str) -> Result<Vec<String>, UriError> {
+    if raw.is_empty() || raw.starts_with('/') || raw.ends_with('/') {
+        return Err(UriError::InvalidGroupPath(
+            "group_path must be a non-empty '/'-separated path without leading or trailing '/'"
+                .into(),
+        ));
+    }
+    if raw.contains('\\') {
+        return Err(UriError::InvalidGroupPath(
+            "group_path must use '/' separators and must not contain '\\'".into(),
+        ));
+    }
+
+    let raw_segments: Vec<&str> = raw.split('/').collect();
+    if raw_segments.is_empty() || raw_segments.len() > 8 {
+        return Err(UriError::InvalidGroupPath(
+            "group_path must contain between 1 and 8 segments".into(),
+        ));
+    }
+
+    let mut segments = Vec::with_capacity(raw_segments.len());
+    for seg in raw_segments {
+        let char_len = seg.chars().count();
+        if char_len == 0 || char_len > 64 {
+            return Err(UriError::InvalidGroupPath(
+                "each group_path segment must be between 1 and 64 characters".into(),
+            ));
+        }
+        if seg.trim().is_empty() || seg != seg.trim() {
+            return Err(UriError::InvalidGroupPath(
+                "group_path segments must not be blank or have leading/trailing whitespace".into(),
+            ));
+        }
+        if seg == "." || seg == ".." || seg.eq_ignore_ascii_case("Recycle Bin") {
+            return Err(UriError::InvalidGroupPath(format!(
+                "forbidden group_path segment '{seg}'"
+            )));
+        }
+        if seg.chars().any(|ch| {
+            ch.is_control() || is_forbidden_bidi_or_zero_width(ch) || !is_printable_char(ch)
+        }) {
+            return Err(UriError::InvalidGroupPath(
+                "group_path segment contains control, bidi, or non-printable characters".into(),
+            ));
+        }
+        segments.push(seg.to_owned());
+    }
+    Ok(segments)
+}
+
+/// Validates a `request_vault_credential` field name per Appendix A.5.
+///
+/// Accepts built-in field names (`username`, `password`, `token`, `totp`, `url`, `notes`)
+/// OR custom protected attribute names strictly matching `^[a-z][a-z0-9_]{1,31}$` excluding
+/// reserved/policy keys (`title`, `otp`, `totp_seed`, `totp_settings`, `agent_deny`, `keeper_*`).
+pub fn validate_credential_field_name(raw: &str) -> Result<String, UriError> {
+    if BUILTIN_CREDENTIAL_FIELDS.contains(&raw) {
+        return Ok(raw.to_owned());
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() < 2
+        || bytes.len() > 32
+        || !bytes[0].is_ascii_lowercase()
+        || !bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
+    {
+        return Err(UriError::InvalidCredentialFieldName(raw.to_owned()));
+    }
+    if matches!(
+        raw,
+        "title" | "otp" | "totp_seed" | "totp_settings" | "agent_deny"
+    ) || raw.starts_with("keeper_")
+        || is_immutable_policy_attribute(raw)
+    {
+        return Err(UriError::InvalidCredentialFieldName(raw.to_owned()));
+    }
+    Ok(raw.to_owned())
 }
 
 /// Parses a `.kdbx` `keeper.origins` custom attribute value (comma, semicolon, or whitespace separated)
@@ -876,5 +1188,176 @@ mod tests {
         assert!(tags_contain_agent_deny(&["work ; AGENT:DENY , prod"]));
         assert!(!tags_contain_agent_deny(&["work;prod", "agent:allow"]));
         assert!(!tags_contain_agent_deny(&["agent:deny-not"]));
+    }
+
+    #[test]
+    fn ephemeral_and_tier1_uri_parsing_enforces_strict_boundaries() {
+        let id = Uuid::new_v4();
+        let raw = format!("kp-eph://{}", id.hyphenated());
+
+        // SecretUri::parse MUST remain strictly kp://-only.
+        assert!(matches!(
+            SecretUri::parse(&raw),
+            Err(UriError::InvalidScheme)
+        ));
+
+        let eph = EphemeralSecretUri::parse(&raw).unwrap();
+        assert_eq!(eph.id(), id);
+        assert_eq!(eph.to_uri_string(), raw);
+
+        let tier1_eph = Tier1SecretUri::parse(&raw).unwrap();
+        assert_eq!(tier1_eph, Tier1SecretUri::Ephemeral(eph));
+        assert!(tier1_eph.is_ephemeral());
+        assert_eq!(tier1_eph.to_uri_string(), raw);
+
+        let tier1_vault = Tier1SecretUri::parse("kp://sandbox/Infra/Node01#password").unwrap();
+        assert!(!tier1_vault.is_ephemeral());
+
+        let upper = format!("kp-eph://{}", id.hyphenated().to_string().to_uppercase());
+        let simple = format!("kp-eph://{}", id.simple());
+        for bad in [
+            "",
+            "kp-eph://",
+            "kp-eph://not-a-uuid",
+            &upper,
+            &simple,
+            &format!("{raw}/extra"),
+            &format!("{raw}?q=1"),
+            &format!("{raw}#password"),
+            &format!("{raw} "),
+            "kp://id/11111111-1111-4111-8111-111111111111",
+        ] {
+            assert!(
+                EphemeralSecretUri::parse(bad).is_err(),
+                "expected EphemeralSecretUri rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_prompt_origin_allows_https_ssh_and_loopback_http_only() {
+        assert_eq!(
+            validate_prompt_origin("https://api.example.com").unwrap(),
+            "https://api.example.com:443/"
+        );
+        assert_eq!(
+            validate_prompt_origin("ssh://bastion.example:2222").unwrap(),
+            "ssh://bastion.example:2222"
+        );
+        assert_eq!(
+            validate_prompt_origin("http://127.0.0.1:8080").unwrap(),
+            "http://127.0.0.1:8080/"
+        );
+        assert_eq!(
+            validate_prompt_origin("http://localhost:3000/").unwrap(),
+            "http://localhost:3000/"
+        );
+        assert_eq!(
+            validate_prompt_origin("http://[::1]:9000").unwrap(),
+            "http://[::1]:9000/"
+        );
+
+        for bad in [
+            "tcp://192.0.2.10:5432",
+            "http://example.com:8080",
+            "http://192.0.2.10:8080",
+            "https://*.example.com",
+            "https://api.example.com/v1",
+            "ftp://files.example.com",
+        ] {
+            assert!(
+                validate_prompt_origin(bad).is_err(),
+                "expected validate_prompt_origin rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_agent_display_text_strips_bidi_zw_and_controls() {
+        let poisoned = " \u{202E}Cloud\u{200B}  Hosting\n\t\u{061C}\u{180E}\u{2066}\u{2069}\u{FEFF}\x00\x1B\u{0085}Account\u{2028}One ";
+        assert_eq!(
+            sanitize_agent_display_text(poisoned, 120),
+            "Cloud Hosting AccountOne"
+        );
+        assert_eq!(sanitize_agent_display_text("abcdef", 4), "abcd");
+        assert_eq!(sanitize_agent_display_text("abc def", 4), "abc");
+        assert_eq!(
+            sanitize_agent_display_text("   \x00\u{202E}\u{200B}  ", 10),
+            ""
+        );
+    }
+
+    #[test]
+    fn validate_group_path_enforces_depth_length_and_safety() {
+        assert_eq!(
+            validate_group_path("Business/Hosting").unwrap(),
+            vec!["Business", "Hosting"]
+        );
+        assert_eq!(validate_group_path("a/b/c/d/e/f/g/h").unwrap().len(), 8);
+        let seg64 = "x".repeat(64);
+        assert_eq!(validate_group_path(&seg64).unwrap(), vec![seg64]);
+
+        let seg65 = "x".repeat(65);
+        for bad in [
+            "",
+            "/Leading",
+            "Trailing/",
+            "A//B",
+            "A\\B",
+            "a/b/c/d/e/f/g/h/i",
+            &seg65,
+            ".",
+            "..",
+            "Work/..",
+            "Recycle Bin",
+            "Work/recycle bin/Sub",
+            "Work/Bad\u{202E}Name",
+            "Work/Bad\x07Name",
+            "Work/ LeadingSpace",
+        ] {
+            assert!(
+                validate_group_path(bad).is_err(),
+                "expected validate_group_path rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_credential_field_name_matches_appendix_a5() {
+        for ok in [
+            "username",
+            "password",
+            "token",
+            "totp",
+            "url",
+            "notes",
+            "api_key",
+            "account_id_2",
+            "a1",
+        ] {
+            assert_eq!(validate_credential_field_name(ok).unwrap(), ok);
+        }
+        for bad in [
+            "",
+            "a",
+            "1abc",
+            "ApiKey",
+            "api-key",
+            "title",
+            "otp",
+            "totp_seed",
+            "totp_settings",
+            "agent:deny",
+            "agent_deny",
+            "keeper.origins",
+            "keeper.tier",
+            "keeper_tier",
+            "a_very_long_custom_field_name_exceeding_32_chars",
+        ] {
+            assert!(
+                validate_credential_field_name(bad).is_err(),
+                "expected validate_credential_field_name rejection for {bad:?}"
+            );
+        }
     }
 }

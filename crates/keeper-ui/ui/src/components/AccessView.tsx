@@ -122,13 +122,13 @@ export function renderTierBadge(tierGroup: string, tierLabel: string): React.Rea
   return <span className="keeper-badge failure">Tier 4 · {tierLabel}</span>;
 }
 
-interface NextApprovalCardProps {
+export interface NextApprovalCardProps {
   card: NextPendingApprovalDto;
   autoFocusDeny: boolean;
   onDecide: (input: NextApprovalDecisionInput) => Promise<void>;
 }
 
-const NextApprovalCard: React.FC<NextApprovalCardProps> = ({ card, autoFocusDeny, onDecide }) => {
+export const NextApprovalCard: React.FC<NextApprovalCardProps> = ({ card, autoFocusDeny, onDecide }) => {
   const denyBtnRef = useRef<HTMLButtonElement | null>(null);
   const openedAtRef = useRef<number>(Date.now());
   const pointerProofRef = useRef<{ isTrusted: boolean; pointerType: string; ts: number } | null>(null);

@@ -533,6 +533,7 @@ pub async fn run_tier2_command(spec: RunCommandSpec) -> Result<RunCommandResult,
     };
 
     let mut cmd = tokio::process::Command::new(&program);
+    strip_keeper_env_vars(&mut cmd);
     cmd.args(&spec.command[1..]);
     if let Some(ref cwd) = spec.cwd {
         cmd.current_dir(cwd);
@@ -629,4 +630,70 @@ pub async fn run_tier2_command(spec: RunCommandSpec) -> Result<RunCommandResult,
         redacted_matches: out_matches + err_matches,
         timed_out,
     })
+}
+
+/// Strips all inherited `KEEPER_*` environment variables (case-insensitively) from a child
+/// command as defense-in-depth so no Keeper runtime configuration can ever leak to subprocesses.
+pub(crate) fn strip_keeper_env_vars(cmd: &mut tokio::process::Command) {
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_str()
+            .is_some_and(|s| s.to_ascii_uppercase().starts_with("KEEPER_"))
+        {
+            cmd.env_remove(&key);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn run_tier2_command_strips_inherited_keeper_env_vars() {
+        const SENTINEL_KEY: &str = "KEEPER_TEST_RUNNER_STRIP_SENTINEL";
+        const SENTINEL_VAL: &str = "must_not_leak_to_runner_child";
+        std::env::set_var(SENTINEL_KEY, SENTINEL_VAL);
+
+        let command = if cfg!(windows) {
+            vec![
+                "powershell".to_owned(),
+                "-NoProfile".to_owned(),
+                "-Command".to_owned(),
+                format!("Write-Output \"VAL=$($env:{SENTINEL_KEY})\""),
+            ]
+        } else {
+            vec![
+                "sh".to_owned(),
+                "-c".to_owned(),
+                format!("printf 'VAL=%s\\n' \"${{{SENTINEL_KEY}:-}}\""),
+            ]
+        };
+
+        let res = run_tier2_command(RunCommandSpec {
+            command,
+            cwd: None,
+            env_secrets: Vec::new(),
+            extra_env: BTreeMap::new(),
+            file_secrets: Vec::new(),
+            stdin_secret: None,
+            timeout_secs: 15,
+        })
+        .await
+        .expect("run_tier2_command");
+
+        std::env::remove_var(SENTINEL_KEY);
+
+        assert_eq!(res.exit_code, Some(0));
+        assert!(
+            !res.stdout.contains(SENTINEL_VAL),
+            "KEEPER_* env var leaked into Tier 2 child: stdout={:?}",
+            res.stdout
+        );
+        assert!(
+            res.stdout.trim() == "VAL=",
+            "expected empty stripped KEEPER_* value, got stdout={:?}",
+            res.stdout
+        );
+    }
 }

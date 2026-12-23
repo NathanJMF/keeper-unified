@@ -4,16 +4,29 @@
 
 pub mod daemon;
 pub mod live;
+pub mod owner_plane;
 pub mod security;
 pub mod service;
 pub mod setup;
 pub mod updates;
 
 pub use daemon::{
-    run_headless_daemon, run_headless_daemon_until, run_headless_daemon_until_with_overrides,
-    HeadlessDaemonEndpoints, HeadlessDaemonOptions, HeadlessDaemonOverrides, WorkspaceInstanceLock,
+    parse_headless_daemon_args, run_headless_daemon, run_headless_daemon_until,
+    run_headless_daemon_until_with_overrides, HeadlessDaemonEndpoints, HeadlessDaemonOptions,
+    HeadlessDaemonOverrides, WorkspaceInstanceLock,
 };
-pub use keeper_broker::ConsumerScope;
+pub use keeper_broker::{
+    ConsumerScope, OwnerPromptDto, OwnerPromptEphemeralDto, OwnerPromptError, OwnerPromptOutcome,
+    OwnerPromptSubmission, OwnerPromptVaultCredentialDto, OwnerPromptVaultDto, OwnerPromptsListDto,
+};
+pub use owner_plane::{
+    generate_bootstrap_token, hash_owner_passphrase, load_auth_file, run_set_owner_passphrase_cli,
+    set_owner_passphrase_with_proof, start_owner_plane_server, verify_owner_passphrase,
+    OwnerPlaneAuthFile, OwnerPlaneBootstrapContext, OwnerPlaneConfig, OwnerPlaneMetadata,
+    OwnerPlaneStartOutcome, PassphraseRotationProof, RunningOwnerPlaneServer,
+    DEFAULT_OWNER_PLANE_BIND, OWNER_PLANE_AUTH_FILENAME, OWNER_PLANE_CERT_FILENAME,
+    OWNER_PLANE_KEY_FILENAME, OWNER_PLANE_META_FILENAME,
+};
 
 pub use live::{
     bind_consumer_transport_server, bind_default_transport_server, spawn_session_lock_watcher,
@@ -29,19 +42,19 @@ pub use security::{
     STRICT_CSP,
 };
 pub use service::{
-    validate_next_decision_interaction, validate_next_decision_interaction_with_server_elapsed,
-    validate_trusted_ui_interaction, AccessSettingsDto, ActivityFilter, ActivityRow,
-    AgentClientSnippetDto, AgentStatusDto, ClientIntegrationInstallResult, ClipboardCopyReceipt,
-    CreateEntryInput, CreateGroupInput, CredentialActionSummary, EditFieldDiffDto, EditSummaryDto,
-    EntryDetail, EntryRow, ExtensionSummaryDto, GrantRow, GrantStatus, GroupNode,
-    MockWorkspaceService, MoveEntryOutcome, MoveEntryToVaultInput, NextApprovalDecisionChoice,
-    NextApprovalDecisionInput, NextApprovalDecisionOutcome, NextPendingApprovalDto,
-    PairConsumerResponseDto, PairedConsumerDto, PendingReviewItem, PermissionDiffDto,
-    ReviewCandidateDto, ReviewDecisionOutcome, ReviewPermissionDetailDto, ReviewResourceDto,
-    SavedRuleDto, ScopeRow, ServiceError, SettingsUpdateDto, ToggleOptionMeta,
-    TrustedUiInteractionDto, UpdateEntryInput, UsageSummaryDto, VaultSummary, WorkspaceService,
-    DEFAULT_TOKEN_LIFESPAN_DAYS, MAX_DAYS_SETTING, MIN_DAYS_SETTING, PASSWORD_CLIPBOARD_TTL_SECS,
-    TOKEN_DANGER_KEYS,
+    generate_unambiguous_owner_password, validate_next_decision_interaction,
+    validate_next_decision_interaction_with_server_elapsed, validate_trusted_ui_interaction,
+    AccessSettingsDto, ActivityFilter, ActivityRow, AgentClientSnippetDto, AgentStatusDto,
+    ClientIntegrationInstallResult, ClipboardCopyReceipt, CreateEntryInput, CreateGroupInput,
+    CredentialActionSummary, EditFieldDiffDto, EditSummaryDto, EntryDetail, EntryRow,
+    ExtensionSummaryDto, GrantRow, GrantStatus, GroupNode, MockWorkspaceService, MoveEntryOutcome,
+    MoveEntryToVaultInput, NextApprovalDecisionChoice, NextApprovalDecisionInput,
+    NextApprovalDecisionOutcome, NextPendingApprovalDto, PairConsumerResponseDto,
+    PairedConsumerDto, PendingReviewItem, PermissionDiffDto, ReviewCandidateDto,
+    ReviewDecisionOutcome, ReviewPermissionDetailDto, ReviewResourceDto, SavedRuleDto, ScopeRow,
+    ServiceError, SettingsUpdateDto, ToggleOptionMeta, TrustedUiInteractionDto, UpdateEntryInput,
+    UsageSummaryDto, VaultSummary, WorkspaceService, DEFAULT_TOKEN_LIFESPAN_DAYS, MAX_DAYS_SETTING,
+    MIN_DAYS_SETTING, OWNER_GENERATED_PASSWORD_LEN, PASSWORD_CLIPBOARD_TTL_SECS, TOKEN_DANGER_KEYS,
 };
 pub use setup::{
     build_windows_client_setup, client_integration_snippet, expand_windows_path_vars,

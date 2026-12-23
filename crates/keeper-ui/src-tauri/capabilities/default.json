@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capability for Keeper main workspace and pre-warmed review modal windows",
-  "windows": ["main", "review"],
+  "description": "Default capability for Keeper main workspace, pre-warmed review modal, and owner-prompt popup windows",
+  "windows": ["main", "review", "owner-prompt"],
   "permissions": [
     "core:default",
     "core:event:default",

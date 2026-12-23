@@ -9,6 +9,7 @@ import type {
   ClipboardCopyReceipt,
   CreateEntryInput,
   CreateGroupInput,
+  DenyOwnerPromptPayload,
   EntryDetail,
   EntryRow,
   GrantRow,
@@ -19,6 +20,7 @@ import type {
   NextApprovalDecisionInput,
   NextApprovalDecisionOutcome,
   NextPendingApprovalDto,
+  OwnerPromptsSnapshotDto,
   PairConsumerResponse,
   PairedConsumer,
   PendingReviewItem,
@@ -26,6 +28,7 @@ import type {
   ReviewDecisionOutcome,
   SavedRuleDto,
   SettingsUpdateDto,
+  SubmitOwnerPromptPayload,
   TrustedUiInteraction,
   UpdateApplyOutcome,
   UpdateCheckOutcome,
@@ -303,6 +306,39 @@ export const workspaceApi = {
     callBackend(
       () => invoke("list_pending_next_approvals"),
       (mock) => mock.listPendingNextApprovals(),
+    ),
+  listPendingOwnerPrompts: (): Promise<OwnerPromptsSnapshotDto> =>
+    callBackend(
+      () => invoke("list_pending_owner_prompts"),
+      (mock) => mock.listPendingOwnerPrompts(),
+    ),
+  submitOwnerPrompt: (
+    promptId: string,
+    payload: SubmitOwnerPromptPayload,
+  ): Promise<void> =>
+    callBackend(
+      () => invoke("submit_owner_prompt", { promptId, payload }),
+      (mock) => mock.submitOwnerPrompt(promptId, payload),
+    ),
+  denyOwnerPrompt: (
+    promptId: string,
+    reason: string = "Declined by owner",
+  ): Promise<void> => {
+    const payload: DenyOwnerPromptPayload = { reason };
+    return callBackend(
+      () => invoke("deny_owner_prompt", { promptId, payload }),
+      (mock) => mock.denyOwnerPrompt(promptId, payload),
+    );
+  },
+  generateOwnerPassword: (): Promise<string> =>
+    callBackend(
+      () => invoke("generate_owner_password"),
+      (mock) => mock.generateOwnerPassword(),
+    ),
+  closeOwnerPromptWindow: (): Promise<void> =>
+    callBackend(
+      () => invoke("close_owner_prompt_window"),
+      (mock) => mock.closeOwnerPromptWindow(),
     ),
   decideNextApproval: (input: NextApprovalDecisionInput): Promise<NextApprovalDecisionOutcome> =>
     callBackend(

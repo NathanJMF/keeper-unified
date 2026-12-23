@@ -88,6 +88,8 @@ pub struct InstallationMetadata {
     pub last_checked_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_known_version: Option<String>,
+    #[serde(default)]
+    pub owner_plane_initialized: bool,
 }
 
 impl Default for InstallationMetadata {
@@ -103,6 +105,7 @@ impl Default for InstallationMetadata {
             install_dir: None,
             last_checked_at: None,
             latest_known_version: None,
+            owner_plane_initialized: false,
         }
     }
 }

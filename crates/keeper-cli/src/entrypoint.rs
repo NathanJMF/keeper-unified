@@ -407,6 +407,32 @@ pub fn default_session_base_dir() -> Result<PathBuf, CliError> {
     }
 }
 
+/// Resolves an explicit broker endpoint override from environment variables in priority order:
+/// `KEEPASSXC_AGENT_PIPE` -> `KEEPASSXC_AGENT_SOCKET` -> `KEEPER_BROKER_PIPE`.
+pub fn resolve_env_broker_endpoint<F>(mut get_env: F) -> Option<String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    for var in [
+        "KEEPASSXC_AGENT_PIPE",
+        "KEEPASSXC_AGENT_SOCKET",
+        "KEEPER_BROKER_PIPE",
+    ] {
+        if let Some(val) = get_env(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Reads the broker endpoint override from the process environment, if configured.
+pub fn env_broker_endpoint_override() -> Option<String> {
+    resolve_env_broker_endpoint(|k| std::env::var(k).ok())
+}
+
 /// Resolves the fixed owner-installed broker endpoint without trusting environment overrides.
 ///
 /// - Windows: `\\.\pipe\keeper-broker-<OwnerSID>`
@@ -624,7 +650,10 @@ pub async fn run_keeper_agent_binary() -> u8 {
         );
         return 1;
     };
-    let Ok(endpoint) = default_broker_endpoint() else {
+    let Ok(endpoint) = env_broker_endpoint_override()
+        .map(Ok)
+        .unwrap_or_else(default_broker_endpoint)
+    else {
         let _ = writeln!(
             stderr,
             "Keeper could not connect this task. Open Keeper with agent support installed, or run begin for a fresh task profile."

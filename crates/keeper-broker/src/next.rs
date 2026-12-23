@@ -11,8 +11,9 @@ use keeper_core::protocol::{ErrorCode, MAX_SSH_TIMEOUT, UPLOAD_LIMIT};
 use keeper_core::scrub::scrub_multiline_output;
 use keeper_core::totp::entry_totp;
 use keeper_core::uri::{
-    validate_policy_origin, EntryPolicyHints, PreferredTier, SecretField, SecretUri,
-    POLICY_ATTR_ENV_MAP,
+    sanitize_agent_display_text, validate_credential_field_name, validate_group_path,
+    validate_policy_origin, validate_prompt_origin, EntryPolicyHints, EphemeralSecretUri,
+    PreferredTier, SecretField, SecretUri, Tier1SecretUri, KP_EPH_URI_SCHEME, POLICY_ATTR_ENV_MAP,
 };
 use keeper_core::usage::{EditOperation, PasswordSource};
 use keeper_policy::{
@@ -39,6 +40,7 @@ use keeper_vault::{SecretPayload, SecretPurpose};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 use uuid::Uuid;
@@ -47,7 +49,13 @@ use zeroize::Zeroizing;
 use crate::consumers::{
     validate_pairable_autonomous_exe_path, AutonomousPairError, ConsumerScope, ConsumerStoreError,
 };
+use crate::ephemeral::{EphemeralError, EphemeralKind, EPHEMERAL_SECRET_TTL_SECS};
 use crate::error::{BrokerError, BrokerResult};
+use crate::prompts::{
+    EphemeralSecretPromptSpec, OwnerPromptOutcome, OwnerPromptSpec, OwnerPromptStatusLookup,
+    OwnerPromptWaitResult, VaultCredentialPromptSpec, OWNER_PROMPT_DEFAULT_WAIT_SECS,
+    OWNER_PROMPT_MAX_WAIT_SECS,
+};
 use crate::scoped::{
     edit_request_to_vault_spec, BrokerRequestContext, CallerIdentity, ScopedBroker,
 };
@@ -79,6 +87,8 @@ pub const NEXT_OPERATIONS: &[&str] = &[
     "next_vault_reload",
     "next_doctor_status",
     "next_pair_consumer",
+    "next_request_vault_credential",
+    "next_prompt_ephemeral_secret",
 ];
 
 /// Lifetime of a pending JIT Decision Card in [`NextApprovalQueue`] (5 minutes).
@@ -252,7 +262,7 @@ impl NextApprovalQueue {
     /// - `Approved` tickets are consumed atomically (`!entry.consumed`) so at most ONE waiter
     ///   succeeds on an `AllowOnce` approval.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn submit_or_wait(
+    pub(crate) async fn submit_or_wait<F>(
         &self,
         requested_id: Option<Uuid>,
         fingerprint: String,
@@ -260,7 +270,11 @@ impl NextApprovalQueue {
         targets: Vec<NextApprovalTarget>,
         summary: String,
         wait_timeout: Duration,
-    ) -> NextWaitOutcome {
+        on_enqueued: F,
+    ) -> NextWaitOutcome
+    where
+        F: FnOnce(),
+    {
         let primary = targets.first().cloned().unwrap_or(NextApprovalTarget {
             vault_id: Uuid::nil(),
             entry_id: Uuid::nil(),
@@ -278,7 +292,7 @@ impl NextApprovalQueue {
             }
         }
 
-        let (request_id, notified) = {
+        let (request_id, notified, newly_enqueued) = {
             let now = Instant::now();
             let now_unix = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -305,7 +319,7 @@ impl NextApprovalQueue {
                             let mut notified =
                                 Box::pin(Arc::clone(&existing.notify).notified_owned());
                             notified.as_mut().enable();
-                            (req_id, notified)
+                            (req_id, notified, false)
                         }
                     }
                 } else if let Some((existing_id, existing_notify)) = guard
@@ -319,7 +333,7 @@ impl NextApprovalQueue {
                 {
                     let mut notified = Box::pin(existing_notify.notified_owned());
                     notified.as_mut().enable();
-                    (existing_id, notified)
+                    (existing_id, notified, false)
                 } else {
                     // NEVER insert an unknown client-supplied UUID; always mint broker-generated UUID!
                     let new_id = Uuid::new_v4();
@@ -349,7 +363,7 @@ impl NextApprovalQueue {
                             notify: n,
                         },
                     );
-                    (new_id, notified)
+                    (new_id, notified, true)
                 }
             } else if let Some((existing_id, existing_notify)) = guard
                 .values()
@@ -363,7 +377,7 @@ impl NextApprovalQueue {
                 // Deduplicate identical concurrent/retried pending approvals!
                 let mut notified = Box::pin(existing_notify.notified_owned());
                 notified.as_mut().enable();
-                (existing_id, notified)
+                (existing_id, notified, false)
             } else {
                 let new_id = Uuid::new_v4();
                 let n = Arc::new(Notify::new());
@@ -392,9 +406,14 @@ impl NextApprovalQueue {
                         notify: n,
                     },
                 );
-                (new_id, notified)
+                (new_id, notified, true)
             }
         };
+
+        // Notify subscribers strictly AFTER dropping the mutex so UI / SSE wakes in <5 ms!
+        if newly_enqueued {
+            on_enqueued();
+        }
 
         // Wait bounded up to `wait_timeout` (notified was already enabled while holding the lock).
         if !wait_timeout.is_zero() {
@@ -671,12 +690,20 @@ impl ScopedBroker {
                 self.handle_next_vault_reload(obj, attribution, &ctx.caller)
                     .await
             }
-            "next_approval_status" => self.handle_next_approval_status(obj).await,
+            "next_approval_status" => self.handle_next_approval_status(obj, ctx).await,
             "next_rules_list" => self.handle_next_rules_list(obj).await,
             "next_rules_revoke" => self.handle_next_rules_revoke(obj).await,
             "next_doctor_status" => self.handle_next_doctor_status(obj).await,
             "next_pair_consumer" => {
                 self.handle_next_pair_consumer(obj, attribution, ctx, secrets_out)
+                    .await
+            }
+            "next_request_vault_credential" => {
+                self.handle_next_request_vault_credential(obj, attribution, ctx)
+                    .await
+            }
+            "next_prompt_ephemeral_secret" => {
+                self.handle_next_prompt_ephemeral_secret(obj, attribution, ctx)
                     .await
             }
             other => Err(proto_err(
@@ -1159,6 +1186,7 @@ impl ScopedBroker {
                 approval_targets,
                 summary,
                 wait_dur,
+                || self.notify_state_changed(),
             )
             .await
         {
@@ -1507,13 +1535,7 @@ impl ScopedBroker {
         let json_body = obj.get("json").cloned();
         let raw_body = opt_string_field(obj, "body")?.map(ToOwned::to_owned);
 
-        self.refresh_vaults_for_uris(&[raw_uri]).await;
-
-        let resolved = self
-            .resolve_uri_in_workspace(raw_uri)
-            .map_err(ResolveUriError::into_protocol)?;
-
-        // Derive canonical target origin from URL and validate against entry `keeper.origins` if configured.
+        // Derive canonical target origin from URL first (pre-flight before touching any store).
         let parsed_url = url::Url::parse(raw_url)
             .map_err(|e| proto_err(ErrorCode::InvalidRequest, format!("Invalid URL: {e}")))?;
         let target_origin_raw = format!(
@@ -1526,12 +1548,170 @@ impl ScopedBroker {
                 .port_or_known_default()
                 .ok_or_else(|| proto_err(ErrorCode::InvalidRequest, "URL missing port."))?
         );
+
+        let parsed_tier1 = Tier1SecretUri::parse(raw_uri.trim())
+            .map_err(|e| proto_err(ErrorCode::InvalidRequest, e.to_string()))?;
+
+        if let Tier1SecretUri::Ephemeral(eph_uri) = parsed_tier1 {
+            let target_origin = validate_prompt_origin(&target_origin_raw).map_err(|e| {
+                proto_err(
+                    ErrorCode::InvalidRequest,
+                    format!("Unsafe or unsupported target origin: {e}"),
+                )
+            })?;
+            if auth_mode == "basic" {
+                return Err(proto_err(
+                    ErrorCode::InvalidRequest,
+                    "Basic auth is not supported for kp-eph:// ephemeral secrets (use bearer or template).",
+                )
+                .into());
+            }
+            if auth_mode == "none" {
+                return Err(proto_err(
+                    ErrorCode::InvalidRequest,
+                    "Auth mode 'none' is not supported for kp-eph:// ephemeral secrets (use bearer or template).",
+                )
+                .into());
+            }
+            if !matches!(auth_mode.as_str(), "bearer" | "template") {
+                return Err(proto_err(
+                    ErrorCode::InvalidRequest,
+                    format!(
+                        "Unsupported auth mode '{auth_mode}' for kp-eph:// ephemeral secrets (expected bearer or template)."
+                    ),
+                )
+                .into());
+            }
+            let approved_origin =
+                ApprovedOrigin::parse(&target_origin, Vec::new(), None, cert_sha256.clone())?;
+            self.check_not_paused()?;
+
+            let caller_key = derive_owner_prompt_caller_key(ctx, obj);
+            let consumed = self
+                .ephemeral_store()
+                .take_for_origin(&caller_key, eph_uri.id(), &target_origin, None)
+                .map_err(EphemeralError::into_protocol_error)?;
+
+            let secret_str =
+                Zeroizing::new(String::from_utf8(consumed.secret.to_vec()).map_err(|_| {
+                    proto_err(
+                        ErrorCode::InvalidRequest,
+                        "Ephemeral HTTP secret must be valid UTF-8.",
+                    )
+                })?);
+            if !secret_str.is_empty() {
+                secrets_out.push(secret_str.clone());
+            }
+            let eph_label = eph_uri.to_uri_string();
+            let eph_id_str = eph_uri.id().hyphenated().to_string();
+
+            let event_id = {
+                let state = self.lock_state();
+                let id = state.activity.begin(BeginActivity {
+                    uid: ctx.caller.uid,
+                    os_sid: ctx.caller.os_sid.as_deref(),
+                    context: attribution,
+                    action: "next_http_request",
+                    destination: Some(&target_origin),
+                    entry: Some(&eph_id_str),
+                    vault: Some("ephemeral"),
+                    vault_id: None,
+                    entry_title: Some("Ephemeral secret"),
+                    ..Default::default()
+                })?;
+                let _ = state.activity.authorize(id, "Owner ephemeral prompt");
+                id
+            };
+
+            let auth = match auth_mode.as_str() {
+                "bearer" => NextHttpAuth::Bearer {
+                    secret: secret_str,
+                    label: eph_label,
+                },
+                "template" => NextHttpAuth::Template {
+                    secret: secret_str,
+                    username: None,
+                    label: eph_label,
+                },
+                _ => unreachable!(),
+            };
+
+            let resp = match execute_next_http_request(NextHttpRequest {
+                method,
+                url: raw_url.to_owned(),
+                auth,
+                headers,
+                json: json_body,
+                body: raw_body,
+                certificate_sha256: cert_sha256,
+                allow_redirects,
+                approved_origins: vec![approved_origin],
+                timeout_secs,
+                max_response_bytes: NEXT_HTTP_MAX_RESPONSE_BYTES,
+                trust: self.tls_trust(),
+            })
+            .await
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    let state = self.lock_state();
+                    let _ = state.activity.finish(
+                        event_id,
+                        FinishActivity {
+                            outcome: "Failed",
+                            detail: Some("Tier 1 ephemeral http_request failed"),
+                            ..Default::default()
+                        },
+                    );
+                    return Err(err.into());
+                }
+            };
+
+            {
+                let state = self.lock_state();
+                let _ = state.activity.finish(
+                    event_id,
+                    FinishActivity {
+                        outcome: "Succeeded",
+                        detail: Some(&format!("HTTP {}", resp.status)),
+                        ..Default::default()
+                    },
+                );
+                if resp.redacted_matches > 0 {
+                    let _ = state.activity.record_security_alert(
+                        ctx.caller.uid,
+                        ctx.caller.os_sid.as_deref(),
+                        attribution,
+                        SECURITY_ALERT_REDACTION_TRIGGERED,
+                        Some(&target_origin),
+                        Some(&eph_id_str),
+                        Some("ephemeral"),
+                        None,
+                        Some("Ephemeral secret"),
+                        &format!(
+                            "Redacted {} secret match(es) from Tier 1 ephemeral http_request response",
+                            resp.redacted_matches
+                        ),
+                    );
+                }
+            }
+
+            return Ok(serde_json::to_value(resp)
+                .map_err(|_| proto_err(ErrorCode::InvalidResponse, ""))?);
+        }
+
         let target_origin = validate_policy_origin(&target_origin_raw).map_err(|e| {
             proto_err(
                 ErrorCode::InvalidRequest,
                 format!("Unsafe or unsupported target origin: {e}"),
             )
         })?;
+
+        self.refresh_vaults_for_uris(&[raw_uri]).await;
+
+        let resolved = self
+            .resolve_uri_in_workspace(raw_uri)
+            .map_err(ResolveUriError::into_protocol)?;
 
         if !resolved.policy_hints.allows_origin(&target_origin) {
             return Err(proto_err(
@@ -1790,22 +1970,35 @@ impl ScopedBroker {
             .into());
         }
 
+        enum ProxyBindingSource {
+            Vault {
+                raw_uri: String,
+                resolved: Box<ResolvedBrokerEntry>,
+            },
+            Ephemeral {
+                uri: EphemeralSecretUri,
+            },
+        }
+
         struct PendingProxyBinding {
             env_var: String,
-            raw_uri: String,
-            resolved: ResolvedBrokerEntry,
+            source: ProxyBindingSource,
             approved_origins: Vec<ApprovedOrigin>,
             canonical_origins: Vec<String>,
         }
 
-        let proxy_uris: Vec<&str> = secrets_arr
+        let proxy_vault_uris: Vec<&str> = secrets_arr
             .iter()
             .filter_map(|item| item.as_object()?.get("uri")?.as_str())
+            .filter(|u| !is_ephemeral_uri_prefix(u))
             .collect();
-        self.refresh_vaults_for_uris(&proxy_uris).await;
+        if !proxy_vault_uris.is_empty() {
+            self.refresh_vaults_for_uris(&proxy_vault_uris).await;
+        }
 
         let mut bindings = Vec::with_capacity(secrets_arr.len());
         let mut all_origins = BTreeSet::new();
+        let mut seen_eph_ids = BTreeSet::new();
 
         for item in secrets_arr {
             let item_obj = item.as_object().ok_or_else(|| {
@@ -1817,143 +2010,296 @@ impl ScopedBroker {
             let env_var = req_nonempty_str(item_obj, "env_var")?;
             validate_env_var_name(env_var)?;
             let raw_uri = req_nonempty_str(item_obj, "uri")?;
-            let resolved = self
-                .resolve_uri_in_workspace(raw_uri)
-                .map_err(ResolveUriError::into_protocol)?;
-
             let item_origins = match item_obj.get("origins") {
                 Some(v) => parse_string_array(Some(v), "origins")?,
                 None => Vec::new(),
             };
-            let raw_origins: Vec<String> = if !item_origins.is_empty() {
-                item_origins
-            } else if !global_origins.is_empty() {
-                global_origins.clone()
-            } else if !resolved.policy_hints.origins.is_empty() {
-                resolved.policy_hints.origins.clone()
-            } else if resolved.policy_hints.origins_configured {
-                return Err(proto_err(
-                    ErrorCode::Declined,
-                    format!(
-                        "Entry '{}' has keeper.origins configured but no valid permitted origins.",
-                        resolved.uri
-                    ),
-                )
-                .into());
-            } else {
-                return Err(proto_err(
-                    ErrorCode::InvalidRequest,
-                    format!(
-                        "No approved origins provided for '{}' and entry has no keeper.origins hint.",
-                        resolved.uri
-                    ),
-                )
-                .into());
-            };
 
-            let mut approved = Vec::with_capacity(raw_origins.len());
-            let mut canonical = Vec::with_capacity(raw_origins.len());
-            for o in &raw_origins {
-                let norm = validate_policy_origin(o).map_err(|e| {
-                    proto_err(
-                        ErrorCode::InvalidRequest,
-                        format!("Invalid origin '{o}': {e}"),
-                    )
-                })?;
-                if !resolved.policy_hints.allows_origin(&norm) {
-                    return Err(proto_err(
-                        ErrorCode::Declined,
-                        format!("Origin {norm} is not permitted by entry's keeper.origins policy."),
-                    )
-                    .into());
+            let parsed_tier1 = Tier1SecretUri::parse(raw_uri.trim())
+                .map_err(|e| proto_err(ErrorCode::InvalidRequest, e.to_string()))?;
+
+            match parsed_tier1 {
+                Tier1SecretUri::Ephemeral(eph_uri) => {
+                    if !seen_eph_ids.insert(eph_uri.id()) {
+                        return Err(proto_err(
+                            ErrorCode::InvalidRequest,
+                            format!(
+                                "Duplicate ephemeral secret URI '{}' in single proxy_run request.",
+                                eph_uri.to_uri_string()
+                            ),
+                        )
+                        .into());
+                    }
+                    let raw_origins: Vec<String> = if !item_origins.is_empty() {
+                        item_origins
+                    } else if !global_origins.is_empty() {
+                        global_origins.clone()
+                    } else {
+                        return Err(proto_err(
+                            ErrorCode::InvalidRequest,
+                            format!(
+                                "No approved origins provided for ephemeral secret '{}'.",
+                                eph_uri.to_uri_string()
+                            ),
+                        )
+                        .into());
+                    };
+                    let mut approved = Vec::with_capacity(raw_origins.len());
+                    let mut canonical = Vec::with_capacity(raw_origins.len());
+                    for o in &raw_origins {
+                        let norm = validate_prompt_origin(o).map_err(|e| {
+                            proto_err(
+                                ErrorCode::InvalidRequest,
+                                format!("Invalid origin '{o}': {e}"),
+                            )
+                        })?;
+                        approved.push(ApprovedOrigin::parse(
+                            &norm,
+                            Vec::new(),
+                            None,
+                            cert_sha256.clone(),
+                        )?);
+                        all_origins.insert(norm.clone());
+                        canonical.push(norm);
+                    }
+                    bindings.push(PendingProxyBinding {
+                        env_var: env_var.to_owned(),
+                        source: ProxyBindingSource::Ephemeral { uri: eph_uri },
+                        approved_origins: approved,
+                        canonical_origins: canonical,
+                    });
                 }
-                approved.push(ApprovedOrigin::parse(
-                    &norm,
-                    Vec::new(),
-                    None,
-                    cert_sha256.clone(),
-                )?);
-                all_origins.insert(norm.clone());
-                canonical.push(norm);
-            }
+                Tier1SecretUri::Vault(_) => {
+                    let resolved = self
+                        .resolve_uri_in_workspace(raw_uri)
+                        .map_err(ResolveUriError::into_protocol)?;
+                    let raw_origins: Vec<String> = if !item_origins.is_empty() {
+                        item_origins
+                    } else if !global_origins.is_empty() {
+                        global_origins.clone()
+                    } else if !resolved.policy_hints.origins.is_empty() {
+                        resolved.policy_hints.origins.clone()
+                    } else if resolved.policy_hints.origins_configured {
+                        return Err(proto_err(
+                            ErrorCode::Declined,
+                            format!(
+                                "Entry '{}' has keeper.origins configured but no valid permitted origins.",
+                                resolved.uri
+                            ),
+                        )
+                        .into());
+                    } else {
+                        return Err(proto_err(
+                            ErrorCode::InvalidRequest,
+                            format!(
+                                "No approved origins provided for '{}' and entry has no keeper.origins hint.",
+                                resolved.uri
+                            ),
+                        )
+                        .into());
+                    };
 
-            bindings.push(PendingProxyBinding {
-                env_var: env_var.to_owned(),
-                raw_uri: raw_uri.to_owned(),
-                resolved,
-                approved_origins: approved,
-                canonical_origins: canonical,
-            });
+                    let mut approved = Vec::with_capacity(raw_origins.len());
+                    let mut canonical = Vec::with_capacity(raw_origins.len());
+                    for o in &raw_origins {
+                        let norm = validate_policy_origin(o).map_err(|e| {
+                            proto_err(
+                                ErrorCode::InvalidRequest,
+                                format!("Invalid origin '{o}': {e}"),
+                            )
+                        })?;
+                        if !resolved.policy_hints.allows_origin(&norm) {
+                            return Err(proto_err(
+                                ErrorCode::Declined,
+                                format!(
+                                    "Origin {norm} is not permitted by entry's keeper.origins policy."
+                                ),
+                            )
+                            .into());
+                        }
+                        approved.push(ApprovedOrigin::parse(
+                            &norm,
+                            Vec::new(),
+                            None,
+                            cert_sha256.clone(),
+                        )?);
+                        all_origins.insert(norm.clone());
+                        canonical.push(norm);
+                    }
+
+                    bindings.push(PendingProxyBinding {
+                        env_var: env_var.to_owned(),
+                        source: ProxyBindingSource::Vault {
+                            raw_uri: raw_uri.to_owned(),
+                            resolved: Box::new(resolved),
+                        },
+                        approved_origins: approved,
+                        canonical_origins: canonical,
+                    });
+                }
+            }
         }
 
-        // Deduplicate and authorize all bindings atomically under ONE composite JIT ticket!
+        // Authorize ALL vault bindings atomically under ONE composite JIT ticket BEFORE touching
+        // EphemeralSecretStore!
         let exe_name = keeper_policy::normalize_executable_name(&command[0]);
         let auth_targets: Vec<AuthTargetSpec> = bindings
             .iter()
-            .map(|b| AuthTargetSpec {
-                vault_id: b.resolved.vault_id,
-                entry_id: b.resolved.entry_id,
-                entry_title: b.resolved.title.clone(),
-                origins: b.canonical_origins.clone(),
-                executable_name: exe_name.clone(),
-                raw_executable: Some(command[0].clone()),
-                blocked_extra_env: false,
-                preferred_tier: b.resolved.policy_hints.tier,
-                consumer_id: None,
-                scope_qualifier: None,
+            .filter_map(|b| match &b.source {
+                ProxyBindingSource::Vault { resolved, .. } => Some(AuthTargetSpec {
+                    vault_id: resolved.vault_id,
+                    entry_id: resolved.entry_id,
+                    entry_title: resolved.title.clone(),
+                    origins: b.canonical_origins.clone(),
+                    executable_name: exe_name.clone(),
+                    raw_executable: Some(command[0].clone()),
+                    blocked_extra_env: false,
+                    preferred_tier: resolved.policy_hints.tier,
+                    consumer_id: None,
+                    scope_qualifier: None,
+                }),
+                ProxyBindingSource::Ephemeral { .. } => None,
             })
             .collect();
-        let distinct_titles: Vec<String> = bindings
-            .iter()
-            .map(|b| b.resolved.title.clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let origins_preview = all_origins.iter().cloned().collect::<Vec<_>>().join(", ");
-        let summary = format!(
-            "Allow Proxy-only (secret hidden) use of '{}' to {} via '{}'",
-            distinct_titles.join(", "),
-            origins_preview,
-            exe_name.as_deref().unwrap_or(&command[0])
-        );
-        let autonomous = match self
-            .authorize_next_actions(
-                RuleTier::Tier1Proxy,
-                auth_targets,
-                session_token,
-                request_id,
-                wait_timeout_sec,
-                summary,
-            )
-            .await?
-        {
-            NextAuthOutcome::Pending(pending_resp) => return Ok(pending_resp),
-            NextAuthOutcome::Authorized { autonomous } => autonomous,
-        };
 
-        // Post-wait re-validation: re-check pause state, workspace unlock/deny status, and origins.
-        self.check_not_paused()?;
-        let post_proxy_uris: Vec<&str> = bindings.iter().map(|b| b.raw_uri.as_str()).collect();
-        self.refresh_vaults_for_uris_with_cooldown(&post_proxy_uris, false)
-            .await;
-        for b in &mut bindings {
-            let refreshed = self
-                .resolve_uri_in_workspace(&b.raw_uri)
-                .map_err(ResolveUriError::into_protocol)?;
-            for norm in &b.canonical_origins {
-                if !refreshed.policy_hints.allows_origin(norm) {
-                    return Err(proto_err(
-                        ErrorCode::Declined,
-                        format!("Origin {norm} is not permitted by entry's keeper.origins policy."),
-                    )
-                    .into());
+        let autonomous = if !auth_targets.is_empty() {
+            let distinct_titles: Vec<String> = bindings
+                .iter()
+                .filter_map(|b| match &b.source {
+                    ProxyBindingSource::Vault { resolved, .. } => Some(resolved.title.clone()),
+                    ProxyBindingSource::Ephemeral { .. } => None,
+                })
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let origins_preview = all_origins.iter().cloned().collect::<Vec<_>>().join(", ");
+            let summary = format!(
+                "Allow Proxy-only (secret hidden) use of '{}' to {} via '{}'",
+                distinct_titles.join(", "),
+                origins_preview,
+                exe_name.as_deref().unwrap_or(&command[0])
+            );
+            let auto = match self
+                .authorize_next_actions(
+                    RuleTier::Tier1Proxy,
+                    auth_targets,
+                    session_token,
+                    request_id,
+                    wait_timeout_sec,
+                    summary,
+                )
+                .await?
+            {
+                NextAuthOutcome::Pending(pending_resp) => return Ok(pending_resp),
+                NextAuthOutcome::Authorized { autonomous } => autonomous,
+            };
+
+            // Post-wait re-validation: re-check pause state, workspace unlock/deny status, and origins.
+            self.check_not_paused()?;
+            let post_proxy_uris: Vec<&str> = bindings
+                .iter()
+                .filter_map(|b| match &b.source {
+                    ProxyBindingSource::Vault { raw_uri, .. } => Some(raw_uri.as_str()),
+                    ProxyBindingSource::Ephemeral { .. } => None,
+                })
+                .collect();
+            self.refresh_vaults_for_uris_with_cooldown(&post_proxy_uris, false)
+                .await;
+            for b in &mut bindings {
+                if let ProxyBindingSource::Vault {
+                    ref raw_uri,
+                    ref mut resolved,
+                } = b.source
+                {
+                    let refreshed = self
+                        .resolve_uri_in_workspace(raw_uri)
+                        .map_err(ResolveUriError::into_protocol)?;
+                    for norm in &b.canonical_origins {
+                        if !refreshed.policy_hints.allows_origin(norm) {
+                            return Err(proto_err(
+                                ErrorCode::Declined,
+                                format!(
+                                    "Origin {norm} is not permitted by entry's keeper.origins policy."
+                                ),
+                            )
+                            .into());
+                        }
+                    }
+                    **resolved = refreshed;
                 }
             }
-            b.resolved = refreshed;
+            auto
+        } else {
+            self.check_not_paused()?;
+            false
+        };
+
+        // Acquire command slot BEFORE burning any ephemeral secrets!
+        let _slot = self.try_acquire_command_slot()?;
+
+        // Fetch all vault secrets BEFORE touching EphemeralSecretStore so vault errors never burn
+        // ephemeral secrets.
+        let mut vault_secrets: HashMap<usize, Zeroizing<String>> = HashMap::new();
+        for (idx, b) in bindings.iter().enumerate() {
+            if let ProxyBindingSource::Vault { resolved, .. } = &b.source {
+                let secret_bytes = self.fetch_resolved_secret(resolved, secrets_out).await?;
+                let secret_str =
+                    Zeroizing::new(String::from_utf8(secret_bytes.to_vec()).map_err(|_| {
+                        proto_err(
+                            ErrorCode::InvalidRequest,
+                            "Proxy secret value must be valid UTF-8.",
+                        )
+                    })?);
+                vault_secrets.insert(idx, secret_str);
+            }
         }
 
-        let _slot = self.try_acquire_command_slot()?;
-        let primary = &bindings[0].resolved;
+        // Atomically validate and burn ALL ephemeral bindings in a single take_batch call!
+        let mut eph_indices: Vec<usize> = Vec::new();
+        let mut eph_batch_items: Vec<(Uuid, &[String])> = Vec::new();
+        for (idx, b) in bindings.iter().enumerate() {
+            if let ProxyBindingSource::Ephemeral { uri } = &b.source {
+                eph_indices.push(idx);
+                eph_batch_items.push((uri.id(), b.canonical_origins.as_slice()));
+            }
+        }
+        let mut eph_secrets: HashMap<usize, Zeroizing<String>> = HashMap::new();
+        if !eph_batch_items.is_empty() {
+            let caller_key = derive_owner_prompt_caller_key(ctx, obj);
+            let consumed_batch = self
+                .ephemeral_store()
+                .take_batch(&caller_key, &eph_batch_items, None)
+                .map_err(EphemeralError::into_protocol_error)?;
+            for (idx, consumed) in eph_indices.into_iter().zip(consumed_batch) {
+                let secret_str =
+                    Zeroizing::new(String::from_utf8(consumed.secret.to_vec()).map_err(|_| {
+                        proto_err(
+                            ErrorCode::InvalidRequest,
+                            "Ephemeral proxy secret value must be valid UTF-8.",
+                        )
+                    })?);
+                if !secret_str.is_empty() {
+                    secrets_out.push(secret_str.clone());
+                }
+                eph_secrets.insert(idx, secret_str);
+            }
+        }
+
+        let (primary_entry_id, primary_vault_name, primary_vault_id, primary_title) =
+            match &bindings[0].source {
+                ProxyBindingSource::Vault { resolved, .. } => (
+                    resolved.entry_id.hyphenated().to_string(),
+                    resolved.vault_name.clone(),
+                    Some(resolved.vault_id.hyphenated().to_string()),
+                    resolved.title.clone(),
+                ),
+                ProxyBindingSource::Ephemeral { uri } => (
+                    uri.id().hyphenated().to_string(),
+                    "ephemeral".to_owned(),
+                    None,
+                    "Ephemeral secret".to_owned(),
+                ),
+            };
         let origins_joined = all_origins.into_iter().collect::<Vec<_>>().join(", ");
         let event_id = {
             let state = self.lock_state();
@@ -1963,10 +2309,10 @@ impl ScopedBroker {
                 context: attribution,
                 action: "next_proxy_run",
                 destination: Some(&origins_joined),
-                entry: Some(&primary.entry_id.hyphenated().to_string()),
-                vault: Some(&primary.vault_name),
-                vault_id: Some(&primary.vault_id.hyphenated().to_string()),
-                entry_title: Some(&primary.title),
+                entry: Some(&primary_entry_id),
+                vault: Some(&primary_vault_name),
+                vault_id: primary_vault_id.as_deref(),
+                entry_title: Some(&primary_title),
                 ..Default::default()
             })?;
             let _ = state.activity.authorize_autonomous(
@@ -1982,22 +2328,34 @@ impl ScopedBroker {
         };
 
         let mut mappings = Vec::with_capacity(bindings.len());
-        for b in &bindings {
-            let secret_bytes = self.fetch_resolved_secret(&b.resolved, secrets_out).await?;
-            let secret_str =
-                Zeroizing::new(String::from_utf8(secret_bytes.to_vec()).map_err(|_| {
-                    proto_err(
-                        ErrorCode::InvalidRequest,
-                        "Proxy secret value must be valid UTF-8.",
-                    )
-                })?);
-            mappings.push(ProxySecretMapping {
-                env_var: b.env_var.clone(),
-                label: b.resolved.uri.clone(),
-                secret: secret_str,
-                username: (!b.resolved.username.is_empty()).then(|| b.resolved.username.clone()),
-                approved_origins: b.approved_origins.clone(),
-            });
+        for (idx, b) in bindings.iter().enumerate() {
+            match &b.source {
+                ProxyBindingSource::Vault { resolved, .. } => {
+                    let secret_str = vault_secrets
+                        .remove(&idx)
+                        .expect("vault secret fetched above");
+                    mappings.push(ProxySecretMapping {
+                        env_var: b.env_var.clone(),
+                        label: resolved.uri.clone(),
+                        secret: secret_str,
+                        username: (!resolved.username.is_empty())
+                            .then(|| resolved.username.clone()),
+                        approved_origins: b.approved_origins.clone(),
+                    });
+                }
+                ProxyBindingSource::Ephemeral { uri } => {
+                    let secret_str = eph_secrets
+                        .remove(&idx)
+                        .expect("ephemeral secret consumed above");
+                    mappings.push(ProxySecretMapping {
+                        env_var: b.env_var.clone(),
+                        label: uri.to_uri_string(),
+                        secret: secret_str,
+                        username: None,
+                        approved_origins: b.approved_origins.clone(),
+                    });
+                }
+            }
         }
 
         let res = match run_proxy_command(ProxyRunSpec {
@@ -2054,10 +2412,10 @@ impl ScopedBroker {
                     attribution,
                     SECURITY_ALERT_EXFIL_BLOCKED,
                     Some(&origins_joined),
-                    Some(&primary.entry_id.hyphenated().to_string()),
-                    Some(&primary.vault_name),
-                    Some(&primary.vault_id.hyphenated().to_string()),
-                    Some(&primary.title),
+                    Some(&primary_entry_id),
+                    Some(&primary_vault_name),
+                    primary_vault_id.as_deref(),
+                    Some(&primary_title),
                     detail,
                 );
             }
@@ -2068,10 +2426,10 @@ impl ScopedBroker {
                     attribution,
                     SECURITY_ALERT_REDACTION_TRIGGERED,
                     Some(&origins_joined),
-                    Some(&primary.entry_id.hyphenated().to_string()),
-                    Some(&primary.vault_name),
-                    Some(&primary.vault_id.hyphenated().to_string()),
-                    Some(&primary.title),
+                    Some(&primary_entry_id),
+                    Some(&primary_vault_name),
+                    primary_vault_id.as_deref(),
+                    Some(&primary_title),
                     &format!(
                         "Redacted {} secret match(es) during Tier 1 proxy_run",
                         res.redacted_matches
@@ -2129,6 +2487,20 @@ impl ScopedBroker {
         let env_specs = parse_var_uri_list(obj.get("env"), "env")?;
         let file_specs = parse_file_uri_list(obj.get("files"))?;
         let stdin_uri = opt_string_field(obj, "stdin_uri")?.map(ToOwned::to_owned);
+
+        // HARD BLOCK: kp-eph:// ephemeral secrets are strictly prohibited in Tier 2 run_command!
+        if env_specs.iter().any(|(_, u)| is_ephemeral_uri_prefix(u))
+            || file_specs
+                .iter()
+                .any(|(_, _, u)| is_ephemeral_uri_prefix(u))
+            || stdin_uri.as_deref().is_some_and(is_ephemeral_uri_prefix)
+        {
+            return Err(proto_err(
+                ErrorCode::Declined,
+                "Ephemeral secrets (kp-eph://) are strictly prohibited in Tier 2 run_command.",
+            )
+            .into());
+        }
 
         let file_vars: Vec<String> = file_specs.iter().map(|(v, _, _)| v.clone()).collect();
         // Fast-fail exfil guardrail before approval or secret fetch!
@@ -2550,6 +2922,7 @@ impl ScopedBroker {
                 "uri",
                 "consumer_id",
                 "origin",
+                "field",
                 "ttl_secs",
                 "request_id",
                 "wait_timeout_sec",
@@ -2563,6 +2936,7 @@ impl ScopedBroker {
         let raw_uri = req_nonempty_str(obj, "uri")?;
         let consumer_id = req_nonempty_str(obj, "consumer_id")?;
         let raw_origin = req_nonempty_str(obj, "origin")?;
+        let requested_field_raw = opt_string_field(obj, "field")?;
         let ttl_secs = opt_i64_field(obj, "ttl_secs")?
             .map(|v| v.clamp(1, MAX_SECRET_REF_TTL_SECS as i64) as u64)
             .unwrap_or(DEFAULT_SECRET_REF_TTL_SECS);
@@ -2578,6 +2952,124 @@ impl ScopedBroker {
                 format!("Consumer '{consumer_id}' is not registered or has been revoked."),
             )
         })?;
+
+        let parsed_tier1 = Tier1SecretUri::parse(raw_uri.trim())
+            .map_err(|e| proto_err(ErrorCode::InvalidRequest, e.to_string()))?;
+
+        if let Tier1SecretUri::Ephemeral(eph_uri) = parsed_tier1 {
+            let normalized_origin = validate_prompt_origin(raw_origin).map_err(|e| {
+                proto_err(
+                    ErrorCode::InvalidRequest,
+                    format!("Invalid origin '{raw_origin}': {e}"),
+                )
+            })?;
+            let explicit_field = match requested_field_raw {
+                None => None,
+                Some("password") => Some(SecretField::Password),
+                Some("totp") => Some(SecretField::Totp),
+                Some(other) => {
+                    return Err(proto_err(
+                        ErrorCode::InvalidRequest,
+                        format!(
+                            "Invalid field '{other}' for kp-eph:// mint_secret_ref (expected 'password' or 'totp')."
+                        ),
+                    )
+                    .into());
+                }
+            };
+
+            let caller_key = derive_owner_prompt_caller_key(ctx, obj);
+            let state = self.lock_state();
+            if state.workspace.paused {
+                return Err(proto_err(ErrorCode::Paused, "Agent access is paused.").into());
+            }
+            if self.registered_consumer_scope(consumer_id).is_none() {
+                return Err(proto_err(
+                    ErrorCode::InvalidRequest,
+                    format!("Consumer '{consumer_id}' is not registered or has been revoked."),
+                )
+                .into());
+            }
+
+            let consumed = self
+                .ephemeral_store()
+                .take_for_origin(
+                    &caller_key,
+                    eph_uri.id(),
+                    &normalized_origin,
+                    Some(consumer_id),
+                )
+                .map_err(EphemeralError::into_protocol_error)?;
+            let target_field =
+                explicit_field.unwrap_or_else(|| consumed.kind.default_secret_field());
+            let eph_id_str = eph_uri.id().hyphenated().to_string();
+            let nil_vault_str = Uuid::nil().hyphenated().to_string();
+
+            let event_id = state.activity.begin(BeginActivity {
+                uid: ctx.caller.uid,
+                os_sid: ctx.caller.os_sid.as_deref(),
+                context: attribution,
+                action: "next_mint_secret_ref",
+                destination: Some(&normalized_origin),
+                entry: Some(&eph_id_str),
+                vault: Some("ephemeral"),
+                vault_id: Some(&nil_vault_str),
+                entry_title: Some("Ephemeral secret"),
+                ..Default::default()
+            })?;
+            let minted = match self.secret_refs().mint_ephemeral(
+                consumer_id,
+                &normalized_origin,
+                eph_uri.id(),
+                consumed.kind,
+                target_field,
+                consumed.secret,
+                ttl_secs,
+                consumed.expires_at,
+            ) {
+                Ok(m) => m,
+                Err(e) => {
+                    let _ = state.activity.finish(
+                        event_id,
+                        FinishActivity {
+                            outcome: "Failed",
+                            detail: Some(&format!(
+                                "Failed minting ephemeral secretRef for consumer '{consumer_id}'"
+                            )),
+                            ..Default::default()
+                        },
+                    );
+                    return Err(match e {
+                        crate::secret_ref::SecretRefError::Expired => {
+                            proto_err(ErrorCode::Expired, e.to_string()).into()
+                        }
+                        other => proto_err(ErrorCode::InvalidRequest, other.to_string()).into(),
+                    });
+                }
+            };
+            let _ = state.activity.authorize(event_id, "Owner ephemeral prompt");
+            let _ = state.activity.finish(
+                event_id,
+                FinishActivity {
+                    outcome: "Succeeded",
+                    detail: Some(&format!(
+                        "Minted single-use ephemeral secretRef for consumer '{consumer_id}'"
+                    )),
+                    ..Default::default()
+                },
+            );
+
+            return Ok(serde_json::to_value(minted)
+                .map_err(|_| proto_err(ErrorCode::InvalidResponse, ""))?);
+        }
+
+        if requested_field_raw.is_some() {
+            return Err(proto_err(
+                ErrorCode::InvalidRequest,
+                "Use #<field> fragment on kp:// URIs; 'field' parameter is only for kp-eph:// URIs.",
+            )
+            .into());
+        }
 
         self.refresh_vaults_for_uris(&[raw_uri]).await;
 
@@ -2806,8 +3298,6 @@ impl ScopedBroker {
     ) -> BrokerResult<Value> {
         self.check_not_paused()?;
 
-        let vault_id = req_uuid_field(obj, "vault")?;
-        let entry_id = req_uuid_field(obj, "entry")?;
         let raw_origin = req_nonempty_str(obj, "origin")?;
         let dest = Destination::parse_origin(raw_origin, &[Scheme::Ssh])?;
         let origin_url = dest.url();
@@ -2845,6 +3335,9 @@ impl ScopedBroker {
                 command: String,
                 sudo: bool,
                 sudo_entry: Option<Uuid>,
+                username: Option<String>,
+                password_uri: Option<Box<Tier1SecretUri>>,
+                sudo_secret_uri: Option<Box<Tier1SecretUri>>,
             },
             Upload {
                 remote_path: String,
@@ -2858,7 +3351,7 @@ impl ScopedBroker {
             },
         }
 
-        let ssh_op = match op {
+        let (vault_entry, ssh_op) = match op {
             "next_ssh_exec" => {
                 reject_unknown_keys(
                     obj,
@@ -2871,6 +3364,9 @@ impl ScopedBroker {
                         "command",
                         "sudo",
                         "sudo_entry",
+                        "username",
+                        "password_uri",
+                        "sudo_secret_uri",
                         "attachment",
                         "host_key_sha256",
                         "timeout",
@@ -2882,6 +3378,19 @@ impl ScopedBroker {
                         "token",
                     ],
                 )?;
+                let vault_opt = opt_uuid_field(obj, "vault")?;
+                let entry_opt = opt_uuid_field(obj, "entry")?;
+                let vault_entry = match (vault_opt, entry_opt) {
+                    (Some(v), Some(e)) => Some((v, e)),
+                    (None, None) => None,
+                    _ => {
+                        return Err(proto_err(
+                            ErrorCode::InvalidRequest,
+                            "Provide both 'vault' and 'entry' together, or omit both when using username + password_uri.",
+                        )
+                        .into());
+                    }
+                };
                 let command = req_nonempty_str(obj, "command")?.to_owned();
                 if command.contains('\0') {
                     return Err(proto_err(
@@ -2892,6 +3401,22 @@ impl ScopedBroker {
                 }
                 let sudo = opt_bool_field(obj, "sudo", false)?;
                 let sudo_entry = opt_uuid_field(obj, "sudo_entry")?;
+                let username = opt_string_field(obj, "username")?.map(str::to_owned);
+                let password_uri = match opt_string_field(obj, "password_uri")? {
+                    Some(raw) => Some(Box::new(
+                        Tier1SecretUri::parse(raw.trim())
+                            .map_err(|e| proto_err(ErrorCode::InvalidRequest, e.to_string()))?,
+                    )),
+                    None => None,
+                };
+                let sudo_secret_uri = match opt_string_field(obj, "sudo_secret_uri")? {
+                    Some(raw) => Some(Box::new(
+                        Tier1SecretUri::parse(raw.trim())
+                            .map_err(|e| proto_err(ErrorCode::InvalidRequest, e.to_string()))?,
+                    )),
+                    None => None,
+                };
+
                 if sudo_entry.is_some() && !sudo {
                     return Err(proto_err(
                         ErrorCode::InvalidRequest,
@@ -2899,13 +3424,90 @@ impl ScopedBroker {
                     )
                     .into());
                 }
-                NextSshOp::Exec {
-                    command,
-                    sudo,
-                    sudo_entry,
+                if sudo_secret_uri.is_some() && !sudo {
+                    return Err(proto_err(
+                        ErrorCode::InvalidRequest,
+                        "sudo_secret_uri requires sudo: true.",
+                    )
+                    .into());
                 }
+                if sudo_entry.is_some() && sudo_secret_uri.is_some() {
+                    return Err(proto_err(
+                        ErrorCode::InvalidRequest,
+                        "Provide either sudo_entry or sudo_secret_uri, not both.",
+                    )
+                    .into());
+                }
+                if sudo_entry.is_some() && vault_entry.is_none() {
+                    return Err(proto_err(
+                        ErrorCode::InvalidRequest,
+                        "sudo_entry requires vault and entry.",
+                    )
+                    .into());
+                }
+                if vault_entry.is_none() {
+                    if password_uri.is_none() || username.is_none() {
+                        return Err(proto_err(
+                            ErrorCode::InvalidRequest,
+                            "next_ssh_exec requires either (vault, entry) or (username, password_uri).",
+                        )
+                        .into());
+                    }
+                    if attachment_name.is_some() {
+                        return Err(proto_err(
+                            ErrorCode::InvalidRequest,
+                            "attachment requires vault and entry.",
+                        )
+                        .into());
+                    }
+                }
+                let uses_ephemeral = password_uri
+                    .as_deref()
+                    .is_some_and(Tier1SecretUri::is_ephemeral)
+                    || sudo_secret_uri
+                        .as_deref()
+                        .is_some_and(Tier1SecretUri::is_ephemeral);
+                if uses_ephemeral && vault_entry.is_none() && requested_host_key.is_none() {
+                    return Err(proto_err(
+                        ErrorCode::InvalidRequest,
+                        "host_key_sha256 is required when using kp-eph:// without a vault entry.",
+                    )
+                    .into());
+                }
+                if let (
+                    Some(Tier1SecretUri::Ephemeral(p_eph)),
+                    Some(Tier1SecretUri::Ephemeral(s_eph)),
+                ) = (password_uri.as_deref(), sudo_secret_uri.as_deref())
+                {
+                    if p_eph.id() == s_eph.id() {
+                        return Err(proto_err(
+                            ErrorCode::InvalidRequest,
+                            "password_uri and sudo_secret_uri cannot reference the same single-use kp-eph:// URI.",
+                        )
+                        .into());
+                    }
+                }
+
+                (
+                    vault_entry,
+                    NextSshOp::Exec {
+                        command,
+                        sudo,
+                        sudo_entry,
+                        username,
+                        password_uri,
+                        sudo_secret_uri,
+                    },
+                )
             }
             "next_ssh_upload" => {
+                if obj.contains_key("password_uri") || obj.contains_key("sudo_secret_uri") {
+                    return Err(proto_err(
+                        ErrorCode::InvalidRequest,
+                        "password_uri and sudo_secret_uri are only supported on next_ssh_exec (not ssh_transfer).",
+                    )
+                    .into());
+                }
                 reject_unknown_keys(
                     obj,
                     &[
@@ -2929,6 +3531,8 @@ impl ScopedBroker {
                         "token",
                     ],
                 )?;
+                let vault_id = req_uuid_field(obj, "vault")?;
+                let entry_id = req_uuid_field(obj, "entry")?;
                 let remote_path = req_nonempty_str(obj, "remote_path")?.to_owned();
                 let mode =
                     Some(parse_next_octal_mode(opt_string_field(obj, "mode")?)?.unwrap_or(0o600));
@@ -2960,13 +3564,23 @@ impl ScopedBroker {
                     )
                     .into());
                 };
-                NextSshOp::Upload {
-                    remote_path,
-                    mode,
-                    upload_bytes,
-                }
+                (
+                    Some((vault_id, entry_id)),
+                    NextSshOp::Upload {
+                        remote_path,
+                        mode,
+                        upload_bytes,
+                    },
+                )
             }
             "next_ssh_download" => {
+                if obj.contains_key("password_uri") || obj.contains_key("sudo_secret_uri") {
+                    return Err(proto_err(
+                        ErrorCode::InvalidRequest,
+                        "password_uri and sudo_secret_uri are only supported on next_ssh_exec (not ssh_transfer).",
+                    )
+                    .into());
+                }
                 reject_unknown_keys(
                     obj,
                     &[
@@ -2989,6 +3603,8 @@ impl ScopedBroker {
                         "token",
                     ],
                 )?;
+                let vault_id = req_uuid_field(obj, "vault")?;
+                let entry_id = req_uuid_field(obj, "entry")?;
                 let remote_path = req_nonempty_str(obj, "remote_path")?.to_owned();
                 let encoding_base64 = match opt_string_field(obj, "encoding")? {
                     Some("text") | None => false,
@@ -3017,46 +3633,81 @@ impl ScopedBroker {
                     }
                     None => default_max,
                 };
-                NextSshOp::Download {
-                    remote_path,
-                    encoding_base64,
-                    max_bytes,
-                }
+                (
+                    Some((vault_id, entry_id)),
+                    NextSshOp::Download {
+                        remote_path,
+                        encoding_base64,
+                        max_bytes,
+                    },
+                )
             }
             _ => unreachable!(),
         };
 
-        let _ = self.check_and_reload_vault(vault_id, false, true).await;
-
-        let entry_uri = SecretUri::id(vault_id, entry_id, SecretField::Password).to_uri_string();
-        let resolved = self
-            .resolve_uri_in_workspace(&entry_uri)
-            .map_err(ResolveUriError::into_protocol)?;
-        if !resolved.policy_hints.allows_origin(&origin_url) {
-            return Err(proto_err(
-                ErrorCode::Declined,
-                format!("Origin {origin_url} is not permitted by entry's keeper.origins policy."),
-            )
-            .into());
+        // Refresh all vaults referenced by (vault, entry) or kp:// URI fields BEFORE auth.
+        if let Some((vid, _)) = vault_entry {
+            let _ = self.check_and_reload_vault(vid, false, true).await;
+        }
+        let mut vault_uri_strings: Vec<String> = Vec::new();
+        if let NextSshOp::Exec {
+            password_uri,
+            sudo_secret_uri,
+            ..
+        } = &ssh_op
+        {
+            if let Some(Tier1SecretUri::Vault(u)) = password_uri.as_deref() {
+                vault_uri_strings.push(u.to_uri_string());
+            }
+            if let Some(Tier1SecretUri::Vault(u)) = sudo_secret_uri.as_deref() {
+                vault_uri_strings.push(u.to_uri_string());
+            }
+        }
+        if !vault_uri_strings.is_empty() {
+            let refs: Vec<&str> = vault_uri_strings.iter().map(String::as_str).collect();
+            self.refresh_vaults_for_uris(&refs).await;
         }
 
-        let mut auth_targets = vec![AuthTargetSpec {
-            vault_id: resolved.vault_id,
-            entry_id: resolved.entry_id,
-            entry_title: resolved.title.clone(),
-            origins: vec![origin_url.clone()],
-            executable_name: None,
-            raw_executable: None,
-            blocked_extra_env: false,
-            preferred_tier: resolved.policy_hints.tier,
-            consumer_id: None,
-            scope_qualifier: None,
-        }];
+        // Resolve & enforce keeper.origins on ALL kp:// / vault targets BEFORE touching
+        // EphemeralSecretStore!
+        let mut auth_targets: Vec<AuthTargetSpec> = Vec::new();
+        let mut primary_resolved: Option<ResolvedBrokerEntry> = None;
+
+        if let Some((vault_id, entry_id)) = vault_entry {
+            let entry_uri =
+                SecretUri::id(vault_id, entry_id, SecretField::Password).to_uri_string();
+            let resolved = self
+                .resolve_uri_in_workspace(&entry_uri)
+                .map_err(ResolveUriError::into_protocol)?;
+            if !resolved.policy_hints.allows_origin(&origin_url) {
+                return Err(proto_err(
+                    ErrorCode::Declined,
+                    format!(
+                        "Origin {origin_url} is not permitted by entry's keeper.origins policy."
+                    ),
+                )
+                .into());
+            }
+            auth_targets.push(AuthTargetSpec {
+                vault_id: resolved.vault_id,
+                entry_id: resolved.entry_id,
+                entry_title: resolved.title.clone(),
+                origins: vec![origin_url.clone()],
+                executable_name: None,
+                raw_executable: None,
+                blocked_extra_env: false,
+                preferred_tier: resolved.policy_hints.tier,
+                consumer_id: None,
+                scope_qualifier: None,
+            });
+            primary_resolved = Some(resolved);
+        }
+
         let sudo_entry_id = match &ssh_op {
             NextSshOp::Exec { sudo_entry, .. } => *sudo_entry,
             _ => None,
         };
-        if let Some(seid) = sudo_entry_id {
+        if let (Some((vault_id, _)), Some(seid)) = (vault_entry, sudo_entry_id) {
             let sudo_uri = SecretUri::id(vault_id, seid, SecretField::Password).to_uri_string();
             let sudo_resolved = self
                 .resolve_uri_in_workspace(&sudo_uri)
@@ -3084,66 +3735,339 @@ impl ScopedBroker {
             });
         }
 
-        let summary = match &ssh_op {
-            NextSshOp::Exec { sudo, .. } => format!(
-                "Allow SSH/SFTP (secret hidden) {} using '{}' on {}",
-                if *sudo { "sudo exec" } else { "exec" },
-                resolved.title,
-                origin_url
-            ),
-            NextSshOp::Upload { remote_path, .. } => format!(
-                "Allow SSH/SFTP (secret hidden) upload to '{}' using '{}' on {}",
-                remote_path, resolved.title, origin_url
-            ),
-            NextSshOp::Download { remote_path, .. } => format!(
-                "Allow SSH/SFTP (secret hidden) download from '{}' using '{}' on {}",
-                remote_path, resolved.title, origin_url
-            ),
-        };
-
-        let autonomous = match self
-            .authorize_next_actions(
-                RuleTier::Tier1Ssh,
-                auth_targets,
-                session_token,
-                request_id,
-                wait_timeout_sec,
-                summary,
-            )
-            .await?
+        let mut resolved_pw_uri: Option<ResolvedBrokerEntry> = None;
+        let mut resolved_sudo_uri: Option<ResolvedBrokerEntry> = None;
+        if let NextSshOp::Exec {
+            password_uri,
+            sudo_secret_uri,
+            ..
+        } = &ssh_op
         {
-            NextAuthOutcome::Pending(pending_resp) => return Ok(pending_resp),
-            NextAuthOutcome::Authorized { autonomous } => autonomous,
-        };
-
-        // Post-wait re-validation.
-        self.check_not_paused()?;
-        let _ = self.check_and_reload_vault(vault_id, false, false).await;
-        let resolved = self
-            .resolve_uri_in_workspace(&entry_uri)
-            .map_err(ResolveUriError::into_protocol)?;
-        if !resolved.policy_hints.allows_origin(&origin_url) {
-            return Err(proto_err(
-                ErrorCode::Declined,
-                format!("Origin {origin_url} is not permitted by entry's keeper.origins policy."),
-            )
-            .into());
-        }
-        if let Some(seid) = sudo_entry_id {
-            let sudo_uri = SecretUri::id(vault_id, seid, SecretField::Password).to_uri_string();
-            let sudo_resolved = self
-                .resolve_uri_in_workspace(&sudo_uri)
-                .map_err(ResolveUriError::into_protocol)?;
-            if !sudo_resolved.policy_hints.allows_origin(&origin_url) {
-                return Err(proto_err(
-                    ErrorCode::Declined,
-                    format!(
-                        "Origin {origin_url} is not permitted by sudo_entry's keeper.origins policy."
-                    ),
-                )
-                .into());
+            if let Some(Tier1SecretUri::Vault(u)) = password_uri.as_deref() {
+                let r = self
+                    .resolve_uri_in_workspace(&u.to_uri_string())
+                    .map_err(ResolveUriError::into_protocol)?;
+                if !r.policy_hints.allows_origin(&origin_url) {
+                    return Err(proto_err(
+                        ErrorCode::Declined,
+                        format!(
+                            "Origin {origin_url} is not permitted by password_uri's keeper.origins policy."
+                        ),
+                    )
+                    .into());
+                }
+                auth_targets.push(AuthTargetSpec {
+                    vault_id: r.vault_id,
+                    entry_id: r.entry_id,
+                    entry_title: r.title.clone(),
+                    origins: vec![origin_url.clone()],
+                    executable_name: None,
+                    raw_executable: None,
+                    blocked_extra_env: false,
+                    preferred_tier: r.policy_hints.tier,
+                    consumer_id: None,
+                    scope_qualifier: None,
+                });
+                resolved_pw_uri = Some(r);
+            }
+            if let Some(Tier1SecretUri::Vault(u)) = sudo_secret_uri.as_deref() {
+                let r = self
+                    .resolve_uri_in_workspace(&u.to_uri_string())
+                    .map_err(ResolveUriError::into_protocol)?;
+                if !r.policy_hints.allows_origin(&origin_url) {
+                    return Err(proto_err(
+                        ErrorCode::Declined,
+                        format!(
+                            "Origin {origin_url} is not permitted by sudo_secret_uri's keeper.origins policy."
+                        ),
+                    )
+                    .into());
+                }
+                auth_targets.push(AuthTargetSpec {
+                    vault_id: r.vault_id,
+                    entry_id: r.entry_id,
+                    entry_title: r.title.clone(),
+                    origins: vec![origin_url.clone()],
+                    executable_name: None,
+                    raw_executable: None,
+                    blocked_extra_env: false,
+                    preferred_tier: r.policy_hints.tier,
+                    consumer_id: None,
+                    scope_qualifier: None,
+                });
+                resolved_sudo_uri = Some(r);
             }
         }
+
+        let autonomous = if !auth_targets.is_empty() {
+            let label_title = primary_resolved
+                .as_ref()
+                .or(resolved_pw_uri.as_ref())
+                .or(resolved_sudo_uri.as_ref())
+                .map(|r| r.title.as_str())
+                .unwrap_or("SSH credential");
+            let summary = match &ssh_op {
+                NextSshOp::Exec { sudo, .. } => format!(
+                    "Allow SSH/SFTP (secret hidden) {} using '{}' on {}",
+                    if *sudo { "sudo exec" } else { "exec" },
+                    label_title,
+                    origin_url
+                ),
+                NextSshOp::Upload { remote_path, .. } => format!(
+                    "Allow SSH/SFTP (secret hidden) upload to '{}' using '{}' on {}",
+                    remote_path, label_title, origin_url
+                ),
+                NextSshOp::Download { remote_path, .. } => format!(
+                    "Allow SSH/SFTP (secret hidden) download from '{}' using '{}' on {}",
+                    remote_path, label_title, origin_url
+                ),
+            };
+            let auto = match self
+                .authorize_next_actions(
+                    RuleTier::Tier1Ssh,
+                    auth_targets,
+                    session_token,
+                    request_id,
+                    wait_timeout_sec,
+                    summary,
+                )
+                .await?
+            {
+                NextAuthOutcome::Pending(pending_resp) => return Ok(pending_resp),
+                NextAuthOutcome::Authorized { autonomous } => autonomous,
+            };
+
+            // Post-wait re-validation on all vault targets BEFORE touching EphemeralSecretStore.
+            self.check_not_paused()?;
+            if let Some((vault_id, entry_id)) = vault_entry {
+                let _ = self.check_and_reload_vault(vault_id, false, false).await;
+                let entry_uri =
+                    SecretUri::id(vault_id, entry_id, SecretField::Password).to_uri_string();
+                let resolved = self
+                    .resolve_uri_in_workspace(&entry_uri)
+                    .map_err(ResolveUriError::into_protocol)?;
+                if !resolved.policy_hints.allows_origin(&origin_url) {
+                    return Err(proto_err(
+                        ErrorCode::Declined,
+                        format!(
+                            "Origin {origin_url} is not permitted by entry's keeper.origins policy."
+                        ),
+                    )
+                    .into());
+                }
+                primary_resolved = Some(resolved);
+                if let Some(seid) = sudo_entry_id {
+                    let sudo_uri =
+                        SecretUri::id(vault_id, seid, SecretField::Password).to_uri_string();
+                    let sudo_resolved = self
+                        .resolve_uri_in_workspace(&sudo_uri)
+                        .map_err(ResolveUriError::into_protocol)?;
+                    if !sudo_resolved.policy_hints.allows_origin(&origin_url) {
+                        return Err(proto_err(
+                            ErrorCode::Declined,
+                            format!(
+                                "Origin {origin_url} is not permitted by sudo_entry's keeper.origins policy."
+                            ),
+                        )
+                        .into());
+                    }
+                }
+            }
+            if !vault_uri_strings.is_empty() {
+                let refs: Vec<&str> = vault_uri_strings.iter().map(String::as_str).collect();
+                self.refresh_vaults_for_uris_with_cooldown(&refs, false)
+                    .await;
+            }
+            if let NextSshOp::Exec {
+                password_uri,
+                sudo_secret_uri,
+                ..
+            } = &ssh_op
+            {
+                if let Some(Tier1SecretUri::Vault(u)) = password_uri.as_deref() {
+                    let r = self
+                        .resolve_uri_in_workspace(&u.to_uri_string())
+                        .map_err(ResolveUriError::into_protocol)?;
+                    if !r.policy_hints.allows_origin(&origin_url) {
+                        return Err(proto_err(
+                            ErrorCode::Declined,
+                            format!(
+                                "Origin {origin_url} is not permitted by password_uri's keeper.origins policy."
+                            ),
+                        )
+                        .into());
+                    }
+                    resolved_pw_uri = Some(r);
+                }
+                if let Some(Tier1SecretUri::Vault(u)) = sudo_secret_uri.as_deref() {
+                    let r = self
+                        .resolve_uri_in_workspace(&u.to_uri_string())
+                        .map_err(ResolveUriError::into_protocol)?;
+                    if !r.policy_hints.allows_origin(&origin_url) {
+                        return Err(proto_err(
+                            ErrorCode::Declined,
+                            format!(
+                                "Origin {origin_url} is not permitted by sudo_secret_uri's keeper.origins policy."
+                            ),
+                        )
+                        .into());
+                    }
+                    resolved_sudo_uri = Some(r);
+                }
+            }
+            auto
+        } else {
+            self.check_not_paused()?;
+            false
+        };
+
+        // Load vault-backed SSH credentials & any kp:// URI secrets BEFORE burning ephemeral secrets!
+        let mut secret_material = if let Some((vault_id, entry_id)) = vault_entry {
+            self.load_next_ssh_secret_material(
+                vault_id,
+                entry_id,
+                sudo_entry_id,
+                attachment_name,
+                secrets_out,
+            )
+            .await?
+        } else {
+            SecretMaterial {
+                username: match &ssh_op {
+                    NextSshOp::Exec { username, .. } => username.clone().unwrap_or_default(),
+                    _ => String::new(),
+                },
+                password: Zeroizing::new(String::new()),
+                url: origin_url.clone(),
+                totp_code: None,
+                custom_attributes: BTreeMap::new(),
+                ssh_private_key: None,
+                ssh_passphrase: None,
+                forbidden_variants: Vec::new(),
+            }
+        };
+
+        if let NextSshOp::Exec {
+            username: Some(override_user),
+            ..
+        } = &ssh_op
+        {
+            secret_material.username = override_user.clone();
+        }
+        if let Some(ref r_pw) = resolved_pw_uri {
+            let raw = self.fetch_resolved_secret(r_pw, secrets_out).await?;
+            let pw = Zeroizing::new(String::from_utf8(raw.to_vec()).map_err(|_| {
+                proto_err(
+                    ErrorCode::InvalidRequest,
+                    "SSH password_uri secret must be valid UTF-8.",
+                )
+            })?);
+            if !pw.is_empty() {
+                secret_material
+                    .forbidden_variants
+                    .push(pw.as_str().to_owned());
+            }
+            secret_material.password = pw;
+        }
+        if let Some(ref r_sudo) = resolved_sudo_uri {
+            let raw = self.fetch_resolved_secret(r_sudo, secrets_out).await?;
+            let sudo_pw = Zeroizing::new(String::from_utf8(raw.to_vec()).map_err(|_| {
+                proto_err(
+                    ErrorCode::InvalidRequest,
+                    "SSH sudo_secret_uri secret must be valid UTF-8.",
+                )
+            })?);
+            if !sudo_pw.is_empty() {
+                secret_material
+                    .forbidden_variants
+                    .push(sudo_pw.as_str().to_owned());
+            }
+            secret_material
+                .custom_attributes
+                .insert("sudo_password".to_owned(), sudo_pw);
+        }
+
+        // Atomically validate and burn any kp-eph:// secrets RIGHT BEFORE dialing SSH!
+        let mut primary_eph_id: Option<Uuid> = None;
+        if let NextSshOp::Exec {
+            password_uri,
+            sudo_secret_uri,
+            ..
+        } = &ssh_op
+        {
+            let target_origins = [origin_url.clone()];
+            let mut eph_roles: Vec<bool> = Vec::new(); // true = password, false = sudo
+            let mut eph_batch: Vec<(Uuid, &[String])> = Vec::new();
+            if let Some(Tier1SecretUri::Ephemeral(eph)) = password_uri.as_deref() {
+                primary_eph_id = Some(eph.id());
+                eph_roles.push(true);
+                eph_batch.push((eph.id(), &target_origins));
+            }
+            if let Some(Tier1SecretUri::Ephemeral(eph)) = sudo_secret_uri.as_deref() {
+                if primary_eph_id.is_none() {
+                    primary_eph_id = Some(eph.id());
+                }
+                eph_roles.push(false);
+                eph_batch.push((eph.id(), &target_origins));
+            }
+            if !eph_batch.is_empty() {
+                let caller_key = derive_owner_prompt_caller_key(ctx, obj);
+                let consumed_batch = self
+                    .ephemeral_store()
+                    .take_batch(&caller_key, &eph_batch, None)
+                    .map_err(EphemeralError::into_protocol_error)?;
+                for (is_password, consumed) in eph_roles.into_iter().zip(consumed_batch) {
+                    let val = Zeroizing::new(String::from_utf8(consumed.secret.to_vec()).map_err(
+                        |_| {
+                            proto_err(
+                                ErrorCode::InvalidRequest,
+                                "Ephemeral SSH secret must be valid UTF-8.",
+                            )
+                        },
+                    )?);
+                    if !val.is_empty() {
+                        secrets_out.push(val.clone());
+                        secret_material
+                            .forbidden_variants
+                            .push(val.as_str().to_owned());
+                    }
+                    if is_password {
+                        secret_material.password = val;
+                    } else {
+                        secret_material
+                            .custom_attributes
+                            .insert("sudo_password".to_owned(), val);
+                    }
+                }
+            }
+        }
+
+        let (audit_entry_id, audit_vault_name, audit_vault_id, audit_title) =
+            if let Some(ref resolved) = primary_resolved {
+                (
+                    resolved.entry_id.hyphenated().to_string(),
+                    resolved.vault_name.clone(),
+                    Some(resolved.vault_id.hyphenated().to_string()),
+                    resolved.title.clone(),
+                )
+            } else if let Some(ref resolved) = resolved_pw_uri {
+                (
+                    resolved.entry_id.hyphenated().to_string(),
+                    resolved.vault_name.clone(),
+                    Some(resolved.vault_id.hyphenated().to_string()),
+                    resolved.title.clone(),
+                )
+            } else {
+                (
+                    primary_eph_id
+                        .unwrap_or_else(Uuid::nil)
+                        .hyphenated()
+                        .to_string(),
+                    "ephemeral".to_owned(),
+                    None,
+                    "Ephemeral SSH secret".to_owned(),
+                )
+            };
 
         let event_id = {
             let state = self.lock_state();
@@ -3153,10 +4077,10 @@ impl ScopedBroker {
                 context: attribution,
                 action: op,
                 destination: Some(&origin_url),
-                entry: Some(&resolved.entry_id.hyphenated().to_string()),
-                vault: Some(&resolved.vault_name),
-                vault_id: Some(&resolved.vault_id.hyphenated().to_string()),
-                entry_title: Some(&resolved.title),
+                entry: Some(&audit_entry_id),
+                vault: Some(&audit_vault_name),
+                vault_id: audit_vault_id.as_deref(),
+                entry_title: Some(&audit_title),
                 ..Default::default()
             })?;
             let _ = state.activity.authorize_autonomous(
@@ -3170,16 +4094,6 @@ impl ScopedBroker {
             );
             id
         };
-
-        let secret_material = self
-            .load_next_ssh_secret_material(
-                vault_id,
-                entry_id,
-                sudo_entry_id,
-                attachment_name,
-                secrets_out,
-            )
-            .await?;
 
         let pinned_keys: Vec<(String, String)> = requested_host_key
             .into_iter()
@@ -3932,7 +4846,11 @@ impl ScopedBroker {
         }))
     }
 
-    async fn handle_next_approval_status(&self, obj: &Map<String, Value>) -> BrokerResult<Value> {
+    async fn handle_next_approval_status(
+        &self,
+        obj: &Map<String, Value>,
+        ctx: &BrokerRequestContext,
+    ) -> BrokerResult<Value> {
         reject_unknown_keys(
             obj,
             &["version", "operation", "request_id", "context", "token"],
@@ -3944,19 +4862,540 @@ impl ScopedBroker {
                 "request_id UUID is required for next_approval_status.",
             )
         })?;
-        match self.next_approvals().status(request_id) {
-            Some((info, expires_in_secs)) => Ok(json!({
+        if let Some((info, expires_in_secs)) = self.next_approvals().status(request_id) {
+            return Ok(json!({
                 "request_id": info.request_id.hyphenated().to_string(),
                 "status": info.status.as_str(),
                 "tier": info.tier,
                 "summary": info.summary,
                 "expires_in_secs": expires_in_secs,
+            }));
+        }
+
+        let caller_key = derive_owner_prompt_caller_key(ctx, obj);
+        if let Some(lookup) = self
+            .owner_prompts()
+            .status_for_caller(request_id, &caller_key)
+        {
+            return match lookup {
+                OwnerPromptStatusLookup::CallerMismatch => Err(proto_err(
+                    ErrorCode::Declined,
+                    "request_id belongs to a different caller.",
+                )
+                .into()),
+                OwnerPromptStatusLookup::Pending { remaining_sec } => Ok(json!({
+                    "request_id": request_id.hyphenated().to_string(),
+                    "status": "pending",
+                    "expires_in_secs": remaining_sec,
+                })),
+                OwnerPromptStatusLookup::Denied { reason } => Ok(json!({
+                    "request_id": request_id.hyphenated().to_string(),
+                    "status": "denied",
+                    "reason": reason,
+                    "expires_in_secs": 0,
+                })),
+                OwnerPromptStatusLookup::Expired => Ok(json!({
+                    "request_id": request_id.hyphenated().to_string(),
+                    "status": "expired",
+                    "expires_in_secs": 0,
+                })),
+                OwnerPromptStatusLookup::AlreadyDelivered => Ok(json!({
+                    "request_id": request_id.hyphenated().to_string(),
+                    "status": "consumed",
+                    "expires_in_secs": 0,
+                })),
+                OwnerPromptStatusLookup::ApprovedVault {
+                    uri,
+                    field_uris,
+                    group_path,
+                    title,
+                } => Ok(json!({
+                    "request_id": request_id.hyphenated().to_string(),
+                    "status": "approved",
+                    "uri": uri,
+                    "field_uris": field_uris,
+                    "group_path": group_path,
+                    "title": title,
+                    "expires_in_secs": 0,
+                })),
+                OwnerPromptStatusLookup::ApprovedEphemeral {
+                    ephemeral_ref,
+                    expires_in_sec,
+                    allowed_origins,
+                } => Ok(json!({
+                    "request_id": request_id.hyphenated().to_string(),
+                    "status": "approved",
+                    "ephemeral_ref": ephemeral_ref,
+                    "expires_in_sec": expires_in_sec,
+                    "expires_in_secs": expires_in_sec,
+                    "allowed_origins": allowed_origins,
+                })),
+            };
+        }
+
+        Ok(json!({
+            "request_id": request_id.hyphenated().to_string(),
+            "status": "not_found",
+            "expires_in_secs": 0,
+        }))
+    }
+
+    async fn handle_next_request_vault_credential(
+        &self,
+        obj: &Map<String, Value>,
+        attribution: &Attribution,
+        ctx: &BrokerRequestContext,
+    ) -> BrokerResult<Value> {
+        reject_unknown_keys(
+            obj,
+            &[
+                "version",
+                "operation",
+                "title",
+                "reason",
+                "group_path",
+                "url",
+                "allowed_origins",
+                "fields",
+                "vault",
+                "wait_timeout_sec",
+                "request_id",
+                "context",
+                "token",
+            ],
+        )?;
+        self.check_not_paused()?;
+        if self.is_headless_mode() && !self.is_owner_plane_enabled() {
+            return Err(proto_err(
+                ErrorCode::Unavailable,
+                "Owner credential prompts require Desktop UI or an active Headless Owner Plane.",
+            )
+            .into());
+        }
+
+        let raw_title = req_nonempty_str(obj, "title")?;
+        let title = sanitize_agent_display_text(raw_title, 120);
+        if title.is_empty() {
+            return Err(proto_err(
+                ErrorCode::InvalidRequest,
+                "title must contain at least one printable character.",
+            )
+            .into());
+        }
+
+        let raw_reason = req_nonempty_str(obj, "reason")?;
+        let reason = sanitize_agent_display_text(raw_reason, 500);
+        if reason.is_empty() {
+            return Err(proto_err(
+                ErrorCode::InvalidRequest,
+                "reason must contain at least one printable character.",
+            )
+            .into());
+        }
+
+        let raw_group_path = req_nonempty_str(obj, "group_path")?;
+        let group_path = validate_group_path(raw_group_path)
+            .map_err(|e| proto_err(ErrorCode::InvalidRequest, e.to_string()))?;
+        let group_path_display = group_path.join("/");
+
+        let url_opt = opt_string_field(obj, "url")?.map(str::to_owned);
+        let url_origin = if let Some(ref raw_url) = url_opt {
+            let parsed = url::Url::parse(raw_url)
+                .map_err(|e| proto_err(ErrorCode::InvalidRequest, format!("Invalid url: {e}")))?;
+            let host = parsed
+                .host_str()
+                .ok_or_else(|| proto_err(ErrorCode::InvalidRequest, "url missing host."))?;
+            let port = parsed
+                .port_or_known_default()
+                .ok_or_else(|| proto_err(ErrorCode::InvalidRequest, "url missing port."))?;
+            let raw_origin = format!("{}://{}:{}", parsed.scheme(), host, port);
+            let norm = validate_prompt_origin(&raw_origin).map_err(|e| {
+                proto_err(
+                    ErrorCode::InvalidRequest,
+                    format!("Invalid url origin '{raw_url}': {e}"),
+                )
+            })?;
+            Some(norm)
+        } else {
+            None
+        };
+
+        let raw_origins = match obj.get("allowed_origins") {
+            Some(v) => parse_string_array(Some(v), "allowed_origins")?,
+            None => Vec::new(),
+        };
+        if raw_origins.len() > 8 {
+            return Err(proto_err(
+                ErrorCode::InvalidRequest,
+                "allowed_origins supports at most 8 entries.",
+            )
+            .into());
+        }
+
+        let mut allowed_origins: Vec<String> = Vec::new();
+        for raw in &raw_origins {
+            let norm = validate_prompt_origin(raw).map_err(|e| {
+                proto_err(
+                    ErrorCode::InvalidRequest,
+                    format!("Invalid allowed origin '{raw}': {e}"),
+                )
+            })?;
+            if !allowed_origins.contains(&norm) {
+                allowed_origins.push(norm);
+            }
+        }
+        if let Some(ref uo) = url_origin {
+            if allowed_origins.is_empty() {
+                allowed_origins.push(uo.clone());
+            } else if !allowed_origins.contains(uo) {
+                return Err(proto_err(
+                    ErrorCode::InvalidRequest,
+                    format!("url origin '{uo}' must be included in allowed_origins."),
+                )
+                .into());
+            }
+        }
+        if allowed_origins.is_empty() {
+            return Err(proto_err(
+                ErrorCode::InvalidRequest,
+                "At least one of 'url' or 'allowed_origins' is required.",
+            )
+            .into());
+        }
+
+        let raw_fields = parse_string_array(obj.get("fields"), "fields")?;
+        if raw_fields.is_empty() || raw_fields.len() > 8 {
+            return Err(proto_err(
+                ErrorCode::InvalidRequest,
+                "fields must contain between 1 and 8 valid field names.",
+            )
+            .into());
+        }
+        let mut fields = Vec::with_capacity(raw_fields.len());
+        for raw_field in &raw_fields {
+            let validated = validate_credential_field_name(raw_field)
+                .map_err(|e| proto_err(ErrorCode::InvalidRequest, e.to_string()))?;
+            if !fields.contains(&validated) {
+                fields.push(validated);
+            }
+        }
+
+        let preferred_vault_id = match opt_string_field(obj, "vault")? {
+            Some(raw_vault) => {
+                let state = self.lock_state();
+                if let Ok(vid) = Uuid::parse_str(raw_vault) {
+                    if state.workspace.registry.get(vid).is_some() {
+                        Some(vid)
+                    } else {
+                        return Err(proto_err(
+                            ErrorCode::InvalidRequest,
+                            format!("Vault '{raw_vault}' was not found."),
+                        )
+                        .into());
+                    }
+                } else {
+                    let mut matches: Vec<Uuid> = state
+                        .workspace
+                        .registry
+                        .registrations()
+                        .iter()
+                        .filter(|r| r.name == raw_vault)
+                        .map(|r| r.id)
+                        .collect();
+                    if matches.is_empty() {
+                        matches = state
+                            .workspace
+                            .registry
+                            .registrations()
+                            .iter()
+                            .filter(|r| r.name.eq_ignore_ascii_case(raw_vault))
+                            .map(|r| r.id)
+                            .collect();
+                    }
+                    match matches.len() {
+                        1 => Some(matches[0]),
+                        0 => {
+                            return Err(proto_err(
+                                ErrorCode::InvalidRequest,
+                                format!("Vault '{raw_vault}' was not found."),
+                            )
+                            .into());
+                        }
+                        _ => {
+                            return Err(proto_err(
+                                ErrorCode::InvalidRequest,
+                                format!(
+                                    "Vault name '{raw_vault}' is ambiguous; pass the vault UUID."
+                                ),
+                            )
+                            .into());
+                        }
+                    }
+                }
+            }
+            None => None,
+        };
+
+        let wait_timeout_sec = opt_i64_field(obj, "wait_timeout_sec")?
+            .map(|v| v.clamp(0, OWNER_PROMPT_MAX_WAIT_SECS as i64) as u64)
+            .unwrap_or(OWNER_PROMPT_DEFAULT_WAIT_SECS);
+        let request_id = opt_uuid_field(obj, "request_id")?;
+        let caller_key = derive_owner_prompt_caller_key(ctx, obj);
+        let caller_label = derive_owner_prompt_caller_label(attribution);
+
+        let spec = OwnerPromptSpec::VaultCredential(VaultCredentialPromptSpec {
+            group_path,
+            group_path_display,
+            title,
+            reason,
+            url: url_opt,
+            allowed_origins,
+            fields,
+            preferred_vault_id,
+        });
+        let scope_fingerprint = compute_prompt_fingerprint(&spec);
+
+        match self
+            .owner_prompts()
+            .submit_or_wait(
+                request_id,
+                caller_key,
+                caller_label,
+                scope_fingerprint,
+                spec,
+                Duration::from_secs(wait_timeout_sec),
+                || self.notify_state_changed(),
+            )
+            .await
+        {
+            OwnerPromptWaitResult::Approved(OwnerPromptOutcome::VaultCredential {
+                uri,
+                field_uris,
+                group_path,
+                title,
+            }) => Ok(json!({
+                "status": "approved",
+                "uri": uri,
+                "field_uris": field_uris,
+                "group_path": group_path,
+                "title": title,
             })),
-            None => Ok(json!({
+            OwnerPromptWaitResult::Approved(_) => Err(proto_err(
+                ErrorCode::InvalidResponse,
+                "Unexpected prompt outcome kind.",
+            )
+            .into()),
+            OwnerPromptWaitResult::Pending { request_id, .. } => Ok(json!({
+                "status": "pending_approval",
                 "request_id": request_id.hyphenated().to_string(),
-                "status": "not_found",
-                "expires_in_secs": 0,
             })),
+            OwnerPromptWaitResult::Denied(reason) => Ok(json!({
+                "status": "denied",
+                "reason": reason,
+            })),
+            OwnerPromptWaitResult::Expired => {
+                Err(proto_err(ErrorCode::Expired, "The credential prompt expired.").into())
+            }
+            OwnerPromptWaitResult::AlreadyDelivered => Err(proto_err(
+                ErrorCode::Expired,
+                "The credential prompt result was already delivered.",
+            )
+            .into()),
+            OwnerPromptWaitResult::ScopeMismatch => Err(proto_err(
+                ErrorCode::InvalidRequest,
+                "request_id does not match the caller or credential prompt scope.",
+            )
+            .into()),
+            OwnerPromptWaitResult::QueueFull => Err(proto_err(
+                ErrorCode::Busy,
+                "Too many pending owner prompts; try again shortly.",
+            )
+            .into()),
+        }
+    }
+
+    async fn handle_next_prompt_ephemeral_secret(
+        &self,
+        obj: &Map<String, Value>,
+        attribution: &Attribution,
+        ctx: &BrokerRequestContext,
+    ) -> BrokerResult<Value> {
+        reject_unknown_keys(
+            obj,
+            &[
+                "version",
+                "operation",
+                "title",
+                "reason",
+                "kind",
+                "allowed_origins",
+                "consumer_id",
+                "wait_timeout_sec",
+                "request_id",
+                "context",
+                "token",
+            ],
+        )?;
+        self.check_not_paused()?;
+        if self.is_headless_mode() && !self.is_owner_plane_enabled() {
+            return Err(proto_err(
+                ErrorCode::Unavailable,
+                "Ephemeral secret prompts require Desktop UI or an active Headless Owner Plane.",
+            )
+            .into());
+        }
+
+        let raw_title = req_nonempty_str(obj, "title")?;
+        let title = sanitize_agent_display_text(raw_title, 120);
+        if title.is_empty() {
+            return Err(proto_err(
+                ErrorCode::InvalidRequest,
+                "title must contain at least one printable character.",
+            )
+            .into());
+        }
+
+        let raw_reason = req_nonempty_str(obj, "reason")?;
+        let reason = sanitize_agent_display_text(raw_reason, 500);
+        if reason.is_empty() {
+            return Err(proto_err(
+                ErrorCode::InvalidRequest,
+                "reason must contain at least one printable character.",
+            )
+            .into());
+        }
+
+        let kind: EphemeralKind = req_nonempty_str(obj, "kind")?
+            .parse()
+            .map_err(|msg: String| proto_err(ErrorCode::InvalidRequest, msg))?;
+
+        let raw_origins = parse_string_array(obj.get("allowed_origins"), "allowed_origins")?;
+        if raw_origins.is_empty() || raw_origins.len() > 8 {
+            return Err(proto_err(
+                ErrorCode::InvalidRequest,
+                "allowed_origins must contain between 1 and 8 valid origins.",
+            )
+            .into());
+        }
+        let mut allowed_origins = Vec::with_capacity(raw_origins.len());
+        for raw in &raw_origins {
+            let norm = validate_prompt_origin(raw).map_err(|e| {
+                proto_err(
+                    ErrorCode::InvalidRequest,
+                    format!("Invalid allowed origin '{raw}': {e}"),
+                )
+            })?;
+            if !allowed_origins.contains(&norm) {
+                allowed_origins.push(norm);
+            }
+        }
+
+        let consumer_id = match opt_string_field(obj, "consumer_id")? {
+            Some(cid) => {
+                if cid.len() > 128
+                    || cid.contains('\0')
+                    || cid.bytes().any(|b| b < 0x20 || b == 0x7f)
+                {
+                    return Err(proto_err(
+                        ErrorCode::InvalidRequest,
+                        "consumer_id must be 1..=128 printable characters.",
+                    )
+                    .into());
+                }
+                Some(cid.to_owned())
+            }
+            None => None,
+        };
+
+        let wait_timeout_sec = opt_i64_field(obj, "wait_timeout_sec")?
+            .map(|v| v.clamp(0, OWNER_PROMPT_MAX_WAIT_SECS as i64) as u64)
+            .unwrap_or(OWNER_PROMPT_DEFAULT_WAIT_SECS);
+        let request_id = opt_uuid_field(obj, "request_id")?;
+        let caller_key = derive_owner_prompt_caller_key(ctx, obj);
+        let caller_label = derive_owner_prompt_caller_label(attribution);
+
+        let spec = OwnerPromptSpec::EphemeralSecret(EphemeralSecretPromptSpec {
+            title,
+            reason,
+            kind,
+            allowed_origins,
+            consumer_id,
+            ttl_sec: EPHEMERAL_SECRET_TTL_SECS,
+        });
+        let scope_fingerprint = compute_prompt_fingerprint(&spec);
+
+        match self
+            .owner_prompts()
+            .submit_or_wait(
+                request_id,
+                caller_key,
+                caller_label,
+                scope_fingerprint,
+                spec,
+                Duration::from_secs(wait_timeout_sec),
+                || self.notify_state_changed(),
+            )
+            .await
+        {
+            OwnerPromptWaitResult::Approved(OwnerPromptOutcome::EphemeralSecret {
+                ephemeral_ref,
+                expires_at,
+                allowed_origins,
+            }) => {
+                let now = Instant::now();
+                let Some(remaining) = expires_at.checked_duration_since(now) else {
+                    return Err(proto_err(
+                        ErrorCode::Expired,
+                        "The ephemeral secret expired before delivery.",
+                    )
+                    .into());
+                };
+                if remaining.is_zero() {
+                    return Err(proto_err(
+                        ErrorCode::Expired,
+                        "The ephemeral secret expired before delivery.",
+                    )
+                    .into());
+                }
+                let expires_in_sec = remaining.as_secs().max(1);
+                Ok(json!({
+                    "status": "approved",
+                    "ephemeral_ref": ephemeral_ref,
+                    "expires_in_sec": expires_in_sec,
+                    "allowed_origins": allowed_origins,
+                }))
+            }
+            OwnerPromptWaitResult::Approved(_) => Err(proto_err(
+                ErrorCode::InvalidResponse,
+                "Unexpected prompt outcome kind.",
+            )
+            .into()),
+            OwnerPromptWaitResult::Pending { request_id, .. } => Ok(json!({
+                "status": "pending_approval",
+                "request_id": request_id.hyphenated().to_string(),
+            })),
+            OwnerPromptWaitResult::Denied(reason) => Ok(json!({
+                "status": "denied",
+                "reason": reason,
+            })),
+            OwnerPromptWaitResult::Expired => {
+                Err(proto_err(ErrorCode::Expired, "The ephemeral secret prompt expired.").into())
+            }
+            OwnerPromptWaitResult::AlreadyDelivered => Err(proto_err(
+                ErrorCode::Expired,
+                "The ephemeral secret reference was already delivered.",
+            )
+            .into()),
+            OwnerPromptWaitResult::ScopeMismatch => Err(proto_err(
+                ErrorCode::InvalidRequest,
+                "request_id does not match the caller or ephemeral prompt scope.",
+            )
+            .into()),
+            OwnerPromptWaitResult::QueueFull => Err(proto_err(
+                ErrorCode::Busy,
+                "Too many pending owner prompts; try again shortly.",
+            )
+            .into()),
         }
     }
 
@@ -4238,21 +5677,25 @@ impl ScopedBroker {
         // Push `consumer_secret` to `secrets_out` so error-detail scrubbing can never leak it.
         secrets_out.push(consumer_secret.clone());
 
-        let consumer_pipe = match keeper_platform::ipc::default_consumer_endpoint(&data_dir) {
-            Ok(ep) => ep,
-            Err(err) => {
-                let _ = self.consumer_store().rollback_consumer(rollback);
-                let msg = format!("Failed resolving consumer pipe endpoint: {err}");
-                let state = self.lock_state();
-                let _ = state.activity.finish(
-                    event_id,
-                    FinishActivity {
-                        outcome: "Failed",
-                        detail: Some(&msg),
-                        ..Default::default()
-                    },
-                );
-                return Err(proto_err(ErrorCode::Unavailable, msg).into());
+        let consumer_pipe = if let Some(configured) = self.consumer_endpoint() {
+            configured
+        } else {
+            match keeper_platform::ipc::default_consumer_endpoint(&data_dir) {
+                Ok(ep) => ep,
+                Err(err) => {
+                    let _ = self.consumer_store().rollback_consumer(rollback);
+                    let msg = format!("Failed resolving consumer pipe endpoint: {err}");
+                    let state = self.lock_state();
+                    let _ = state.activity.finish(
+                        event_id,
+                        FinishActivity {
+                            outcome: "Failed",
+                            detail: Some(&msg),
+                            ..Default::default()
+                        },
+                    );
+                    return Err(proto_err(ErrorCode::Unavailable, msg).into());
+                }
             }
         };
 
@@ -5340,4 +6783,66 @@ fn parse_next_ssh_host_port(origin: &str) -> BrokerResult<(String, u16)> {
     } else {
         Ok((host_port.to_owned(), 22))
     }
+}
+
+fn is_ephemeral_uri_prefix(raw: &str) -> bool {
+    raw.trim()
+        .to_ascii_lowercase()
+        .starts_with(KP_EPH_URI_SCHEME)
+}
+
+fn derive_owner_prompt_caller_key(ctx: &BrokerRequestContext, obj: &Map<String, Value>) -> String {
+    let principal = match ctx
+        .caller
+        .os_sid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(sid) => format!("sid:{sid}"),
+        None => format!("uid:{}", ctx.caller.uid),
+    };
+    let client_tag = if !ctx.client_key.is_empty()
+        && ctx.client_key != "default"
+        && !ctx.client_key.starts_with("pid:")
+    {
+        format!("|client:{}", ctx.client_key)
+    } else {
+        String::new()
+    };
+    let token_tag = obj
+        .get("token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|t| format!("|tok:{}", sha256_hex(t.as_bytes())))
+        .unwrap_or_default();
+    format!("{principal}{client_tag}{token_tag}")
+}
+
+fn derive_owner_prompt_caller_label(attribution: &Attribution) -> String {
+    let chat = attribution
+        .chat
+        .as_deref()
+        .map(|s| sanitize_agent_display_text(s, 48))
+        .filter(|s| !s.is_empty());
+    let model = attribution
+        .model
+        .as_deref()
+        .map(|s| sanitize_agent_display_text(s, 48))
+        .filter(|s| !s.is_empty());
+    match (chat, model) {
+        (Some(c), Some(m)) => sanitize_agent_display_text(&format!("{c} ({m})"), 80),
+        (Some(c), None) => c,
+        (None, Some(m)) => m,
+        (None, None) => "MCP Agent".to_owned(),
+    }
+}
+
+fn compute_prompt_fingerprint(spec: &OwnerPromptSpec) -> [u8; 32] {
+    let serialized = serde_json::to_vec(spec).unwrap_or_default();
+    let mut hasher = Sha256::new();
+    hasher.update(b"keeper-owner-prompt-v1\0");
+    hasher.update(&serialized);
+    hasher.finalize().into()
 }

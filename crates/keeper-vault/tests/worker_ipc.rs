@@ -529,3 +529,96 @@ async fn live_worker_reloads_externally_edited_kdbx_and_preserves_state_on_parti
     ));
     ro_worker.shutdown().await;
 }
+
+#[tokio::test]
+async fn live_worker_create_owner_credential_succeeds_for_owner_and_blocks_agent() {
+    let dir = tempdir().unwrap();
+    let (path, _work_id, _entry_id) =
+        create_test_vault(dir.path(), "owner-cred-worker.kdbx", "worker-pw", true);
+
+    let worker = VaultWorkerClient::spawn(worker_config())
+        .await
+        .expect("spawn keeper-vault-worker");
+    worker
+        .unlock(
+            &path,
+            Some(Zeroizing::new("worker-pw".to_string())),
+            None,
+            true,
+        )
+        .await
+        .expect("unlock");
+
+    let spec = VaultEditSpec::CreateOwnerCredential {
+        group_path: vec!["Services".to_string(), "Deploy".to_string()],
+        title: "Staging API".to_string(),
+        username: Some(SecretText::new("deploy@example.com")),
+        password: Some(SecretText::new("Worker!Cred#99")),
+        url: Some("https://deploy.example.com".to_string()),
+        notes: Some(SecretText::new("Created via owner prompt")),
+        totp: Some(SecretText::new(
+            "otpauth://totp/Staging:deploy?secret=JBSWY3DPEHPK3PXP&digits=6&period=30",
+        )),
+        extra_protected_attrs: vec![("api_token".to_string(), SecretText::new("tok_worker_42"))],
+        allowed_origins: vec!["https://deploy.example.com".to_string()],
+        tier: "proxy".to_string(),
+    };
+
+    // Worker MUST reject CreateOwnerCredential on AgentEdit.
+    let agent_err = worker
+        .agent_edit(Uuid::new_v4(), spec.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(agent_err, VaultError::PolicyViolation(_)));
+
+    // Worker succeeds on OwnerEdit and persists atomically to disk.
+    let outcome = worker.owner_edit(spec).await.expect("owner_edit");
+    assert!(outcome.durable);
+    let created = outcome
+        .snapshot
+        .entries
+        .iter()
+        .find(|e| e.id == outcome.id)
+        .expect("created entry in snapshot");
+    assert_eq!(created.group_path, vec!["Services", "Deploy"]);
+    assert_eq!(created.title, "Staging API");
+    assert!(created.has_totp);
+    assert_eq!(
+        created.policy_hints.origins,
+        vec!["https://deploy.example.com:443/"]
+    );
+    assert_eq!(
+        created.policy_hints.tier,
+        Some(keeper_core::uri::PreferredTier::Proxy)
+    );
+
+    // Verify secrets via worker secret_for_action and reopened KDBX.
+    match worker
+        .secret_for_action(outcome.id, SecretPurpose::Password)
+        .await
+        .unwrap()
+    {
+        SecretPayload::Password { username, password } => {
+            assert_eq!(username, "deploy@example.com");
+            assert_eq!(password.as_str(), "Worker!Cred#99");
+        }
+        other => panic!("unexpected password payload: {other:?}"),
+    }
+    match worker
+        .secret_for_action(
+            outcome.id,
+            SecretPurpose::CustomAttribute {
+                name: "api_token".to_string(),
+            },
+        )
+        .await
+        .unwrap()
+    {
+        SecretPayload::CustomAttribute { value, .. } => {
+            assert_eq!(value.as_str(), "tok_worker_42");
+        }
+        other => panic!("unexpected attr payload: {other:?}"),
+    }
+
+    worker.shutdown().await;
+}

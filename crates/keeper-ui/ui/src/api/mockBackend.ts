@@ -7,6 +7,7 @@ import type {
   ClipboardCopyReceipt,
   CreateEntryInput,
   CreateGroupInput,
+  DenyOwnerPromptPayload,
   EntryDetail,
   EntryRow,
   GrantRow,
@@ -17,6 +18,8 @@ import type {
   NextApprovalDecisionInput,
   NextApprovalDecisionOutcome,
   NextPendingApprovalDto,
+  OwnerPromptDto,
+  OwnerPromptsSnapshotDto,
   PairConsumerResponse,
   PairedConsumer,
   PendingReviewItem,
@@ -24,12 +27,60 @@ import type {
   ReviewDecisionOutcome,
   SavedRuleDto,
   SettingsUpdateDto,
+  SubmitOwnerPromptPayload,
   TrustedUiInteraction,
   UpdateApplyOutcome,
   UpdateCheckOutcome,
   UpdateEntryInput,
   VaultSummary,
 } from "../types";
+import { generateStrongPassword24 } from "../utils/ownerPrompt";
+
+function getDemoQueryParams(): URLSearchParams | null {
+  if (typeof window === "undefined" || !window.location?.search) return null;
+  return new URLSearchParams(window.location.search);
+}
+
+function makeDemoVaultPrompt(nowMs: number): OwnerPromptDto {
+  return {
+    id: "550e8400-e29b-41d4-a716-446655440000",
+    kind: "vault_credential",
+    title: "Cloud Hosting Account",
+    reason: "Needed to deploy the staging server via API.",
+    caller_label: "MCP Agent",
+    allowed_origins: ["https://api.example.com:443/"],
+    created_at_epoch_ms: nowMs - 5_000,
+    expires_at_epoch_ms: nowMs + 295_000,
+    remaining_sec: 295,
+    vault_credential: {
+      group_path: "Business/Hosting",
+      url: "https://api.example.com",
+      fields: ["username", "password", "totp"],
+      preferred_vault_id: "vault-work",
+    },
+    ephemeral: null,
+  };
+}
+
+function makeDemoEphemeralPrompt(nowMs: number): OwnerPromptDto {
+  return {
+    id: "660e8400-e29b-41d4-a716-446655440001",
+    kind: "ephemeral_secret",
+    title: "Authenticator Verification Code",
+    reason: "Complete 2FA sign-in for the staging dashboard.",
+    caller_label: "MCP Agent",
+    allowed_origins: ["https://dash.example.com:443/"],
+    created_at_epoch_ms: nowMs - 5_000,
+    expires_at_epoch_ms: nowMs + 295_000,
+    remaining_sec: 295,
+    vault_credential: null,
+    ephemeral: {
+      secret_kind: "otp",
+      ttl_sec: 120,
+      consumer_id: "fish",
+    },
+  };
+}
 
 export class BrowserMockBackend {
   private nowSecs = Math.floor(Date.now() / 1000);
@@ -38,6 +89,64 @@ export class BrowserMockBackend {
   private decidedIds = new Set<string>();
   private notice: string | null = null;
   private clipboardClearAt: number | null = null;
+  private ownerPrompts: OwnerPromptDto[] = [];
+  private demoConflictMode = false;
+
+  constructor() {
+    this.applyDemoQueryFixtures();
+  }
+
+  private applyDemoQueryFixtures(): void {
+    const params = getDemoQueryParams();
+    if (!params) return;
+
+    const demoSidebar = params.get("demoSidebar");
+    if (demoSidebar === "wrapper") {
+      const existing = this.groupsByVault["vault-work"] ?? [];
+      const rewrap = (nodes: GroupNode[], parentId: string, prefix: string[]): GroupNode[] =>
+        nodes.map((node) => {
+          const nextPath = [...prefix, node.name];
+          return {
+            ...node,
+            parent_id: parentId,
+            path: nextPath,
+            children: rewrap(node.children, node.id, nextPath),
+          };
+        });
+      this.groupsByVault["vault-work"] = [
+        {
+          id: "grp-work-root-wrapper",
+          vault_id: "vault-work",
+          parent_id: null,
+          name: "Root",
+          path: ["Root"],
+          entry_count: 0,
+          children: rewrap(existing, "grp-work-root-wrapper", ["Root"]),
+        },
+      ];
+    }
+
+    const demoPrompt = params.get("demoPrompt");
+    const nowMs = Date.now();
+    if (demoPrompt === "vault" || demoPrompt === "validation") {
+      this.ownerPrompts = [makeDemoVaultPrompt(nowMs)];
+    } else if (demoPrompt === "ephemeral") {
+      this.ownerPrompts = [makeDemoEphemeralPrompt(nowMs)];
+    } else if (demoPrompt === "conflict") {
+      this.demoConflictMode = true;
+      this.ownerPrompts = [makeDemoEphemeralPrompt(nowMs)];
+    } else if (demoPrompt === "multi") {
+      this.ownerPrompts = [
+        makeDemoEphemeralPrompt(nowMs),
+        makeDemoVaultPrompt(nowMs),
+      ];
+    } else if (demoPrompt === "locked") {
+      for (const v of this.vaults) {
+        v.locked = true;
+      }
+      this.ownerPrompts = [makeDemoVaultPrompt(nowMs)];
+    }
+  }
 
   private nextPendingApprovals: NextPendingApprovalDto[] = [
     {
@@ -1833,8 +1942,8 @@ export class BrowserMockBackend {
       current_version: "0.1.0",
       latest_version: "0.1.0",
       status: "up_to_date",
-      repository_url: "https://github.com/NathanJMF/keeper-unified.git",
-      release_url: "https://github.com/NathanJMF/keeper-unified/releases/latest",
+      repository_url: "https://github.com/example-org/keeper.git",
+      release_url: "https://github.com/example-org/keeper/releases/latest",
       checked_at: Math.floor(Date.now() / 1000),
       non_destructive: true,
       notes: "KeeperWindows 0.1.0 is up to date (browser preview mode).",
@@ -1853,5 +1962,137 @@ export class BrowserMockBackend {
       sha256: expectedSha256 ?? "",
       message: "Update installation is disabled in browser preview mode.",
     };
+  }
+
+  async listPendingOwnerPrompts(): Promise<OwnerPromptsSnapshotDto> {
+    const nowMs = Date.now();
+    const prompts = this.ownerPrompts.map((p) => ({
+      ...structuredClone(p),
+      remaining_sec: Math.max(0, Math.ceil((p.expires_at_epoch_ms - nowMs) / 1000)),
+    }));
+    return {
+      prompts,
+      vaults: this.vaults.map((v) => ({
+        id: v.id,
+        name: v.name,
+        locked: v.locked,
+      })),
+      paused: this.settings.agent_paused,
+    };
+  }
+
+  async submitOwnerPrompt(
+    promptId: string,
+    payload: SubmitOwnerPromptPayload,
+  ): Promise<void> {
+    const idx = this.ownerPrompts.findIndex((p) => p.id === promptId);
+    if (idx < 0) {
+      throw new Error("410 expired: This request has expired or was already handled.");
+    }
+    if (this.demoConflictMode) {
+      throw new Error("409 conflict: Already handled on another device.");
+    }
+    const prompt = this.ownerPrompts[idx];
+    if (this.settings.agent_paused) {
+      throw new Error("503 paused: Agent access is currently paused.");
+    }
+
+    if (prompt.kind === "vault_credential") {
+      if (!("vault_id" in payload) || !payload.vault_id) {
+        throw new Error("400 invalid_request: Target vault is required.");
+      }
+      const vault = this.vaults.find((v) => v.id === payload.vault_id);
+      if (!vault) {
+        throw new Error("404 not_found: Target vault not found.");
+      }
+      if (vault.locked) {
+        throw new Error("423 vault_locked: The selected vault is locked.");
+      }
+      const segments = (prompt.vault_credential?.group_path ?? "Imported")
+        .split("/")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const rootGroups = this.groupsByVault[vault.id] ?? [];
+      this.groupsByVault[vault.id] = rootGroups;
+      let cursor = rootGroups;
+      let parentId: string | null = null;
+      let targetGroup: GroupNode | null = null;
+      const walked: string[] = [];
+      for (const seg of segments) {
+        walked.push(seg);
+        let found = cursor.find((g) => g.name === seg);
+        if (!found) {
+          found = {
+            id: `grp-${Math.random().toString(36).slice(2, 10)}`,
+            vault_id: vault.id,
+            parent_id: parentId,
+            name: seg,
+            path: [...walked],
+            entry_count: 0,
+            children: [],
+          };
+          cursor.push(found);
+          vault.group_count += 1;
+        }
+        targetGroup = found;
+        parentId = found.id;
+        cursor = found.children;
+      }
+
+      const values = payload.values ?? {};
+      const entryId = `ent-owner-${Math.random().toString(36).slice(2, 10)}`;
+      const now = Math.floor(Date.now() / 1000);
+      this.entryDetails[entryId] = {
+        id: entryId,
+        vault_id: vault.id,
+        group_id: targetGroup?.id ?? "",
+        group_path: targetGroup ? [...targetGroup.path] : [],
+        title: prompt.title,
+        username: values.username ?? "",
+        url: values.url ?? prompt.vault_credential?.url ?? "",
+        notes: values.notes ?? "",
+        created_at: now,
+        modified_at: now,
+        has_password: Boolean(values.password || values.token),
+        has_totp: Boolean(values.totp),
+        totp_remaining_seconds: values.totp ? 28 : null,
+        custom_attribute_keys: Object.keys(values).filter(
+          (k) => !["username", "password", "totp", "url", "notes"].includes(k),
+        ),
+        attachments: [],
+        actions: [],
+        keeper_origins: [...prompt.allowed_origins],
+        keeper_tier: "proxy",
+      };
+      if (targetGroup) {
+        targetGroup.entry_count += 1;
+      }
+      vault.entry_count += 1;
+    } else {
+      if (!("secret" in payload) || !payload.secret.trim()) {
+        throw new Error("400 invalid_request: Secret value is required.");
+      }
+    }
+
+    this.ownerPrompts.splice(idx, 1);
+  }
+
+  async denyOwnerPrompt(
+    promptId: string,
+    _payload: DenyOwnerPromptPayload,
+  ): Promise<void> {
+    const idx = this.ownerPrompts.findIndex((p) => p.id === promptId);
+    if (idx < 0) {
+      throw new Error("410 expired: This request has expired or was already declined.");
+    }
+    this.ownerPrompts.splice(idx, 1);
+  }
+
+  async generateOwnerPassword(): Promise<string> {
+    return generateStrongPassword24();
+  }
+
+  async closeOwnerPromptWindow(): Promise<void> {
+    // No-op in browser preview mode.
   }
 }

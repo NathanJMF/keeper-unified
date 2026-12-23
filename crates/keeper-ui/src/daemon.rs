@@ -13,6 +13,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,11 +21,16 @@ use std::time::{Duration, Instant};
 use keeper_platform::keyring::KeyringBackend;
 use keeper_platform::session::{MockSessionLockMonitor, SessionLockState};
 use tokio::sync::oneshot;
+use zeroize::Zeroizing;
 
 use crate::live::{
     bind_consumer_transport_server, start_broker_server, start_consumer_server,
     start_consumer_server_with_listener, start_mcp_connect_bridge, LiveVaultMode,
     LiveWorkspaceConfig, LiveWorkspaceService, RunningBrokerServer, RunningMcpRunner,
+};
+use crate::owner_plane::{
+    run_set_owner_passphrase_cli, start_owner_plane_server, OwnerPlaneBootstrapContext,
+    OwnerPlaneConfig, OwnerPlaneStartOutcome, RunningOwnerPlaneServer, DEFAULT_OWNER_PLANE_BIND,
 };
 use crate::service::{ServiceError, WorkspaceService};
 
@@ -188,33 +194,261 @@ fn lock_file_nonblocking(file: &File, data_dir: &Path, lock_path: &Path) -> Resu
     Ok(())
 }
 
-/// Configuration options for launching the headless Keeper daemon.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Configuration options for launching the headless Keeper daemon (`keeper-daemon` or
+/// `keeper --headless`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeadlessDaemonOptions {
     /// Custom workspace data directory (`--data-dir`). Defaults to [`LiveWorkspaceConfig::default_data_dir()`].
     pub data_dir: Option<PathBuf>,
     /// When `true`, only vaults marked `autonomous_sandbox = true` may be unlocked (`--autonomous-only`).
     pub autonomous_only: bool,
+    /// Headless Server Owner Plane HTTPS bind address (`--owner-plane-bind`, default `127.0.0.1:17430`).
+    pub owner_plane_bind: String,
+    /// Additional allowed Host / TLS SAN hostnames (`--owner-plane-host`, repeatable).
+    pub owner_plane_hosts: Vec<String>,
+    /// Disable the Headless Server Owner Plane HTTPS server (`--owner-plane-disable`).
+    pub owner_plane_disable: bool,
+    /// Interactive CLI helper to set or rotate the Owner Plane passphrase (`--set-owner-passphrase`).
+    pub set_owner_passphrase: bool,
+    /// Vault `.kdbx` path used for interactive master-password recovery with `--set-owner-passphrase`
+    /// (`--reset-with-vault <PATH>`).
+    pub reset_with_vault: Option<PathBuf>,
+    /// Enables gated E2E isolation flags (`--e2e-mode`).
+    pub e2e_mode: bool,
+    /// Isolated broker IPC endpoint (`--e2e-broker-endpoint`, requires `--e2e-mode`).
+    pub e2e_broker_endpoint: Option<String>,
+    /// Isolated consumer IPC endpoint (`--e2e-consumer-endpoint`, requires `--e2e-mode`).
+    pub e2e_consumer_endpoint: Option<String>,
+    /// Isolated MCP connect IPC endpoint (`--e2e-connect-endpoint`, requires `--e2e-mode`).
+    pub e2e_connect_endpoint: Option<String>,
+    /// Skip spawning `keeper-runner` (`--e2e-skip-mcp-runner`, requires `--e2e-mode`).
+    pub e2e_skip_mcp_runner: bool,
+    /// Read initial Owner Plane passphrase once from stdin on a brand-new empty `--data-dir`
+    /// (`--owner-plane-passphrase-stdin`, requires `--e2e-mode`).
+    pub owner_plane_passphrase_stdin: bool,
 }
 
-/// Active IPC endpoints reported when a headless daemon finishes startup initialization.
+impl Default for HeadlessDaemonOptions {
+    fn default() -> Self {
+        Self {
+            data_dir: None,
+            autonomous_only: false,
+            owner_plane_bind: DEFAULT_OWNER_PLANE_BIND.to_owned(),
+            owner_plane_hosts: Vec::new(),
+            owner_plane_disable: false,
+            set_owner_passphrase: false,
+            reset_with_vault: None,
+            e2e_mode: false,
+            e2e_broker_endpoint: None,
+            e2e_consumer_endpoint: None,
+            e2e_connect_endpoint: None,
+            e2e_skip_mcp_runner: false,
+            owner_plane_passphrase_stdin: false,
+        }
+    }
+}
+
+impl HeadlessDaemonOptions {
+    /// Validates cross-flag invariants (strictly rejecting E2E flags without `--e2e-mode` and
+    /// `--reset-with-vault` without `--set-owner-passphrase`).
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.e2e_mode {
+            if self.e2e_broker_endpoint.is_some() {
+                return Err("--e2e-broker-endpoint requires --e2e-mode.".to_owned());
+            }
+            if self.e2e_consumer_endpoint.is_some() {
+                return Err("--e2e-consumer-endpoint requires --e2e-mode.".to_owned());
+            }
+            if self.e2e_connect_endpoint.is_some() {
+                return Err("--e2e-connect-endpoint requires --e2e-mode.".to_owned());
+            }
+            if self.e2e_skip_mcp_runner {
+                return Err("--e2e-skip-mcp-runner requires --e2e-mode.".to_owned());
+            }
+            if self.owner_plane_passphrase_stdin {
+                return Err("--owner-plane-passphrase-stdin requires --e2e-mode.".to_owned());
+            }
+        }
+        if self.reset_with_vault.is_some() && !self.set_owner_passphrase {
+            return Err("--reset-with-vault requires --set-owner-passphrase.".to_owned());
+        }
+        if !self.owner_plane_disable
+            && !self.set_owner_passphrase
+            && self.owner_plane_bind.trim().is_empty()
+        {
+            return Err("--owner-plane-bind must not be empty.".to_owned());
+        }
+        Ok(())
+    }
+}
+
+/// Parses headless CLI arguments shared by both `keeper-daemon` and `keeper --headless`.
+///
+/// Accepts (and ignores) `--headless` so desktop CLI callers can pass raw `args` directly.
+pub fn parse_headless_daemon_args<I, S>(args: I) -> Result<HeadlessDaemonOptions, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let items: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
+    let mut opts = HeadlessDaemonOptions::default();
+    let mut idx = 0usize;
+
+    while idx < items.len() {
+        let arg = items[idx].as_str();
+        let next_value = |flag: &str, i: &mut usize| -> Result<String, String> {
+            let val = items
+                .get(*i + 1)
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| format!("Missing value for {flag}."))?
+                .clone();
+            *i += 2;
+            Ok(val)
+        };
+
+        match arg {
+            "--headless" => {
+                idx += 1;
+            }
+            "--autonomous-only" => {
+                opts.autonomous_only = true;
+                idx += 1;
+            }
+            "--owner-plane-disable" => {
+                opts.owner_plane_disable = true;
+                idx += 1;
+            }
+            "--set-owner-passphrase" => {
+                opts.set_owner_passphrase = true;
+                idx += 1;
+            }
+            "--e2e-mode" => {
+                opts.e2e_mode = true;
+                idx += 1;
+            }
+            "--e2e-skip-mcp-runner" => {
+                opts.e2e_skip_mcp_runner = true;
+                idx += 1;
+            }
+            "--owner-plane-passphrase-stdin" => {
+                opts.owner_plane_passphrase_stdin = true;
+                idx += 1;
+            }
+            "--data-dir" => {
+                opts.data_dir = Some(PathBuf::from(next_value("--data-dir", &mut idx)?));
+            }
+            _ if arg.starts_with("--data-dir=") => {
+                let val = &arg["--data-dir=".len()..];
+                if val.is_empty() {
+                    return Err("Missing value for --data-dir.".to_owned());
+                }
+                opts.data_dir = Some(PathBuf::from(val));
+                idx += 1;
+            }
+            "--owner-plane-bind" => {
+                opts.owner_plane_bind = next_value("--owner-plane-bind", &mut idx)?;
+            }
+            _ if arg.starts_with("--owner-plane-bind=") => {
+                let val = &arg["--owner-plane-bind=".len()..];
+                if val.is_empty() {
+                    return Err("Missing value for --owner-plane-bind.".to_owned());
+                }
+                opts.owner_plane_bind = val.to_owned();
+                idx += 1;
+            }
+            "--owner-plane-host" => {
+                opts.owner_plane_hosts
+                    .push(next_value("--owner-plane-host", &mut idx)?);
+            }
+            _ if arg.starts_with("--owner-plane-host=") => {
+                let val = &arg["--owner-plane-host=".len()..];
+                if val.is_empty() {
+                    return Err("Missing value for --owner-plane-host.".to_owned());
+                }
+                opts.owner_plane_hosts.push(val.to_owned());
+                idx += 1;
+            }
+            "--reset-with-vault" => {
+                opts.reset_with_vault =
+                    Some(PathBuf::from(next_value("--reset-with-vault", &mut idx)?));
+            }
+            _ if arg.starts_with("--reset-with-vault=") => {
+                let val = &arg["--reset-with-vault=".len()..];
+                if val.is_empty() {
+                    return Err("Missing value for --reset-with-vault.".to_owned());
+                }
+                opts.reset_with_vault = Some(PathBuf::from(val));
+                idx += 1;
+            }
+            "--e2e-broker-endpoint" => {
+                opts.e2e_broker_endpoint = Some(next_value("--e2e-broker-endpoint", &mut idx)?);
+            }
+            _ if arg.starts_with("--e2e-broker-endpoint=") => {
+                let val = &arg["--e2e-broker-endpoint=".len()..];
+                if val.is_empty() {
+                    return Err("Missing value for --e2e-broker-endpoint.".to_owned());
+                }
+                opts.e2e_broker_endpoint = Some(val.to_owned());
+                idx += 1;
+            }
+            "--e2e-consumer-endpoint" => {
+                opts.e2e_consumer_endpoint = Some(next_value("--e2e-consumer-endpoint", &mut idx)?);
+            }
+            _ if arg.starts_with("--e2e-consumer-endpoint=") => {
+                let val = &arg["--e2e-consumer-endpoint=".len()..];
+                if val.is_empty() {
+                    return Err("Missing value for --e2e-consumer-endpoint.".to_owned());
+                }
+                opts.e2e_consumer_endpoint = Some(val.to_owned());
+                idx += 1;
+            }
+            "--e2e-connect-endpoint" => {
+                opts.e2e_connect_endpoint = Some(next_value("--e2e-connect-endpoint", &mut idx)?);
+            }
+            _ if arg.starts_with("--e2e-connect-endpoint=") => {
+                let val = &arg["--e2e-connect-endpoint=".len()..];
+                if val.is_empty() {
+                    return Err("Missing value for --e2e-connect-endpoint.".to_owned());
+                }
+                opts.e2e_connect_endpoint = Some(val.to_owned());
+                idx += 1;
+            }
+            other => {
+                return Err(format!(
+                    "Unrecognized option '{other}' in headless mode. Supported options: --data-dir <PATH>, --autonomous-only, --owner-plane-bind <ADDR:PORT>, --owner-plane-host <HOST>, --owner-plane-disable, --set-owner-passphrase, --reset-with-vault <PATH>."
+                ));
+            }
+        }
+    }
+
+    opts.validate()?;
+    Ok(opts)
+}
+
+/// Active IPC and Owner Plane endpoints reported when a headless daemon finishes startup initialization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeadlessDaemonEndpoints {
     pub data_dir: PathBuf,
     pub broker_endpoint: String,
     pub consumer_endpoint: String,
     pub connect_endpoint: Option<String>,
+    pub owner_plane_url: Option<String>,
+    pub owner_plane_bind_addr: Option<String>,
+    pub owner_plane_cert_sha256: Option<String>,
 }
 
 /// Optional runtime overrides used by integration tests to inject isolated endpoints,
-/// in-process vaults, in-memory keyrings, or a readiness notification channel.
+/// in-process vaults, in-memory keyrings, stdin passphrases, or a readiness notification channel.
 #[derive(Default)]
 pub struct HeadlessDaemonOverrides {
     pub broker_endpoint: Option<String>,
     pub consumer_endpoint: Option<String>,
+    pub connect_endpoint: Option<String>,
     pub skip_mcp_runner: bool,
     pub vault_mode: Option<LiveVaultMode>,
     pub keyring: Option<Arc<dyn KeyringBackend>>,
+    pub owner_plane_passphrase_stdin_value: Option<Zeroizing<String>>,
+    pub force_stderr_is_tty: Option<bool>,
     pub ready_tx: Option<oneshot::Sender<HeadlessDaemonEndpoints>>,
 }
 
@@ -250,12 +484,11 @@ async fn run_headless_daemon_inner(
     overrides: HeadlessDaemonOverrides,
     shutdown_rx: Option<oneshot::Receiver<()>>,
 ) -> Result<(), String> {
-    // Capture and immediately strip NOTIFY_SOCKET before launching any child processes
-    // (`keeper-runner`, `keeper-vault-worker`) so systemd only accepts notifications from us.
-    let notify_socket = take_notify_socket();
+    options.validate()?;
 
     let raw_data_dir = options
         .data_dir
+        .clone()
         .unwrap_or_else(LiveWorkspaceConfig::default_data_dir);
     let data_dir = std::path::absolute(&raw_data_dir).map_err(|err| {
         format!(
@@ -263,6 +496,39 @@ async fn run_headless_daemon_inner(
             raw_data_dir.display()
         )
     })?;
+
+    if options.set_owner_passphrase {
+        return run_set_owner_passphrase_cli(&data_dir, options.reset_with_vault.as_deref());
+    }
+
+    // Capture and immediately strip NOTIFY_SOCKET before launching any child processes
+    // (`keeper-runner`, `keeper-vault-worker`) so systemd only accepts notifications from us.
+    let notify_socket = take_notify_socket();
+
+    // Probe workspace state BEFORE acquiring WorkspaceInstanceLock or opening LiveWorkspaceService
+    // (which create keeper.lock, workspace.json, and installation.json).
+    let bootstrap_ctx = OwnerPlaneBootstrapContext::probe(&data_dir);
+
+    let passphrase_stdin = if options.owner_plane_passphrase_stdin {
+        if !options.e2e_mode {
+            return Err("--owner-plane-passphrase-stdin requires --e2e-mode.".to_owned());
+        }
+        if !bootstrap_ctx.data_dir_was_empty
+            || bootstrap_ctx.workspace_json_existed
+            || bootstrap_ctx.owner_plane_was_initialized
+        {
+            return Err(
+                "Refusing --owner-plane-passphrase-stdin on a non-empty or already-initialized data directory."
+                    .to_owned(),
+            );
+        }
+        match overrides.owner_plane_passphrase_stdin_value {
+            Some(val) => Some(val),
+            None => Some(read_passphrase_once_from_stdin()?),
+        }
+    } else {
+        None
+    };
 
     // Acquire single-instance workspace lock BEFORE opening workspace state or binding IPC sockets.
     let instance_lock = WorkspaceInstanceLock::acquire(&data_dir)?;
@@ -273,9 +539,19 @@ async fn run_headless_daemon_inner(
     config.install_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-    if let Some(ep) = overrides.broker_endpoint {
+    if let Some(ep) = overrides.broker_endpoint.or(options.e2e_broker_endpoint) {
         config.broker_endpoint = ep;
     }
+    let consumer_endpoint_override = overrides
+        .consumer_endpoint
+        .or(options.e2e_consumer_endpoint);
+    if let Some(ref ep) = consumer_endpoint_override {
+        config.consumer_endpoint = Some(ep.clone());
+    }
+    if let Some(ep) = overrides.connect_endpoint.or(options.e2e_connect_endpoint) {
+        config.connect_endpoint = Some(ep);
+    }
+    let skip_mcp_runner = overrides.skip_mcp_runner || options.e2e_skip_mcp_runner;
 
     let live = Arc::new(
         LiveWorkspaceService::open_with_all_options(
@@ -301,7 +577,7 @@ async fn run_headless_daemon_inner(
         "Keeper headless broker IPC server started."
     );
 
-    let consumer_server = match overrides.consumer_endpoint {
+    let consumer_server = match consumer_endpoint_override {
         Some(endpoint) => match bind_consumer_transport_server(&endpoint) {
             Ok(listener) => start_consumer_server_with_listener(&live, listener, None, endpoint),
             Err(err) => {
@@ -323,7 +599,7 @@ async fn run_headless_daemon_inner(
         "Keeper headless consumer IPC server started."
     );
 
-    let mcp_runner: Option<RunningMcpRunner> = if overrides.skip_mcp_runner {
+    let mcp_runner: Option<RunningMcpRunner> = if skip_mcp_runner {
         None
     } else {
         let live_for_mcp = Arc::clone(&live);
@@ -342,13 +618,27 @@ async fn run_headless_daemon_inner(
                 None
             }
             Ok(Err(err)) => {
-                shutdown_headless_stack(None, &live, consumer_server, broker_server, instance_lock)
-                    .await;
+                shutdown_headless_stack(
+                    None,
+                    None,
+                    &live,
+                    consumer_server,
+                    broker_server,
+                    instance_lock,
+                )
+                .await;
                 return Err(format!("Failed to start Keeper MCP connect bridge: {err}"));
             }
             Err(err) => {
-                shutdown_headless_stack(None, &live, consumer_server, broker_server, instance_lock)
-                    .await;
+                shutdown_headless_stack(
+                    None,
+                    None,
+                    &live,
+                    consumer_server,
+                    broker_server,
+                    instance_lock,
+                )
+                .await;
                 return Err(format!("Keeper MCP connect bridge startup panicked: {err}"));
             }
         }
@@ -356,11 +646,47 @@ async fn run_headless_daemon_inner(
 
     live.start_startup_auto_unlock().await;
     live.start_vault_reload_poller();
+    live.start_ephemeral_purge_sweeper();
+
+    let owner_plane_server: Option<RunningOwnerPlaneServer> = if options.owner_plane_disable {
+        live.scoped_broker().set_owner_plane_enabled(false);
+        None
+    } else {
+        let owner_cfg = OwnerPlaneConfig {
+            data_dir: data_dir.clone(),
+            bind_addr: options.owner_plane_bind.clone(),
+            extra_hosts: options.owner_plane_hosts.clone(),
+            e2e_mode: options.e2e_mode,
+            passphrase_stdin,
+            force_stderr_is_tty: overrides.force_stderr_is_tty,
+            bootstrap_ctx,
+        };
+        match start_owner_plane_server(live.scoped_broker().clone(), owner_cfg).await {
+            Ok(OwnerPlaneStartOutcome::Running(server)) => {
+                let _ = live.mark_owner_plane_initialized();
+                Some(server)
+            }
+            Ok(OwnerPlaneStartOutcome::Disabled(_reason)) => None,
+            Err(err) => {
+                shutdown_headless_stack(
+                    None,
+                    mcp_runner,
+                    &live,
+                    consumer_server,
+                    broker_server,
+                    instance_lock,
+                )
+                .await;
+                return Err(err);
+            }
+        }
+    };
 
     let connect_endpoint = if let Some(ref runner) = mcp_runner {
         let ep = runner.connect_endpoint().to_owned();
         if let Err(err) = wait_for_connect_ready(runner, CONNECT_READY_TIMEOUT).await {
             shutdown_headless_stack(
+                owner_plane_server,
                 mcp_runner,
                 &live,
                 consumer_server,
@@ -375,12 +701,21 @@ async fn run_headless_daemon_inner(
         None
     };
 
+    let owner_plane_url = owner_plane_server.as_ref().map(|s| s.url().to_owned());
+    let owner_plane_bind_addr = owner_plane_server
+        .as_ref()
+        .map(|s| s.bind_addr().to_owned());
+    let owner_plane_cert_sha256 = owner_plane_server
+        .as_ref()
+        .map(|s| s.cert_sha256().to_owned());
+
     sd_notify(notify_socket.as_deref(), "READY=1");
     tracing::info!(
         data_dir = %data_dir.display(),
         broker_endpoint = %broker_endpoint,
         consumer_endpoint = %consumer_endpoint,
         connect_endpoint = connect_endpoint.as_deref().unwrap_or("<disabled>"),
+        owner_plane_url = owner_plane_url.as_deref().unwrap_or("<disabled>"),
         "Keeper headless daemon ready."
     );
 
@@ -390,6 +725,9 @@ async fn run_headless_daemon_inner(
             broker_endpoint,
             consumer_endpoint,
             connect_endpoint,
+            owner_plane_url,
+            owner_plane_bind_addr,
+            owner_plane_cert_sha256,
         });
     }
 
@@ -409,6 +747,7 @@ async fn run_headless_daemon_inner(
     sd_notify(notify_socket.as_deref(), "STOPPING=1");
 
     shutdown_headless_stack(
+        owner_plane_server,
         mcp_runner,
         &live,
         consumer_server,
@@ -420,18 +759,37 @@ async fn run_headless_daemon_inner(
     Ok(())
 }
 
+fn read_passphrase_once_from_stdin() -> Result<Zeroizing<String>, String> {
+    let stdin = std::io::stdin();
+    let mut line = Zeroizing::new(String::new());
+    stdin
+        .lock()
+        .read_line(&mut line)
+        .map_err(|err| format!("Failed reading Owner Plane passphrase from stdin: {err}"))?;
+    let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
+    if trimmed.trim().is_empty() {
+        return Err(
+            "Empty passphrase provided on stdin for --owner-plane-passphrase-stdin.".to_owned(),
+        );
+    }
+    Ok(Zeroizing::new(trimmed))
+}
+
 async fn shutdown_headless_stack(
+    owner_plane_server: Option<RunningOwnerPlaneServer>,
     mcp_runner: Option<RunningMcpRunner>,
     live: &LiveWorkspaceService,
     consumer_server: RunningBrokerServer,
     broker_server: RunningBrokerServer,
     instance_lock: WorkspaceInstanceLock,
 ) {
+    if let Some(server) = owner_plane_server {
+        server.shutdown().await;
+    }
     if let Some(mut runner) = mcp_runner {
         let _ = tokio::task::spawn_blocking(move || runner.shutdown()).await;
     }
-    live.stop_vault_reload_poller();
-    live.cancel_all_startup_retries();
+    live.shutdown_cleanup();
     let _ = live.lock_all_vaults().await;
     consumer_server.shutdown().await;
     broker_server.shutdown().await;

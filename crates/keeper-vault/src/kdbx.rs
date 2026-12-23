@@ -38,10 +38,11 @@ use keepass::db::{
     CustomDataItem, Entry, Group, HeaderAttachment, History, MemoryProtection, Times, Value,
 };
 use keepass::{Database, DatabaseKey};
+use keeper_core::totp::compute_totp;
 use keeper_core::uri::{
     is_agent_deny_tag, is_immutable_policy_attribute, parse_env_map, tags_contain_agent_deny,
-    validate_policy_origin, EntryPolicyHints, PreferredTier, AGENT_DENY_TAG, POLICY_ATTR_ENV_MAP,
-    POLICY_ATTR_ORIGINS, POLICY_ATTR_TIER,
+    validate_group_path, validate_policy_origin, validate_prompt_origin, EntryPolicyHints,
+    PreferredTier, AGENT_DENY_TAG, POLICY_ATTR_ENV_MAP, POLICY_ATTR_ORIGINS, POLICY_ATTR_TIER,
 };
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -611,6 +612,25 @@ pub enum VaultEditSpec {
         parent_id: Uuid,
         payload: Box<ExportedEntryPayload>,
     },
+    /// Owner-only atomic group-path creation + new credential entry with policy hints.
+    CreateOwnerCredential {
+        group_path: Vec<String>,
+        title: String,
+        #[serde(default)]
+        username: Option<SecretText>,
+        #[serde(default)]
+        password: Option<SecretText>,
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        notes: Option<SecretText>,
+        #[serde(default)]
+        totp: Option<SecretText>,
+        #[serde(default)]
+        extra_protected_attrs: Vec<(String, SecretText)>,
+        allowed_origins: Vec<String>,
+        tier: String,
+    },
 }
 
 impl fmt::Debug for VaultEditSpec {
@@ -717,6 +737,35 @@ impl fmt::Debug for VaultEditSpec {
                 .field("parent_id", parent_id)
                 .field("payload", payload)
                 .finish(),
+            Self::CreateOwnerCredential {
+                group_path,
+                title,
+                username,
+                password,
+                url,
+                notes,
+                totp,
+                extra_protected_attrs,
+                allowed_origins,
+                tier,
+            } => {
+                let extra_keys: Vec<&str> = extra_protected_attrs
+                    .iter()
+                    .map(|(k, _)| k.as_str())
+                    .collect();
+                f.debug_struct("CreateOwnerCredential")
+                    .field("group_path", group_path)
+                    .field("title", title)
+                    .field("has_username", &username.is_some())
+                    .field("has_password", &password.is_some())
+                    .field("url", url)
+                    .field("has_notes", &notes.is_some())
+                    .field("has_totp", &totp.is_some())
+                    .field("extra_attr_keys", &extra_keys)
+                    .field("allowed_origins", allowed_origins)
+                    .field("tier", tier)
+                    .finish()
+            }
         }
     }
 }
@@ -4114,6 +4163,185 @@ fn import_entry_in_db(
     Ok(entry_id)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn create_owner_credential_in_db(
+    db: &mut Database,
+    group_path: &[String],
+    title: &str,
+    username: Option<&SecretText>,
+    password: Option<&SecretText>,
+    url: Option<&str>,
+    notes: Option<&SecretText>,
+    totp: Option<&SecretText>,
+    extra_protected_attrs: &[(String, SecretText)],
+    allowed_origins: &[String],
+    tier: &str,
+) -> VaultResult<Uuid> {
+    if group_path.is_empty() || group_path.len() > 8 {
+        return Err(VaultError::InvalidInput(
+            "group_path must contain between 1 and 8 segments.".to_string(),
+        ));
+    }
+    for seg in group_path {
+        if seg.contains('/') || seg.contains('\\') {
+            return Err(VaultError::InvalidInput(format!(
+                "Invalid group_path segment '{seg}'."
+            )));
+        }
+        validate_group_path(seg).map_err(|e| VaultError::InvalidInput(e.to_string()))?;
+        validate_xml_text(seg, true, 64)?;
+    }
+
+    validate_xml_text(title, true, MAX_FIELD_CHARS)?;
+    if let Some(u) = username {
+        validate_xml_text(u.as_str(), false, MAX_FIELD_CHARS)?;
+    }
+    if let Some(p) = password {
+        validate_xml_text(p.as_str(), false, MAX_FIELD_CHARS)?;
+    }
+    if let Some(u) = url {
+        validate_xml_text(u, false, MAX_FIELD_CHARS)?;
+    }
+    if let Some(n) = notes {
+        validate_xml_text(n.as_str(), false, RESPONSE_LIMIT)?;
+    }
+
+    if allowed_origins.is_empty() {
+        return Err(VaultError::InvalidInput(
+            "CreateOwnerCredential requires at least one allowed origin.".to_string(),
+        ));
+    }
+    let mut canonical_origins = Vec::with_capacity(allowed_origins.len());
+    for raw in allowed_origins {
+        let norm = validate_prompt_origin(raw).map_err(|e| {
+            VaultError::InvalidInput(format!("Invalid allowed origin '{raw}': {e}"))
+        })?;
+        if !canonical_origins.contains(&norm) {
+            canonical_origins.push(norm);
+        }
+    }
+
+    if tier != "proxy" {
+        return Err(VaultError::InvalidInput(
+            "CreateOwnerCredential requires tier to be 'proxy'.".to_string(),
+        ));
+    }
+
+    // Validate TOTP seed / otpauth:// URI before mutating the database.
+    let validated_totp: Option<(&'static str, Zeroizing<String>)> = if let Some(raw_totp) = totp {
+        let trimmed = raw_totp.as_str().trim();
+        if trimmed.is_empty() {
+            return Err(VaultError::InvalidInput(
+                "TOTP secret must not be empty.".to_string(),
+            ));
+        }
+        validate_xml_text(trimmed, true, MAX_FIELD_CHARS)?;
+        compute_totp(trimmed, Some(0))
+            .map_err(|e| VaultError::InvalidInput(format!("Invalid TOTP secret: {e}")))?;
+        let attr_key = if trimmed.to_ascii_lowercase().starts_with("otpauth://") {
+            "otp"
+        } else {
+            "TOTP Seed"
+        };
+        Some((attr_key, Zeroizing::new(trimmed.to_owned())))
+    } else {
+        None
+    };
+
+    // Validate extra_protected_attrs, strictly rejecting standard KDBX fields and policy keys.
+    let mut seen_extra_keys = HashSet::new();
+    for (key, val) in extra_protected_attrs {
+        let trimmed_key = key.trim();
+        if trimmed_key.is_empty() || trimmed_key != key {
+            return Err(VaultError::InvalidInput(format!(
+                "Invalid extra protected attribute key '{key}'."
+            )));
+        }
+        if RESERVED_ENTRY_KEYS
+            .iter()
+            .any(|reserved| trimmed_key.eq_ignore_ascii_case(reserved))
+            || is_immutable_policy_attribute(trimmed_key)
+            || trimmed_key.eq_ignore_ascii_case(POLICY_ATTR_ENV_MAP)
+            || trimmed_key.to_ascii_lowercase().starts_with("keeper.")
+        {
+            return Err(VaultError::InvalidInput(format!(
+                "Extra protected attribute '{key}' collides with a reserved or policy key."
+            )));
+        }
+        if !seen_extra_keys.insert(trimmed_key.to_ascii_lowercase()) {
+            return Err(VaultError::InvalidInput(format!(
+                "Duplicate extra protected attribute '{key}'."
+            )));
+        }
+        validate_xml_text(key, true, 256)?;
+        validate_xml_text(val.as_str(), false, RESPONSE_LIMIT)?;
+    }
+
+    let recycle_id = recycle_bin_uuid(db);
+    let prot = db.meta.memory_protection.clone().unwrap_or_default();
+
+    // Walk / auto-create missing groups under db.root (never entering Recycle Bin).
+    let mut current: &mut Group = &mut db.root;
+    for seg in group_path {
+        let existing_idx = current
+            .groups
+            .iter()
+            .position(|g| g.name == *seg && Some(g.uuid) != recycle_id);
+        let idx = match existing_idx {
+            Some(i) => i,
+            None => {
+                let child = Group::new(seg);
+                current.groups.push(child);
+                current.groups.len() - 1
+            }
+        };
+        current = &mut current.groups[idx];
+    }
+
+    // Always create a NEW entry (never overwrite an existing entry with the same title).
+    let mut entry = Entry::new();
+    set_entry_field(&mut entry, "Title", title, prot.protect_title);
+    set_entry_field(
+        &mut entry,
+        "UserName",
+        username.map(SecretText::as_str).unwrap_or(""),
+        prot.protect_username,
+    );
+    set_entry_field(
+        &mut entry,
+        "Password",
+        password.map(SecretText::as_str).unwrap_or(""),
+        true,
+    );
+    set_entry_field(&mut entry, "URL", url.unwrap_or(""), prot.protect_url);
+    set_entry_field(
+        &mut entry,
+        "Notes",
+        notes.map(SecretText::as_str).unwrap_or(""),
+        prot.protect_notes,
+    );
+
+    if let Some((attr_key, totp_val)) = validated_totp {
+        set_entry_field(&mut entry, attr_key, totp_val.as_str(), true);
+    }
+
+    for (key, val) in extra_protected_attrs {
+        set_entry_field(&mut entry, key, val.as_str(), true);
+    }
+
+    set_entry_field(
+        &mut entry,
+        POLICY_ATTR_ORIGINS,
+        &canonical_origins.join(","),
+        false,
+    );
+    set_entry_field(&mut entry, POLICY_ATTR_TIER, "proxy", false);
+
+    let entry_id = entry.uuid;
+    current.entries.push(entry);
+    Ok(entry_id)
+}
+
 fn apply_edit_to_db(
     db: &mut Database,
     spec: &VaultEditSpec,
@@ -4354,6 +4582,38 @@ fn apply_edit_to_db(
                 ));
             }
             let id = import_entry_in_db(db, *parent_id, payload, binary_refs, attachments)?;
+            Ok((id, false))
+        }
+        VaultEditSpec::CreateOwnerCredential {
+            group_path,
+            title,
+            username,
+            password,
+            url,
+            notes,
+            totp,
+            extra_protected_attrs,
+            allowed_origins,
+            tier,
+        } => {
+            if is_agent {
+                return Err(VaultError::PolicyViolation(
+                    "Agents cannot invoke CreateOwnerCredential.".to_string(),
+                ));
+            }
+            let id = create_owner_credential_in_db(
+                db,
+                group_path,
+                title,
+                username.as_ref(),
+                password.as_ref(),
+                url.as_deref(),
+                notes.as_ref(),
+                totp.as_ref(),
+                extra_protected_attrs,
+                allowed_origins,
+                tier,
+            )?;
             Ok((id, false))
         }
     }

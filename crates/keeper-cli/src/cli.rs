@@ -193,6 +193,12 @@ pub enum AgentCommand {
     },
     /// Tier 3: Pair an autonomous-only out-of-band consumer (requires Autonomous Sandbox Mode).
     Consumer(crate::next::ConsumerArgs),
+    /// Ask the owner to enter a new permanent account credential saved atomically in `.kdbx`.
+    #[command(name = "request-credential")]
+    RequestCredential(crate::next::RequestCredentialArgs),
+    /// Ask the owner for a one-time RAM-only `kp-eph://<uuid>` ephemeral secret (Tier 1 only).
+    #[command(name = "prompt-ephemeral")]
+    PromptEphemeral(crate::next::PromptEphemeralArgs),
     /// List or revoke Keeper Next saved authorization rules.
     Rules {
         #[command(subcommand)]
@@ -217,6 +223,8 @@ impl AgentCommand {
             | Self::Resolve(_)
             | Self::Ref { .. }
             | Self::Consumer(_)
+            | Self::RequestCredential(_)
+            | Self::PromptEphemeral(_)
             | Self::Rules { .. }
             | Self::Vault { .. }
             | Self::Doctor(_) => true,
@@ -876,17 +884,10 @@ pub struct CliRuntimeConfig {
 
 impl CliRuntimeConfig {
     /// Builds `keepassxc-agent` runtime configuration from environment variables
-    /// (`KEEPASSXC_AGENT_PIPE` / `KEEPASSXC_AGENT_SOCKET`, `KEEPASSXC_AGENT_TOKEN_FILE`,
-    /// and attribution variables).
+    /// (`KEEPASSXC_AGENT_PIPE` / `KEEPASSXC_AGENT_SOCKET` / `KEEPER_BROKER_PIPE`,
+    /// `KEEPASSXC_AGENT_TOKEN_FILE`, and attribution variables).
     pub fn from_env() -> Self {
-        let endpoint = std::env::var("KEEPASSXC_AGENT_PIPE")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                std::env::var("KEEPASSXC_AGENT_SOCKET")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-            });
+        let endpoint = crate::entrypoint::env_broker_endpoint_override();
         let token_file = std::env::var_os("KEEPASSXC_AGENT_TOKEN_FILE")
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
@@ -4146,6 +4147,8 @@ fn prepare_command(
         | AgentCommand::Resolve(_)
         | AgentCommand::Ref { .. }
         | AgentCommand::Consumer(_)
+        | AgentCommand::RequestCredential(_)
+        | AgentCommand::PromptEphemeral(_)
         | AgentCommand::Rules { .. }
         | AgentCommand::Vault { .. }
         | AgentCommand::Doctor(_) => {
@@ -4762,6 +4765,14 @@ pub async fn execute_agent_command(
         }
         AgentCommand::Consumer(args) => {
             return crate::next::run_consumer(args, config, transport, stdout, stderr).await;
+        }
+        AgentCommand::RequestCredential(args) => {
+            return crate::next::run_request_credential(args, config, transport, stdout, stderr)
+                .await;
+        }
+        AgentCommand::PromptEphemeral(args) => {
+            return crate::next::run_prompt_ephemeral(args, config, transport, stdout, stderr)
+                .await;
         }
         AgentCommand::Rules { command: rules_cmd } => {
             return crate::next::run_rules(rules_cmd, config, transport, stdout, stderr).await;

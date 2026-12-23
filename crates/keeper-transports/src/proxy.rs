@@ -2341,6 +2341,7 @@ pub async fn run_proxy_command(spec: ProxyRunSpec) -> Result<ProxyRunResult, Tra
     let redactor = proxy.redactor();
 
     let mut cmd = tokio::process::Command::new(&program);
+    crate::runner::strip_keeper_env_vars(&mut cmd);
     cmd.args(&spec.command[1..]);
     if let Some(ref cwd) = spec.cwd {
         cmd.current_dir(cwd);
@@ -2861,6 +2862,53 @@ mod tests {
         assert_eq!(
             parse_validated_content_length(&h_huge),
             Err(StatusCode::PAYLOAD_TOO_LARGE)
+        );
+    }
+
+    #[tokio::test]
+    async fn run_proxy_command_strips_inherited_keeper_env_vars() {
+        const SENTINEL_KEY: &str = "KEEPER_TEST_PROXY_STRIP_SENTINEL";
+        const SENTINEL_VAL: &str = "must_not_leak_to_proxy_child";
+        std::env::set_var(SENTINEL_KEY, SENTINEL_VAL);
+
+        let command = if cfg!(windows) {
+            vec![
+                "powershell".to_owned(),
+                "-NoProfile".to_owned(),
+                "-Command".to_owned(),
+                format!("Write-Output \"VAL=$($env:{SENTINEL_KEY})\""),
+            ]
+        } else {
+            vec![
+                "sh".to_owned(),
+                "-c".to_owned(),
+                format!("printf 'VAL=%s\\n' \"${{{SENTINEL_KEY}:-}}\""),
+            ]
+        };
+
+        let res = run_proxy_command(ProxyRunSpec {
+            command,
+            cwd: None,
+            secrets: Vec::new(),
+            extra_env: BTreeMap::new(),
+            timeout_secs: 15,
+            trust: TlsTrustOptions::default(),
+        })
+        .await
+        .expect("run_proxy_command");
+
+        std::env::remove_var(SENTINEL_KEY);
+
+        assert_eq!(res.exit_code, Some(0));
+        assert!(
+            !res.stdout.contains(SENTINEL_VAL),
+            "KEEPER_* env var leaked into Tier 1 proxy child: stdout={:?}",
+            res.stdout
+        );
+        assert!(
+            res.stdout.trim() == "VAL=",
+            "expected empty stripped KEEPER_* value, got stdout={:?}",
+            res.stdout
         );
     }
 }

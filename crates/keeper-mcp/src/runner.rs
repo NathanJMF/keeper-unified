@@ -26,6 +26,9 @@ use keeper_core::protocol::{
     MAX_MESSAGE, MAX_SSH_REUSE_MINUTES, MAX_SSH_TIMEOUT, MAX_TOKEN_LIFESPAN_DAYS, MAX_WAIT_SECONDS,
     MCP_PROTOCOLS, PROTOCOL_VERSION, REQUEST_LIMIT, SSH_OPERATIONS, UPLOAD_LIMIT,
 };
+use keeper_core::uri::{
+    validate_credential_field_name, validate_group_path, validate_prompt_origin, Tier1SecretUri,
+};
 use keeper_core::usage::{
     validate_command_path, EditOperation, EditRequest, UsageDescriptor, WorkflowManifest,
 };
@@ -163,7 +166,7 @@ impl Drop for EphemeralProfileDir {
     }
 }
 
-/// Async MCP JSON-RPC 2.0 server dispatching Keeper Next's 11 default tools (or all 27 legacy v1
+/// Async MCP JSON-RPC 2.0 server dispatching Keeper Next's 13 default tools (or all 27 legacy v1
 /// tools when `--legacy-tools` / `KEEPER_MCP_LEGACY=1` is enabled) to a [`BrokerTransport`].
 pub struct McpRunner {
     broker: Arc<dyn BrokerTransport>,
@@ -562,7 +565,7 @@ impl McpRunner {
             return tool_result("Invalid Keeper tool or arguments.", true);
         };
 
-        // Enforce slim default 11-tool surface unless --legacy-tools / KEEPER_MCP_LEGACY=1 is enabled.
+        // Enforce slim default 13-tool surface unless --legacy-tools / KEEPER_MCP_LEGACY=1 is enabled.
         if !self.legacy_tools && !is_next_tool(tool_name) {
             if is_known_tool(tool_name) {
                 return tool_result(
@@ -1232,13 +1235,131 @@ fn build_next_invocation(
     }
 
     match name {
+        "ssh_exec" => {
+            let has_vault = args.contains_key("vault");
+            let has_entry = args.contains_key("entry");
+            if has_vault != has_entry {
+                return Err(
+                    "Provide both 'vault' and 'entry' together, or omit both when using username and password_uri."
+                        .to_owned(),
+                );
+            }
+
+            let mut payload = Map::new();
+            payload.insert("version".to_owned(), Value::from(PROTOCOL_VERSION));
+            payload.insert(
+                "operation".to_owned(),
+                Value::String("next_ssh_exec".to_owned()),
+            );
+
+            if has_vault {
+                payload.insert(
+                    "vault".to_owned(),
+                    Value::String(parse_uuid_arg(&args["vault"], "vault")?),
+                );
+                payload.insert(
+                    "entry".to_owned(),
+                    Value::String(parse_uuid_arg(&args["entry"], "entry")?),
+                );
+            } else {
+                let username = args
+                    .get("username")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let password_uri = args
+                    .get("password_uri")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if username.is_none() || password_uri.is_none() {
+                    return Err(
+                        "ssh_exec requires either (vault, entry) or (username, password_uri)."
+                            .to_owned(),
+                    );
+                }
+            }
+
+            if let Some(raw_pw_uri) = args.get("password_uri") {
+                let s = raw_pw_uri.as_str().ok_or_else(|| {
+                    "password_uri must be a kp:// or kp-eph:// URI string.".to_owned()
+                })?;
+                Tier1SecretUri::parse(s.trim())
+                    .map_err(|e| format!("Invalid password_uri: {e}"))?;
+            }
+
+            let sudo = match args.get("sudo") {
+                None => false,
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| "sudo must be a boolean.".to_owned())?,
+            };
+            if let Some(se_val) = args.get("sudo_entry") {
+                if !sudo {
+                    return Err("sudo_entry requires sudo=true.".to_owned());
+                }
+                payload.insert(
+                    "sudo_entry".to_owned(),
+                    Value::String(parse_uuid_arg(se_val, "sudo_entry")?),
+                );
+            }
+            if let Some(raw_sudo_uri) = args.get("sudo_secret_uri") {
+                if !sudo {
+                    return Err("sudo_secret_uri requires sudo=true.".to_owned());
+                }
+                if args.contains_key("sudo_entry") {
+                    return Err(
+                        "Provide either sudo_entry or sudo_secret_uri, not both.".to_owned()
+                    );
+                }
+                let s = raw_sudo_uri.as_str().ok_or_else(|| {
+                    "sudo_secret_uri must be a kp:// or kp-eph:// URI string.".to_owned()
+                })?;
+                Tier1SecretUri::parse(s.trim())
+                    .map_err(|e| format!("Invalid sudo_secret_uri: {e}"))?;
+            }
+
+            for (k, v) in args {
+                if matches!(
+                    k.as_str(),
+                    "note" | "profile" | "vault" | "entry" | "sudo_entry"
+                ) {
+                    continue;
+                }
+                payload.insert(k.clone(), v.clone());
+            }
+
+            let timeout_secs = args
+                .get("timeout")
+                .and_then(Value::as_u64)
+                .unwrap_or(CLIENT_TIMEOUT)
+                .saturating_add(
+                    args.get("wait_timeout_sec")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(45),
+                )
+                .saturating_add(15);
+
+            Ok(BuiltInvocation {
+                payload: Value::Object(payload),
+                upload: None,
+                timeout: Duration::from_secs(timeout_secs),
+                requires_token: false,
+                create_token: false,
+                wait_spec: None,
+            })
+        }
         "ssh_transfer" => {
+            let vault_norm = parse_uuid_arg(&args["vault"], "vault")?;
+            let entry_norm = parse_uuid_arg(&args["entry"], "entry")?;
             let mode = args
                 .get("mode")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "mode must be 'upload' or 'download'.".to_owned())?;
             let mut payload = Map::new();
             payload.insert("version".to_owned(), Value::from(PROTOCOL_VERSION));
+            payload.insert("vault".to_owned(), Value::String(vault_norm));
+            payload.insert("entry".to_owned(), Value::String(entry_norm));
 
             let mut upload_bytes_out: Option<Vec<u8>> = None;
             match mode {
@@ -1260,7 +1381,7 @@ fn build_next_invocation(
                     );
                     for (k, v) in args {
                         match k.as_str() {
-                            "mode" | "note" | "profile" => continue,
+                            "mode" | "note" | "profile" | "vault" | "entry" => continue,
                             "mode_octal" => {
                                 payload.insert("mode".to_owned(), v.clone());
                             }
@@ -1319,7 +1440,7 @@ fn build_next_invocation(
                         Value::String("next_ssh_download".to_owned()),
                     );
                     for (k, v) in args {
-                        if matches!(k.as_str(), "mode" | "note" | "profile") {
+                        if matches!(k.as_str(), "mode" | "note" | "profile" | "vault" | "entry") {
                             continue;
                         }
                         payload.insert(k.clone(), v.clone());
@@ -1347,6 +1468,227 @@ fn build_next_invocation(
                 payload: Value::Object(payload),
                 upload: upload_bytes_out,
                 timeout: Duration::from_secs(timeout_secs),
+                requires_token: false,
+                create_token: false,
+                wait_spec: None,
+            })
+        }
+        "request_vault_credential" => {
+            let title = args
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.chars().count() <= 120)
+                .ok_or_else(|| {
+                    "title must be a non-empty string of at most 120 characters.".to_owned()
+                })?;
+            let reason = args
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.chars().count() <= 500)
+                .ok_or_else(|| {
+                    "reason must be a non-empty string of at most 500 characters.".to_owned()
+                })?;
+            let group_path = args
+                .get("group_path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "group_path must be a '/'-separated string.".to_owned())?;
+            validate_group_path(group_path).map_err(|e| e.to_string())?;
+
+            let url_opt = match args.get("url") {
+                None => None,
+                Some(v) => {
+                    let s = v
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && s.len() <= 2048)
+                        .ok_or_else(|| {
+                            "url must be a non-empty string of at most 2048 characters.".to_owned()
+                        })?;
+                    Some(s.to_owned())
+                }
+            };
+            let origins = match args.get("allowed_origins") {
+                None => Vec::new(),
+                Some(v) => {
+                    let arr = parse_string_array(
+                        v,
+                        "allowed_origins must be an array of origin strings.",
+                    )?;
+                    if arr.is_empty() || arr.len() > 8 {
+                        return Err(
+                            "allowed_origins must contain between 1 and 8 origin strings."
+                                .to_owned(),
+                        );
+                    }
+                    for raw_origin in &arr {
+                        validate_prompt_origin(raw_origin).map_err(|e| {
+                            format!("Invalid allowed_origins entry '{raw_origin}': {e}")
+                        })?;
+                    }
+                    arr
+                }
+            };
+            if url_opt.is_none() && origins.is_empty() {
+                return Err("At least one of 'url' or 'allowed_origins' is required.".to_owned());
+            }
+
+            let raw_fields = parse_string_array(
+                &args["fields"],
+                "fields must be an array of field name strings.",
+            )?;
+            if raw_fields.is_empty() || raw_fields.len() > 8 {
+                return Err("fields must contain between 1 and 8 field names.".to_owned());
+            }
+            for f in &raw_fields {
+                validate_credential_field_name(f).map_err(|e| e.to_string())?;
+            }
+
+            let wait_secs = match args.get("wait_timeout_sec") {
+                None => 180u64,
+                Some(v) => v
+                    .as_u64()
+                    .ok_or_else(|| "wait_timeout_sec must be a non-negative integer.".to_owned())?
+                    .clamp(1, 300),
+            };
+
+            let mut payload = Map::new();
+            payload.insert("version".to_owned(), Value::from(PROTOCOL_VERSION));
+            payload.insert(
+                "operation".to_owned(),
+                Value::String("next_request_vault_credential".to_owned()),
+            );
+            payload.insert("title".to_owned(), Value::String(title.to_owned()));
+            payload.insert("reason".to_owned(), Value::String(reason.to_owned()));
+            payload.insert(
+                "group_path".to_owned(),
+                Value::String(group_path.to_owned()),
+            );
+            if let Some(u) = url_opt {
+                payload.insert("url".to_owned(), Value::String(u));
+            }
+            if !origins.is_empty() {
+                payload.insert(
+                    "allowed_origins".to_owned(),
+                    Value::Array(origins.into_iter().map(Value::String).collect()),
+                );
+            }
+            payload.insert(
+                "fields".to_owned(),
+                Value::Array(raw_fields.into_iter().map(Value::String).collect()),
+            );
+            if let Some(v) = args.get("vault") {
+                let s = v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.chars().count() <= 160)
+                    .ok_or_else(|| {
+                        "vault must be a non-empty string of at most 160 characters.".to_owned()
+                    })?;
+                payload.insert("vault".to_owned(), Value::String(s.to_owned()));
+            }
+            if let Some(wt) = args.get("wait_timeout_sec") {
+                payload.insert("wait_timeout_sec".to_owned(), wt.clone());
+            }
+            if let Some(rid) = args.get("request_id") {
+                payload.insert(
+                    "request_id".to_owned(),
+                    Value::String(parse_uuid_arg(rid, "request_id")?),
+                );
+            }
+
+            Ok(BuiltInvocation {
+                payload: Value::Object(payload),
+                upload: None,
+                timeout: Duration::from_secs(wait_secs.saturating_add(30)),
+                requires_token: false,
+                create_token: false,
+                wait_spec: None,
+            })
+        }
+        "prompt_ephemeral_secret" => {
+            let title = args
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.chars().count() <= 120)
+                .ok_or_else(|| {
+                    "title must be a non-empty string of at most 120 characters.".to_owned()
+                })?;
+            let reason = args
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.chars().count() <= 500)
+                .ok_or_else(|| {
+                    "reason must be a non-empty string of at most 500 characters.".to_owned()
+                })?;
+            let kind = args
+                .get("kind")
+                .and_then(Value::as_str)
+                .filter(|k| matches!(*k, "otp" | "password" | "token"))
+                .ok_or_else(|| "kind must be 'otp', 'password', or 'token'.".to_owned())?;
+            let origins = parse_string_array(
+                &args["allowed_origins"],
+                "allowed_origins must be an array of origin strings.",
+            )?;
+            if origins.is_empty() || origins.len() > 8 {
+                return Err(
+                    "allowed_origins must contain between 1 and 8 origin strings.".to_owned(),
+                );
+            }
+            for raw_origin in &origins {
+                validate_prompt_origin(raw_origin)
+                    .map_err(|e| format!("Invalid allowed_origins entry '{raw_origin}': {e}"))?;
+            }
+
+            let wait_secs = match args.get("wait_timeout_sec") {
+                None => 180u64,
+                Some(v) => v
+                    .as_u64()
+                    .ok_or_else(|| "wait_timeout_sec must be a non-negative integer.".to_owned())?
+                    .clamp(1, 300),
+            };
+
+            let mut payload = Map::new();
+            payload.insert("version".to_owned(), Value::from(PROTOCOL_VERSION));
+            payload.insert(
+                "operation".to_owned(),
+                Value::String("next_prompt_ephemeral_secret".to_owned()),
+            );
+            payload.insert("title".to_owned(), Value::String(title.to_owned()));
+            payload.insert("reason".to_owned(), Value::String(reason.to_owned()));
+            payload.insert("kind".to_owned(), Value::String(kind.to_owned()));
+            payload.insert(
+                "allowed_origins".to_owned(),
+                Value::Array(origins.into_iter().map(Value::String).collect()),
+            );
+            if let Some(cid) = args.get("consumer_id") {
+                let s = cid
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.chars().count() <= 128)
+                    .ok_or_else(|| {
+                        "consumer_id must be a non-empty string of at most 128 characters."
+                            .to_owned()
+                    })?;
+                payload.insert("consumer_id".to_owned(), Value::String(s.to_owned()));
+            }
+            if let Some(wt) = args.get("wait_timeout_sec") {
+                payload.insert("wait_timeout_sec".to_owned(), wt.clone());
+            }
+            if let Some(rid) = args.get("request_id") {
+                payload.insert(
+                    "request_id".to_owned(),
+                    Value::String(parse_uuid_arg(rid, "request_id")?),
+                );
+            }
+
+            Ok(BuiltInvocation {
+                payload: Value::Object(payload),
+                upload: None,
+                timeout: Duration::from_secs(wait_secs.saturating_add(30)),
                 requires_token: false,
                 create_token: false,
                 wait_spec: None,
@@ -1442,7 +1784,6 @@ fn build_next_invocation(
                 "http_request" => "next_http_request",
                 "proxy_run" => "next_proxy_run",
                 "run_command" => "next_run_command",
-                "ssh_exec" => "next_ssh_exec",
                 "resolve_check" => "next_resolve_check",
                 "mint_secret_ref" => "next_mint_secret_ref",
                 "approval_status" => "next_approval_status",

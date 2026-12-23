@@ -288,13 +288,13 @@ describe("SettingsModal", () => {
       current_version: "0.1.0",
       latest_version: "0.2.0",
       status: "update_available",
-      repository_url: "https://github.com/NathanJMF/keeper-unified.git",
-      release_url: "https://github.com/NathanJMF/keeper-unified/releases/tag/v0.2.0",
+      repository_url: "https://github.com/example-org/keeper.git",
+      release_url: "https://github.com/example-org/keeper/releases/tag/v0.2.0",
       checked_at: 1764346000,
       non_destructive: true,
       notes: "KeeperWindows 0.2.0 is available.",
       msi_download_url:
-        "https://github.com/NathanJMF/keeper-unified/releases/download/v0.2.0/KeeperWindows-0.2.0-x64.msi",
+        "https://github.com/example-org/keeper/releases/download/v0.2.0/KeeperWindows-0.2.0-x64.msi",
       msi_sha256: "a".repeat(64),
     });
     const onApplyUpdate = vi.fn().mockResolvedValue({
@@ -327,7 +327,7 @@ describe("SettingsModal", () => {
     fireEvent.click(screen.getByRole("button", { name: "Download & Install Update" }));
     await waitFor(() =>
       expect(onApplyUpdate).toHaveBeenCalledWith(
-        "https://github.com/NathanJMF/keeper-unified/releases/download/v0.2.0/KeeperWindows-0.2.0-x64.msi",
+        "https://github.com/example-org/keeper/releases/download/v0.2.0/KeeperWindows-0.2.0-x64.msi",
         "a".repeat(64),
       ),
     );

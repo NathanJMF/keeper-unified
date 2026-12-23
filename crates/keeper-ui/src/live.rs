@@ -15,7 +15,10 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use keeper_broker::consumers::{ConsumerScope, ConsumerStoreError};
 use keeper_broker::next::{NextApprovalDecision, NextPendingApproval};
-use keeper_broker::scoped::{BrokerState, SandboxCommandRunner, ScopedBroker};
+use keeper_broker::prompts::{OwnerPromptOutcome, OwnerPromptSubmission, OwnerPromptsListDto};
+use keeper_broker::scoped::{
+    BrokerState, SandboxCommandRunner, ScopedBroker, DEFAULT_EPHEMERAL_PURGE_INTERVAL,
+};
 use keeper_broker::server::{BrokerServer, BrokerServerConfig, BrokerService};
 use keeper_broker::vault_provider::{
     InProcessKdbxProvider, VaultSecretProvider, VaultWorkerProvider,
@@ -89,7 +92,8 @@ use crate::security::{
     SecretInput,
 };
 use crate::service::{
-    current_epoch_ms, current_epoch_secs, format_lifespan, sync_option_metadata,
+    current_epoch_ms, current_epoch_secs, format_lifespan, generate_unambiguous_owner_password,
+    map_owner_prompt_error, sync_option_metadata,
     validate_next_decision_interaction_with_server_elapsed, validate_trusted_ui_interaction,
     AccessSettingsDto, ActivityFilter, ActivityRow, AgentStatusDto, ClientIntegrationInstallResult,
     ClipboardCopyReceipt, CreateEntryInput, CreateGroupInput, CredentialActionSummary,
@@ -220,6 +224,10 @@ pub struct LiveWorkspaceConfig {
     pub data_dir: PathBuf,
     /// Broker local IPC endpoint (`\\.\pipe\keeper-agent` on Windows, `<data_dir>/keeper-agent.sock` otherwise).
     pub broker_endpoint: String,
+    /// Optional explicit Tier-3 Consumer IPC endpoint override (for isolated E2E runs).
+    pub consumer_endpoint: Option<String>,
+    /// Optional explicit MCP `keeper-connect` IPC endpoint override (bypasses Windows `KeeperRunner` service check).
+    pub connect_endpoint: Option<String>,
     /// Unique installation identifier persisted in `installation.json`.
     pub install_id: String,
     /// Whether vault master passwords may be saved/retrieved from the configured keyring.
@@ -355,6 +363,8 @@ impl LiveWorkspaceConfig {
         Self {
             data_dir,
             broker_endpoint,
+            consumer_endpoint: None,
+            connect_endpoint: None,
             install_id: Uuid::new_v4().to_string(),
             use_keyring: true,
             install_dir: None,
@@ -552,6 +562,7 @@ pub struct LiveWorkspaceService {
     vault_op_locks: StdMutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
     in_flight_keyring_items: Arc<Mutex<HashSet<String>>>,
     vault_reload_poller_stop: Mutex<Option<watch::Sender<bool>>>,
+    ephemeral_purge_sweeper_stop: Mutex<Option<watch::Sender<bool>>>,
 }
 
 struct InFlightKeyringGuard {
@@ -578,7 +589,9 @@ impl Drop for InFlightKeyringGuard {
 impl Drop for LiveWorkspaceService {
     fn drop(&mut self) {
         self.stop_vault_reload_poller();
+        self.stop_ephemeral_purge_sweeper();
         self.cancel_all_startup_retries();
+        self.broker.scoped().shutdown_cleanup();
     }
 }
 
@@ -779,6 +792,9 @@ impl LiveWorkspaceService {
             command_runner,
         );
         broker.scoped().set_headless_mode(config.headless_mode);
+        if let Some(ref ep) = config.consumer_endpoint {
+            broker.scoped().set_consumer_endpoint(ep.clone());
+        }
 
         let clipboard = Arc::new(if use_mock_clipboard {
             ClipboardDriver::new_mock(config.clipboard_ttl)
@@ -882,9 +898,11 @@ impl LiveWorkspaceService {
             vault_op_locks: StdMutex::new(HashMap::new()),
             in_flight_keyring_items: Arc::new(Mutex::new(HashSet::new())),
             vault_reload_poller_stop: Mutex::new(None),
+            ephemeral_purge_sweeper_stop: Mutex::new(None),
         };
 
         if initial_locked {
+            service.broker.scoped().set_desktop_locked(true);
             let mut state = service.broker.scoped().lock_state();
             if !state.workspace.has_any_autonomous_vault() {
                 state.workspace.lock_all();
@@ -911,6 +929,19 @@ impl LiveWorkspaceService {
     /// Returns a clone of the current `installation.json` metadata.
     pub fn installation_metadata(&self) -> InstallationMetadata {
         self.installation.read().clone()
+    }
+
+    /// Persists `owner_plane_initialized = true` into `<data_dir>/installation.json` and updates
+    /// the in-memory metadata snapshot.
+    pub fn mark_owner_plane_initialized(&self) -> Result<(), ServiceError> {
+        let mut updated = self.installation.read().clone();
+        if !updated.owner_plane_initialized {
+            updated.owner_plane_initialized = true;
+            save_installation(&self.config.data_dir, &updated)
+                .map_err(|e| ServiceError::Conflict(e.to_string()))?;
+            *self.installation.write() = updated;
+        }
+        Ok(())
     }
 
     /// Evaluates upstream releases non-destructively and updates `last_checked_at` in
@@ -1131,6 +1162,10 @@ impl LiveWorkspaceService {
         if let Some(prev) = slot.replace(stop_tx) {
             let _ = prev.send(true);
         }
+        drop(slot);
+        if self.ephemeral_purge_sweeper_stop.lock().is_none() {
+            self.start_ephemeral_purge_sweeper();
+        }
     }
 
     /// Stops the periodic unlocked-vault live-reload poller if running.
@@ -1138,6 +1173,38 @@ impl LiveWorkspaceService {
         if let Some(stop_tx) = self.vault_reload_poller_stop.lock().take() {
             let _ = stop_tx.send(true);
         }
+    }
+
+    /// Starts (or restarts) the periodic background sweeper purging expired RAM-only ephemeral
+    /// secrets (`kp-eph://`), ephemeral `secretRef`s, and expired owner prompts.
+    pub fn start_ephemeral_purge_sweeper(&self) {
+        self.start_ephemeral_purge_sweeper_with_interval(DEFAULT_EPHEMERAL_PURGE_INTERVAL);
+    }
+
+    /// Starts (or restarts) the ephemeral purge sweeper with an explicit interval.
+    pub fn start_ephemeral_purge_sweeper_with_interval(&self, interval: Duration) {
+        let stop_tx = self.broker.scoped().start_ephemeral_purge_sweeper(interval);
+        let mut slot = self.ephemeral_purge_sweeper_stop.lock();
+        if let Some(prev) = slot.replace(stop_tx) {
+            let _ = prev.send(true);
+        }
+    }
+
+    /// Stops the ephemeral purge sweeper if running.
+    pub fn stop_ephemeral_purge_sweeper(&self) {
+        if let Some(stop_tx) = self.ephemeral_purge_sweeper_stop.lock().take() {
+            let _ = stop_tx.send(true);
+        }
+    }
+
+    /// Performs full workspace/broker shutdown cleanup: stops background pollers/sweepers,
+    /// cancels startup retries, purges all RAM-only ephemeral secrets & `secretRef`s, and
+    /// expires pending owner prompts.
+    pub fn shutdown_cleanup(&self) {
+        self.stop_vault_reload_poller();
+        self.stop_ephemeral_purge_sweeper();
+        self.cancel_all_startup_retries();
+        self.broker.scoped().shutdown_cleanup();
     }
 
     fn set_startup_unlock_status(&self, vault_id: Uuid, status: StartupUnlockStatus) {
@@ -3277,6 +3344,7 @@ impl WorkspaceService for LiveWorkspaceService {
     async fn lock_all_vaults(&self) -> Result<(), ServiceError> {
         self.paused_desktop_lock_retries.lock().clear();
         self.cancel_all_startup_retries();
+        self.broker.scoped().purge_ephemeral_secrets();
         self.broker.scoped().secret_refs().clear();
         let mut vault_ids: Vec<Uuid> = {
             let state = self.broker.scoped().lock_state();
@@ -4904,6 +4972,7 @@ impl WorkspaceService for LiveWorkspaceService {
     async fn set_desktop_locked(&self, locked: bool) -> Result<AgentStatusDto, ServiceError> {
         self.desktop_locked.store(locked, Ordering::SeqCst);
         self.modal_guard.lock().set_desktop_locked(locked);
+        self.broker.scoped().set_desktop_locked(locked);
         if locked {
             self.clipboard.clear();
             let active_retry_ids: HashSet<Uuid> =
@@ -5056,6 +5125,37 @@ impl WorkspaceService for LiveWorkspaceService {
 
     fn subscribe_state_changes(&self) -> Option<watch::Receiver<u64>> {
         Some(self.broker.scoped().subscribe_changes())
+    }
+
+    async fn list_pending_owner_prompts(&self) -> Result<OwnerPromptsListDto, ServiceError> {
+        Ok(self.broker.scoped().list_pending_owner_prompts())
+    }
+
+    async fn submit_owner_prompt(
+        &self,
+        prompt_id: Uuid,
+        submission: OwnerPromptSubmission,
+    ) -> Result<OwnerPromptOutcome, ServiceError> {
+        self.broker
+            .scoped()
+            .submit_owner_prompt(prompt_id, submission)
+            .await
+            .map_err(map_owner_prompt_error)
+    }
+
+    async fn deny_owner_prompt(
+        &self,
+        prompt_id: Uuid,
+        reason: Option<String>,
+    ) -> Result<(), ServiceError> {
+        self.broker
+            .scoped()
+            .deny_owner_prompt(prompt_id, reason)
+            .map_err(map_owner_prompt_error)
+    }
+
+    async fn generate_owner_password(&self) -> Result<Zeroizing<String>, ServiceError> {
+        Ok(generate_unambiguous_owner_password())
     }
 }
 
@@ -5253,6 +5353,7 @@ pub fn start_consumer_server_with_listener(
     endpoint: impl Into<String>,
 ) -> RunningBrokerServer {
     let endpoint = endpoint.into();
+    service.scoped_broker().set_consumer_endpoint(&endpoint);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let server = match config {
         Some(cfg) => BrokerServer::with_config(service.broker_service().clone(), cfg),
@@ -5394,16 +5495,28 @@ pub fn start_mcp_connect_bridge(
 
     let broker_endpoint = service.config().broker_endpoint.clone();
     let project_profiles_dir = service.config().data_dir.join("project-profiles");
-    let connect_endpoint =
-        LiveWorkspaceConfig::default_connect_endpoint(&service.config().data_dir)?;
+    let (connect_endpoint, is_explicit_override) = match service
+        .config()
+        .connect_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(explicit) => (explicit.to_owned(), true),
+        None => (
+            LiveWorkspaceConfig::default_connect_endpoint(&service.config().data_dir)?,
+            false,
+        ),
+    };
 
     // When installed via MSI, the OS-isolated `NT SERVICE\KeeperRunner` Windows service owns
     // `\\.\pipe\keeper-connect-<OwnerSID>` and stores per-profile bearer tokens inside a directory
     // inaccessible to standard user-session agents. If the service is installed, wait briefly for
     // its pipe to finish binding and NEVER silently downgrade to a user-session runner that would
-    // hijack the pipe name.
+    // hijack the pipe name. When an explicit `connect_endpoint` override is configured (isolated
+    // E2E mode), bypass this check so tests never attach to the live Windows service.
     #[cfg(windows)]
-    {
+    if !is_explicit_override {
         let service_installed = keeper_platform::service::is_windows_service_installed(
             keeper_platform::paths::KEEPER_RUNNER_SERVICE_NAME,
         )

@@ -37,7 +37,7 @@ use zeroize::Zeroizing;
 
 use crate::error::BrokerError;
 use crate::scoped::ScopedBroker;
-use crate::secret_ref::SecretRefError;
+use crate::secret_ref::{SecretRefError, SecretRefSource};
 use crate::util::{encode_base64, reject_unknown_keys, req_nonempty_str, scrub_detail, uuid_str};
 
 /// Filename for persisted paired consumers inside `<data_dir>`.
@@ -1554,28 +1554,40 @@ impl ScopedBroker {
                 consumer_id,
                 &normalized_origin,
                 secret_ref,
-                |vid, eid, norm_origin| {
-                    if state.workspace.owner_session(vid).is_none() {
-                        return Err(SecretRefError::VaultLocked);
+                |meta, norm_origin| match meta.source {
+                    SecretRefSource::Vault { vault_id, entry_id } => {
+                        if state.workspace.owner_session(vault_id).is_none() {
+                            return Err(SecretRefError::VaultLocked);
+                        }
+                        if scope != ConsumerScope::AllVaults
+                            && !state.workspace.is_vault_autonomous(vault_id)
+                        {
+                            scope_rejected = true;
+                            return Err(SecretRefError::VaultLocked);
+                        }
+                        if ScopedBroker::check_entry_origin_policy(
+                            &state.workspace,
+                            vault_id,
+                            entry_id,
+                            Some(norm_origin),
+                        )
+                        .is_err()
+                        {
+                            policy_denied = true;
+                            return Err(SecretRefError::ScopeMismatch);
+                        }
+                        Ok(())
                     }
-                    if scope != ConsumerScope::AllVaults
-                        && !state.workspace.is_vault_autonomous(vid)
-                    {
-                        scope_rejected = true;
-                        return Err(SecretRefError::VaultLocked);
+                    SecretRefSource::Ephemeral { .. } => {
+                        // Ephemeral secrets were explicitly typed and origin-pinned by the owner,
+                        // so vault unlock and AutonomousOnly vault checks do not apply, while
+                        // field is strictly restricted to Fish-compatible `password` or `totp`.
+                        if !matches!(meta.field, SecretField::Password | SecretField::Totp) {
+                            policy_denied = true;
+                            return Err(SecretRefError::ScopeMismatch);
+                        }
+                        Ok(())
                     }
-                    if ScopedBroker::check_entry_origin_policy(
-                        &state.workspace,
-                        vid,
-                        eid,
-                        Some(norm_origin),
-                    )
-                    .is_err()
-                    {
-                        policy_denied = true;
-                        return Err(SecretRefError::ScopeMismatch);
-                    }
-                    Ok(())
                 },
             )
         }
@@ -1613,16 +1625,24 @@ impl ScopedBroker {
         // secret immediately and return AuditUnavailable / internal_error.
         let audit_res: Result<(), BrokerError> = (|| {
             let state = self.lock_state();
-            let vault_name = state
-                .workspace
-                .registry
-                .get(redeemed.vault_id)
-                .map(|r| r.name.clone());
-            let entry_title = state
-                .workspace
-                .owner_session(redeemed.vault_id)
-                .and_then(|s| s.entries.iter().find(|e| e.id == redeemed.entry_id))
-                .map(|e| e.title.clone());
+            let (vault_name, entry_title) = match redeemed.source {
+                SecretRefSource::Vault { vault_id, entry_id } => (
+                    state
+                        .workspace
+                        .registry
+                        .get(vault_id)
+                        .map(|r| r.name.clone()),
+                    state
+                        .workspace
+                        .owner_session(vault_id)
+                        .and_then(|s| s.entries.iter().find(|e| e.id == entry_id))
+                        .map(|e| e.title.clone()),
+                ),
+                SecretRefSource::Ephemeral { .. } => (
+                    Some("ephemeral".to_owned()),
+                    Some("Ephemeral secret".to_owned()),
+                ),
+            };
             let event_id = state.activity.begin(BeginActivity {
                 uid,
                 os_sid: os_sid.as_deref(),
@@ -1637,10 +1657,16 @@ impl ScopedBroker {
                 ..Default::default()
             })?;
             state.activity.authorize(event_id, "Paired consumer pipe")?;
-            let detail = format!(
-                "Redeemed single-use secretRef for paired consumer '{}' (pid={})",
-                redeemed.consumer_id, peer.pid
-            );
+            let detail = match redeemed.source {
+                SecretRefSource::Vault { .. } => format!(
+                    "Redeemed single-use secretRef for paired consumer '{}' (pid={})",
+                    redeemed.consumer_id, peer.pid
+                ),
+                SecretRefSource::Ephemeral { kind, .. } => format!(
+                    "Redeemed single-use ephemeral ({kind}) secretRef for paired consumer '{}' (pid={})",
+                    redeemed.consumer_id, peer.pid
+                ),
+            };
             state.activity.finish(
                 event_id,
                 FinishActivity {

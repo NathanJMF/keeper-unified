@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="color-scheme" content="dark light" />
+    <title>Keeper — Owner Console</title>
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%233f63d4'/%3E%3Cg fill='none' stroke='%23ffffff' stroke-width='2.3' stroke-linecap='round' stroke-linejoin='round' transform='translate(4,4)'%3E%3Ccircle cx='7.5' cy='15.5' r='4.5'/%3E%3Cpath d='m21 2-9.6 9.6'/%3E%3Cpath d='m15.5 7.5 3 3L22 7l-3-3'/%3E%3C/g%3E%3C/svg%3E"
+    />
+    <link rel="stylesheet" href="styles.css" />
+    <script src="app.js" defer></script>
+  </head>
+  <body>
+    <div class="keeper-shell">
+      <header class="keeper-header" role="banner">
+        <div class="keeper-header-group">
+          <div class="keeper-brand">
+            <span class="keeper-brand-mark" aria-hidden="true">
+              <svg
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2.1"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <circle cx="7.5" cy="15.5" r="4.5"></circle>
+                <path d="m21 2-9.6 9.6"></path>
+                <path d="m15.5 7.5 3 3L22 7l-3-3"></path>
+              </svg>
+            </span>
+            <span class="keeper-brand-title">Keeper</span>
+          </div>
+        </div>
+
+        <div class="keeper-header-group keeper-header-actions">
+          <button
+            id="status-pill"
+            type="button"
+            class="keeper-status-pill is-hidden"
+            aria-live="polite"
+            title="Live connection status"
+          >
+            <span class="keeper-status-dot" aria-hidden="true"></span>
+            <span id="status-pill-text">Connected</span>
+          </button>
+
+          <button
+            id="theme-toggle"
+            type="button"
+            class="keeper-btn keeper-btn-quiet keeper-icon-btn"
+            aria-label="Switch to light theme"
+            title="Switch to light theme"
+          >
+            <svg
+              id="theme-icon-sun"
+              class="keeper-theme-icon"
+              width="16"
+              height="16"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2v2"></path>
+              <path d="M12 20v2"></path>
+              <path d="m4.93 4.93 1.41 1.41"></path>
+              <path d="m17.66 17.66 1.41 1.41"></path>
+              <path d="M2 12h2"></path>
+              <path d="M20 12h2"></path>
+              <path d="m6.34 17.66-1.41 1.41"></path>
+              <path d="m19.07 4.93-1.41 1.41"></path>
+            </svg>
+            <svg
+              id="theme-icon-moon"
+              class="keeper-theme-icon is-hidden"
+              width="16"
+              height="16"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
+            </svg>
+          </button>
+
+          <button
+            id="sign-out-btn"
+            type="button"
+            class="keeper-btn keeper-btn-quiet is-hidden"
+          >
+            Sign out
+          </button>
+        </div>
+      </header>
+
+      <main class="keeper-main" id="main-content" role="main">
+        <div id="toast-bar" class="keeper-toast is-hidden" role="status" aria-live="polite">
+          <span id="toast-text"></span>
+        </div>
+
+        <!-- Loading View -->
+        <section id="view-loading" class="keeper-stage" aria-label="Connecting">
+          <div class="keeper-card keeper-card-compact keeper-center-card">
+            <div class="keeper-spinner" aria-hidden="true"></div>
+            <p class="keeper-muted-text">Connecting to Keeper…</p>
+          </div>
+        </section>
+
+        <!-- Sign-in View -->
+        <section id="view-signin" class="keeper-stage is-hidden" aria-labelledby="signin-heading">
+          <div class="keeper-card keeper-card-signin">
+            <div class="keeper-signin-header">
+              <div class="keeper-brand-mark keeper-brand-mark-lg" aria-hidden="true">
+                <svg
+                  width="22"
+                  height="22"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2.1"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <circle cx="7.5" cy="15.5" r="4.5"></circle>
+                  <path d="m21 2-9.6 9.6"></path>
+                  <path d="m15.5 7.5 3 3L22 7l-3-3"></path>
+                </svg>
+              </div>
+              <h1 id="signin-heading" class="keeper-card-title">Sign in to Keeper</h1>
+              <p class="keeper-card-subtitle">
+                Enter your owner token to approve credential and one-time code requests.
+              </p>
+            </div>
+
+            <form id="signin-form" class="keeper-form" novalidate autocomplete="off">
+              <div class="keeper-field">
+                <label class="keeper-label" for="owner-token-input">Owner token</label>
+                <div class="keeper-input-group">
+                  <input
+                    id="owner-token-input"
+                    name="token"
+                    type="password"
+                    class="keeper-input"
+                    placeholder="Paste owner token"
+                    autocomplete="current-password"
+                    spellcheck="false"
+                    autocapitalize="off"
+                    autocorrect="off"
+                    required
+                  />
+                  <button
+                    id="token-toggle-btn"
+                    type="button"
+                    class="keeper-btn keeper-input-action"
+                    aria-pressed="false"
+                    aria-label="Show owner token"
+                  >
+                    Show
+                  </button>
+                </div>
+              </div>
+
+              <div id="signin-error" class="keeper-inline-alert keeper-alert-error is-hidden" role="alert"></div>
+
+              <button id="signin-submit-btn" type="submit" class="keeper-btn keeper-btn-primary keeper-btn-block">
+                Sign in
+              </button>
+            </form>
+
+            <details id="cert-disclosure" class="keeper-disclosure is-hidden">
+              <summary class="keeper-disclosure-summary">Server verification</summary>
+              <div class="keeper-disclosure-body">
+                <p class="keeper-disclosure-note">
+                  Confirm this TLS certificate SHA-256 fingerprint matches your Keeper daemon.
+                </p>
+                <div id="cert-host-row" class="keeper-meta-row is-hidden">
+                  <span class="keeper-meta-key">Server</span>
+                  <span id="cert-host-label" class="keeper-meta-val"></span>
+                </div>
+                <div class="keeper-fingerprint-box">
+                  <code id="cert-fingerprint" class="keeper-mono keeper-fingerprint-text"></code>
+                  <button
+                    id="copy-cert-btn"
+                    type="button"
+                    class="keeper-btn keeper-btn-quiet keeper-btn-sm"
+                  >
+                    Copy
+                  </button>
+                </div>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <!-- Console View (Authenticated) -->
+        <section id="view-console" class="keeper-stage keeper-stage-console is-hidden" aria-label="Owner Console">
+          <div id="paused-banner" class="keeper-banner keeper-banner-warning is-hidden" role="status">
+            <div class="keeper-banner-icon" aria-hidden="true">
+              <svg
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <rect x="6" y="4" width="4" height="16" rx="1"></rect>
+                <rect x="14" y="4" width="4" height="16" rx="1"></rect>
+              </svg>
+            </div>
+            <div class="keeper-banner-copy">
+              <strong class="keeper-banner-title">Agent access is paused</strong>
+              <span class="keeper-banner-text">
+                Resume Keeper before saving credentials or sending one-time codes.
+              </span>
+            </div>
+          </div>
+
+          <div id="reconnect-banner" class="keeper-banner keeper-banner-neutral is-hidden" role="status">
+            <div class="keeper-banner-copy">
+              <strong class="keeper-banner-title">Reconnecting to Keeper</strong>
+              <span class="keeper-banner-text">
+                Live updates paused briefly. Retrying automatically.
+              </span>
+            </div>
+            <button id="reconnect-retry-btn" type="button" class="keeper-btn keeper-btn-sm">
+              Retry
+            </button>
+          </div>
+
+          <!-- Empty State -->
+          <div id="console-empty" class="keeper-card keeper-card-compact keeper-center-card">
+            <div class="keeper-empty-emblem" aria-hidden="true">
+              <svg
+                width="24"
+                height="24"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+                <polyline points="9 12 11.2 14.2 15.5 9.8"></polyline>
+              </svg>
+            </div>
+            <h1 class="keeper-card-title">All clear</h1>
+            <p class="keeper-card-subtitle">
+              Waiting for credential or one-time code requests.
+            </p>
+          </div>
+
+          <!-- Active Prompt Container (rendered via safe DOM nodes in app.js) -->
+          <div id="prompt-mount" class="keeper-prompt-mount is-hidden"></div>
+        </section>
+      </main>
+    </div>
+  </body>
+</html>

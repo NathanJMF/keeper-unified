@@ -1,9 +1,10 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
-import { workspaceApi } from "./api/bridge";
-import { AccessView } from "./components/AccessView";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { isTauriRuntime, workspaceApi } from "./api/bridge";
+import { AccessView, NextApprovalCard } from "./components/AccessView";
 import { ActivityView } from "./components/ActivityView";
 import {
   ChevronDownIcon,
+  ChevronLeftIcon,
   ChevronRightIcon,
   ClockIcon,
   CloseIcon,
@@ -16,6 +17,7 @@ import {
   UnlockIcon,
   VaultIcon,
 } from "./components/Icons";
+import { OwnerPromptModal } from "./components/OwnerPromptModal";
 import { ReviewModal } from "./components/ReviewModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { VaultsView } from "./components/VaultsView";
@@ -29,11 +31,14 @@ import type {
   GrantStatus,
   GroupNode,
   NextPendingApprovalDto,
+  OwnerPromptsListDto,
+  OwnerPromptsSnapshotDto,
   PairedConsumer,
   PendingReviewItem,
   ReviewDecisionInput,
   SavedRuleDto,
   SettingsUpdateDto,
+  SubmitOwnerPromptPayload,
   VaultSummary,
 } from "./types";
 
@@ -49,12 +54,32 @@ function findGroup(groups: GroupNode[], groupId: string | null): GroupNode | nul
   return null;
 }
 
-export const App: React.FC = () => {
-  const isStandaloneReview =
-    typeof window !== "undefined" &&
-    new URLSearchParams(window.location.search).get("mode") === "review";
+function collectGroupIds(nodes: GroupNode[], target: Set<string>): void {
+  for (const node of nodes) {
+    target.add(node.id);
+    if (node.children.length > 0) {
+      collectGroupIds(node.children, target);
+    }
+  }
+}
 
-  const [theme, setTheme] = useState<"dark" | "light">("dark");
+export const App: React.FC = () => {
+  const mode =
+    typeof window !== "undefined"
+      ? new URLSearchParams(window.location.search).get("mode")
+      : null;
+  const isStandaloneReview = mode === "review";
+  const isStandaloneOwnerPrompt = mode === "owner-prompt";
+
+  const [theme, setTheme] = useState<"dark" | "light">(() => {
+    if (typeof window !== "undefined") {
+      const param = new URLSearchParams(window.location.search).get("theme");
+      if (param === "light" || param === "dark") {
+        return param;
+      }
+    }
+    return "dark";
+  });
   const [activeTab, setActiveTab] = useState<ActiveTab>("browse");
   const [status, setStatus] = useState<AgentStatusDto | null>(null);
   const [vaults, setVaults] = useState<VaultSummary[]>([]);
@@ -72,6 +97,9 @@ export const App: React.FC = () => {
   const [activityFilter, setActivityFilter] = useState<ActivityFilter>({});
   const [pendingReviews, setPendingReviews] = useState<PendingReviewItem[]>([]);
   const [nextPendingApprovals, setNextPendingApprovals] = useState<NextPendingApprovalDto[]>([]);
+  const [ownerPromptSnapshot, setOwnerPromptSnapshot] = useState<OwnerPromptsSnapshotDto | null>(null);
+  const [ownerPromptOpen, setOwnerPromptOpen] = useState(false);
+  const [selectedStandaloneJitId, setSelectedStandaloneJitId] = useState<string | null>(null);
   const [savedRules, setSavedRules] = useState<SavedRuleDto[]>([]);
   const [consumers, setConsumers] = useState<PairedConsumer[]>([]);
   const [securityAlerts, setSecurityAlerts] = useState<ActivityRow[]>([]);
@@ -93,9 +121,19 @@ export const App: React.FC = () => {
 
   const entrySearchRef = useRef<HTMLInputElement>(null);
   const selectedVaultIdRef = useRef<string | null>(null);
+  const prevVaultLockedRef = useRef<Record<string, boolean>>({});
+  const seenOwnerPromptIdsRef = useRef<Set<string>>(new Set());
   const refreshInFlightRef = useRef<Promise<void> | null>(null);
   const refreshQueuedRef = useRef(false);
   const addVaultSessionRef = useRef(0);
+  const hadStandalonePendingRef = useRef(false);
+  const standaloneEpochRef = useRef(0);
+  const standaloneOwnerPromptsRef = useRef<OwnerPromptsListDto>({
+    prompts: [],
+    vaults: [],
+    paused: false,
+  });
+  const standaloneNextApprovalsRef = useRef<NextPendingApprovalDto[]>([]);
 
   useEffect(() => {
     selectedVaultIdRef.current = selectedVaultId;
@@ -121,6 +159,7 @@ export const App: React.FC = () => {
             nextVaults,
             nextPending,
             nextJitApprovals,
+            nextOwnerPrompts,
             nextRules,
             nextConsumers,
             nextAlerts,
@@ -130,6 +169,13 @@ export const App: React.FC = () => {
             workspaceApi.listVaults(),
             workspaceApi.listPendingReviews(),
             workspaceApi.listPendingNextApprovals(),
+            workspaceApi.listPendingOwnerPrompts().catch(
+              (): OwnerPromptsSnapshotDto => ({
+                prompts: [],
+                vaults: [],
+                paused: false,
+              }),
+            ),
             workspaceApi.listSavedRules(),
             workspaceApi.listConsumers().catch((err) => {
               const msg = err instanceof Error ? err.message : String(err);
@@ -148,16 +194,93 @@ export const App: React.FC = () => {
             }),
           );
 
+          const prevLocked = prevVaultLockedRef.current;
+          const unlockedVaultIds = new Set<string>();
+          const validUnlockedGroupIds = new Set<string>();
+          const vaultsToExpand: string[] = [];
+          const wrapperGroupsToExpand: string[] = [];
+
+          for (const v of nextVaults) {
+            if (!v.locked) {
+              unlockedVaultIds.add(v.id);
+              const groups = groupMap[v.id] ?? [];
+              collectGroupIds(groups, validUnlockedGroupIds);
+              if (prevLocked[v.id] !== false && groups.length > 0) {
+                vaultsToExpand.push(v.id);
+                if (
+                  groups.length === 1 &&
+                  groups[0].children.length > 0 &&
+                  groups[0].entry_count === 0 &&
+                  (groups[0].name.toLowerCase() === "root" ||
+                    groups[0].name.toLowerCase() === v.name.toLowerCase())
+                ) {
+                  wrapperGroupsToExpand.push(groups[0].id);
+                }
+              }
+            }
+          }
+
+          const nextLockedState: Record<string, boolean> = {};
+          for (const v of nextVaults) {
+            nextLockedState[v.id] = v.locked;
+          }
+          prevVaultLockedRef.current = nextLockedState;
+
+          setExpandedSidebarVaults((prev) => {
+            const next = new Set<string>();
+            for (const id of prev) {
+              if (unlockedVaultIds.has(id)) {
+                next.add(id);
+              }
+            }
+            for (const id of vaultsToExpand) {
+              next.add(id);
+            }
+            return next;
+          });
+
+          setExpandedSidebarGroups((prev) => {
+            const next = new Set<string>();
+            for (const id of prev) {
+              if (validUnlockedGroupIds.has(id)) {
+                next.add(id);
+              }
+            }
+            for (const id of wrapperGroupsToExpand) {
+              next.add(id);
+            }
+            return next;
+          });
+
           const currVaultId = selectedVaultIdRef.current;
           const resolvedVaultId =
             currVaultId && nextVaults.some((v) => v.id === currVaultId)
               ? currVaultId
               : (nextVaults.find((v) => !v.locked) ?? nextVaults[0] ?? null)?.id ?? null;
 
+          const hasNewOwnerPrompt = nextOwnerPrompts.prompts.some(
+            (p) => !seenOwnerPromptIdsRef.current.has(p.id),
+          );
+          seenOwnerPromptIdsRef.current = new Set(
+            nextOwnerPrompts.prompts.map((p) => p.id),
+          );
+
+          const hasDemoPromptParam =
+            typeof window !== "undefined" &&
+            Boolean(new URLSearchParams(window.location.search).get("demoPrompt"));
+          const shouldAutoOpenOwnerPrompt =
+            !isTauriRuntime() && (nextSettings.request_popups || hasDemoPromptParam);
+
           setStatus(nextStatus);
           setVaults(nextVaults);
           setPendingReviews(nextPending);
           setNextPendingApprovals(nextJitApprovals);
+          setOwnerPromptSnapshot(nextOwnerPrompts);
+          if (nextOwnerPrompts.prompts.length === 0) {
+            setOwnerPromptOpen(false);
+          } else if (hasNewOwnerPrompt && shouldAutoOpenOwnerPrompt) {
+            setOwnerPromptOpen(true);
+          }
           setSavedRules(nextRules);
           setConsumers(nextStatus.desktop_locked ? [] : nextConsumers);
           setSecurityAlerts(nextAlerts);
@@ -181,9 +304,147 @@ export const App: React.FC = () => {
     await run;
   }, []);
 
+  const applyStandaloneOwnerPromptState = useCallback(
+    (nextPrompts: OwnerPromptsListDto, nextApprovals: NextPendingApprovalDto[]) => {
+      standaloneOwnerPromptsRef.current = nextPrompts;
+      standaloneNextApprovalsRef.current = nextApprovals;
+      setOwnerPromptSnapshot(nextPrompts);
+      setNextPendingApprovals(nextApprovals);
+
+      const hasPending = nextPrompts.prompts.length > 0 || nextApprovals.length > 0;
+      if (hasPending) {
+        hadStandalonePendingRef.current = true;
+      } else if (hadStandalonePendingRef.current) {
+        hadStandalonePendingRef.current = false;
+        void workspaceApi.closeOwnerPromptWindow();
+      }
+    },
+    [],
+  );
+
+  const refreshStandaloneOwnerPrompt = useCallback(async () => {
+    const epoch = ++standaloneEpochRef.current;
+    const [nextOwnerPrompts, nextJitApprovals] = await Promise.all([
+      workspaceApi.listPendingOwnerPrompts().catch(
+        (): OwnerPromptsListDto => ({
+          prompts: [],
+          vaults: [],
+          paused: false,
+        }),
+      ),
+      workspaceApi.listPendingNextApprovals().catch((): NextPendingApprovalDto[] => []),
+    ]);
+    if (standaloneEpochRef.current !== epoch) {
+      return;
+    }
+    applyStandaloneOwnerPromptState(nextOwnerPrompts, nextJitApprovals);
+  }, [applyStandaloneOwnerPromptState]);
+
+  const dismissStandaloneOwnerPrompt = useCallback(async () => {
+    hadStandalonePendingRef.current = false;
+    await workspaceApi.closeOwnerPromptWindow();
+  }, []);
+
+  const activeStandaloneJitIndex = useMemo(() => {
+    if (nextPendingApprovals.length === 0) return -1;
+    const idx = selectedStandaloneJitId
+      ? nextPendingApprovals.findIndex((a) => a.request_id === selectedStandaloneJitId)
+      : -1;
+    return idx >= 0 ? idx : 0;
+  }, [nextPendingApprovals, selectedStandaloneJitId]);
+
   useEffect(() => {
+    if (isStandaloneOwnerPrompt) return;
     void refreshAll();
-  }, [refreshAll]);
+  }, [isStandaloneOwnerPrompt, refreshAll]);
+
+  useEffect(() => {
+    if (!isStandaloneOwnerPrompt) return;
+    void refreshStandaloneOwnerPrompt();
+    let cancelled = false;
+    let unlistenOwnerLoad: (() => void) | undefined;
+    let unlistenNextLoad: (() => void) | undefined;
+    let unlistenRefresh: (() => void) | undefined;
+    let unlistenStatus: (() => void) | undefined;
+
+    void workspaceApi
+      .listenEvent<OwnerPromptsListDto>("owner-prompt:load", (snapshot) => {
+        standaloneEpochRef.current += 1;
+        applyStandaloneOwnerPromptState(snapshot, standaloneNextApprovalsRef.current);
+      })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlistenOwnerLoad = fn;
+      });
+
+    void workspaceApi
+      .listenEvent<NextPendingApprovalDto[]>("next-approval:load", (approvals) => {
+        standaloneEpochRef.current += 1;
+        applyStandaloneOwnerPromptState(
+          standaloneOwnerPromptsRef.current,
+          Array.isArray(approvals) ? approvals : [],
+        );
+      })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlistenNextLoad = fn;
+      });
+
+    void workspaceApi
+      .listenEvent<unknown>("workspace:refresh", () => {
+        void refreshStandaloneOwnerPrompt();
+      })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlistenRefresh = fn;
+      });
+
+    void workspaceApi
+      .listenEvent<AgentStatusDto>("workspace:status", (nextStatus) => {
+        setStatus(nextStatus);
+        const current = standaloneOwnerPromptsRef.current;
+        if (current.paused !== nextStatus.agent_paused) {
+          const updated: OwnerPromptsListDto = {
+            ...current,
+            paused: nextStatus.agent_paused,
+          };
+          standaloneOwnerPromptsRef.current = updated;
+          setOwnerPromptSnapshot(updated);
+        }
+      })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlistenStatus = fn;
+      });
+
+    return () => {
+      cancelled = true;
+      unlistenOwnerLoad?.();
+      unlistenNextLoad?.();
+      unlistenRefresh?.();
+      unlistenStatus?.();
+    };
+  }, [isStandaloneOwnerPrompt, applyStandaloneOwnerPromptState, refreshStandaloneOwnerPrompt]);
+
+  useEffect(() => {
+    if (!isStandaloneOwnerPrompt) return;
+    if ((ownerPromptSnapshot?.prompts.length ?? 0) > 0 || nextPendingApprovals.length === 0) {
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        void dismissStandaloneOwnerPrompt();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    isStandaloneOwnerPrompt,
+    ownerPromptSnapshot,
+    nextPendingApprovals.length,
+    dismissStandaloneOwnerPrompt,
+  ]);
 
   useEffect(() => {
     if (!isStandaloneReview) return;
@@ -205,10 +466,11 @@ export const App: React.FC = () => {
   }, [isStandaloneReview]);
 
   useEffect(() => {
-    if (isStandaloneReview) return;
+    if (isStandaloneReview || isStandaloneOwnerPrompt) return;
     let cancelled = false;
     let unlistenStatus: (() => void) | undefined;
     let unlistenRefresh: (() => void) | undefined;
+    let unlistenOwnerPrompt: (() => void) | undefined;
     void workspaceApi.listenEvent<AgentStatusDto>("workspace:status", (nextStatus) => {
       setStatus(nextStatus);
     }).then((fn) => {
@@ -221,14 +483,23 @@ export const App: React.FC = () => {
       if (cancelled) fn();
       else unlistenRefresh = fn;
     });
+    void workspaceApi.listenEvent<unknown>("owner-prompt:open", () => {
+      setOwnerPromptOpen(true);
+      void refreshAll();
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlistenOwnerPrompt = fn;
+    });
     return () => {
       cancelled = true;
       unlistenStatus?.();
       unlistenRefresh?.();
+      unlistenOwnerPrompt?.();
     };
-  }, [isStandaloneReview, refreshAll]);
+  }, [isStandaloneReview, isStandaloneOwnerPrompt, refreshAll]);
 
   useEffect(() => {
+    if (isStandaloneReview || isStandaloneOwnerPrompt) return;
     if (!selectedVaultId) {
       setEntries([]);
       return;
@@ -242,9 +513,10 @@ export const App: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [selectedVaultId, selectedGroupId, entrySearch, vaults, refreshSeq]);
+  }, [isStandaloneReview, isStandaloneOwnerPrompt, selectedVaultId, selectedGroupId, entrySearch, vaults, refreshSeq]);
 
   useEffect(() => {
+    if (isStandaloneReview || isStandaloneOwnerPrompt) return;
     let cancelled = false;
     void workspaceApi.listGrants(grantSearch).then((rows) => {
       if (!cancelled) setGrants(rows);
@@ -252,9 +524,10 @@ export const App: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [grantSearch, pendingReviews, status, refreshSeq]);
+  }, [isStandaloneReview, isStandaloneOwnerPrompt, grantSearch, pendingReviews, status, refreshSeq]);
 
   useEffect(() => {
+    if (isStandaloneReview || isStandaloneOwnerPrompt) return;
     let cancelled = false;
     void workspaceApi.listActivity(activityFilter).then((rows) => {
       if (!cancelled) setActivity(rows);
@@ -262,9 +535,10 @@ export const App: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [activityFilter, pendingReviews, status, refreshSeq]);
+  }, [isStandaloneReview, isStandaloneOwnerPrompt, activityFilter, pendingReviews, status, refreshSeq]);
 
   useEffect(() => {
+    if (isStandaloneReview || isStandaloneOwnerPrompt) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f" && activeTab === "browse") {
         e.preventDefault();
@@ -273,7 +547,7 @@ export const App: React.FC = () => {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activeTab]);
+  }, [isStandaloneReview, isStandaloneOwnerPrompt, activeTab]);
 
   const handleUnlockVaultByNameOrId = useCallback(
     async (vaultNameOrId: string, password?: string | null, reviewRequestId?: string) => {
@@ -299,6 +573,133 @@ export const App: React.FC = () => {
       ? workspaceApi.pickFile("Select Allowed Consumer Executable", "Executables (*.exe)", "*.exe")
       : workspaceApi.pickFile("Select Allowed Consumer Executable", "All Files (*)", "*");
   }, []);
+
+  const demoPromptParam =
+    !isTauriRuntime() && typeof window !== "undefined"
+      ? new URLSearchParams(window.location.search).get("demoPrompt")
+      : null;
+  const demoInitialError =
+    demoPromptParam === "validation"
+      ? "Enter a value for Username before saving."
+      : demoPromptParam === "conflict"
+        ? "This request was already handled on another device."
+        : null;
+  const demoInitialInvalidField =
+    demoPromptParam === "validation" ? "username" : null;
+
+  if (isStandaloneOwnerPrompt) {
+    if (ownerPromptSnapshot && ownerPromptSnapshot.prompts.length > 0) {
+      return (
+        <OwnerPromptModal
+          standalone
+          prompts={ownerPromptSnapshot.prompts}
+          vaults={ownerPromptSnapshot.vaults}
+          paused={ownerPromptSnapshot.paused || Boolean(status?.agent_paused)}
+          initialError={demoInitialError}
+          initialInvalidField={demoInitialInvalidField}
+          onSubmit={async (promptId: string, payload: SubmitOwnerPromptPayload) => {
+            await workspaceApi.submitOwnerPrompt(promptId, payload);
+            await refreshStandaloneOwnerPrompt();
+          }}
+          onDeny={async (promptId: string, reason: string) => {
+            await workspaceApi.denyOwnerPrompt(promptId, reason);
+            await refreshStandaloneOwnerPrompt();
+          }}
+          onDismiss={() => {
+            void dismissStandaloneOwnerPrompt();
+          }}
+          onGeneratePassword={() => workspaceApi.generateOwnerPassword()}
+        />
+      );
+    }
+
+    if (activeStandaloneJitIndex >= 0) {
+      const activeApproval = nextPendingApprovals[activeStandaloneJitIndex];
+      return (
+        <div
+          className="keeper-modal keeper-owner-modal keeper-owner-modal-standalone"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Agent Approval Request"
+        >
+          <div className="keeper-modal-header">
+            <div className="keeper-owner-header-left">
+              <div className="keeper-section-icon keeper-owner-icon">
+                <ShieldIcon size={17} />
+              </div>
+              <strong className="keeper-owner-heading">Agent Approval Request</strong>
+            </div>
+
+            <div className="keeper-owner-header-right">
+              {nextPendingApprovals.length > 1 && (
+                <div className="keeper-owner-pager" aria-label="Pending approvals">
+                  <button
+                    type="button"
+                    className="keeper-owner-pager-btn"
+                    aria-label="Previous approval"
+                    onClick={() => {
+                      const prevIdx =
+                        (activeStandaloneJitIndex - 1 + nextPendingApprovals.length) %
+                        nextPendingApprovals.length;
+                      setSelectedStandaloneJitId(nextPendingApprovals[prevIdx].request_id);
+                    }}
+                  >
+                    <ChevronLeftIcon size={13} />
+                  </button>
+                  <span className="keeper-owner-pager-count">
+                    {activeStandaloneJitIndex + 1} of {nextPendingApprovals.length}
+                  </span>
+                  <button
+                    type="button"
+                    className="keeper-owner-pager-btn"
+                    aria-label="Next approval"
+                    onClick={() => {
+                      const nextIdx =
+                        (activeStandaloneJitIndex + 1) % nextPendingApprovals.length;
+                      setSelectedStandaloneJitId(nextPendingApprovals[nextIdx].request_id);
+                    }}
+                  >
+                    <ChevronRightIcon size={13} />
+                  </button>
+                </div>
+              )}
+              <button
+                type="button"
+                className="keeper-btn keeper-btn-quiet keeper-owner-close-btn"
+                aria-label="Close approval popup"
+                onClick={() => void dismissStandaloneOwnerPrompt()}
+              >
+                <CloseIcon size={15} />
+              </button>
+            </div>
+          </div>
+
+          <div className="keeper-modal-body keeper-owner-body">
+            <NextApprovalCard
+              key={activeApproval.request_id}
+              card={activeApproval}
+              autoFocusDeny
+              onDecide={async (input) => {
+                await workspaceApi.decideNextApproval(input);
+                await refreshStandaloneOwnerPrompt();
+              }}
+            />
+          </div>
+        </div>
+      );
+    }
+
+    return (
+      <div className="keeper-shell keeper-standalone-empty">
+        <div className="keeper-standalone-empty-card">
+          <div className="keeper-section-icon keeper-owner-icon">
+            <KeyMarkIcon size={17} />
+          </div>
+          <span className="keeper-muted">Waiting for owner prompt…</span>
+        </div>
+      </div>
+    );
+  }
 
   if (isStandaloneReview) {
     const reviewItem = activeReview ?? pendingReviews[0] ?? null;
@@ -654,6 +1055,24 @@ export const App: React.FC = () => {
                 onClick={() => setBannerMsg(null)}
               >
                 Dismiss
+              </button>
+            </div>
+          )}
+
+          {!ownerPromptOpen && !activeReview && (ownerPromptSnapshot?.prompts.length ?? 0) > 0 && (
+            <div className="keeper-notice" role="status">
+              <span>
+                {ownerPromptSnapshot!.prompts.length === 1
+                  ? `Pending owner request: ${ownerPromptSnapshot!.prompts[0].title}`
+                  : `${ownerPromptSnapshot!.prompts.length} pending owner requests awaiting input`}
+              </span>
+              <button
+                type="button"
+                className="keeper-btn keeper-btn-primary"
+                style={{ minHeight: 24, padding: "3px 10px" }}
+                onClick={() => setOwnerPromptOpen(true)}
+              >
+                Open Request
               </button>
             </div>
           )}
@@ -1144,6 +1563,45 @@ export const App: React.FC = () => {
           onSubmitDecision={handleReviewDecision}
         />
       )}
+
+      {ownerPromptOpen &&
+        !activeReview &&
+        ownerPromptSnapshot &&
+        ownerPromptSnapshot.prompts.length > 0 && (
+          <OwnerPromptModal
+            prompts={ownerPromptSnapshot.prompts}
+            vaults={
+              ownerPromptSnapshot.vaults.length > 0
+                ? ownerPromptSnapshot.vaults
+                : vaults.map((v) => ({ id: v.id, name: v.name, locked: v.locked }))
+            }
+            paused={ownerPromptSnapshot.paused || paused}
+            initialError={demoInitialError}
+            initialInvalidField={demoInitialInvalidField}
+            onSubmit={async (promptId: string, payload: SubmitOwnerPromptPayload) => {
+              await workspaceApi.submitOwnerPrompt(promptId, payload);
+              setBannerMsg(
+                "vault_id" in payload
+                  ? "Account saved securely to Keeper."
+                  : "One-time secret sent for single-use.",
+              );
+              await refreshAll();
+            }}
+            onDeny={async (promptId: string, reason: string) => {
+              await workspaceApi.denyOwnerPrompt(promptId, reason);
+              setBannerMsg("Request declined.");
+              await refreshAll();
+            }}
+            onDismiss={() => setOwnerPromptOpen(false)}
+            onGeneratePassword={() => workspaceApi.generateOwnerPassword()}
+            onUnlockVault={(vaultId: string) => {
+              setSelectedVaultId(vaultId);
+              setSelectedGroupId(null);
+              setActiveTab("browse");
+              setOwnerPromptOpen(false);
+            }}
+          />
+        )}
     </div>
   );
 };

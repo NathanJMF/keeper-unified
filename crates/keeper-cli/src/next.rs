@@ -6,15 +6,22 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use keeper_core::protocol::{encode_ndjson_frame, CLIENT_TIMEOUT, PROTOCOL_VERSION};
-use keeper_core::uri::SecretUri;
+use keeper_core::uri::{
+    validate_credential_field_name, validate_group_path, validate_prompt_origin, SecretUri,
+    Tier1SecretUri, KP_EPH_URI_SCHEME,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use crate::cli::CliRuntimeConfig;
 use crate::transport::{send_broker_request, CliError, CliTransport};
+
+/// Client RPC timeout for interactive owner prompts (`request-credential` & `prompt-ephemeral`):
+/// max broker wait (`300s`) + `30s` headroom.
+pub const OWNER_PROMPT_CLIENT_TIMEOUT_SECS: u64 = 330;
 
 /// `search [query]` — zero-approval catalog search returning `kp://` and `kp://id/...` URIs.
 #[derive(Debug, Clone, Args)]
@@ -32,8 +39,8 @@ pub struct SearchArgs {
 /// `proxy-run --secret VAR=kp://... [--origin ...] -- <cmd...>` — Tier 1 placeholder MITM proxy.
 #[derive(Debug, Clone, Args)]
 pub struct ProxyRunArgs {
-    /// Secret mapping `VAR=kp://...` (repeatable). Real secret NEVER enters the child process.
-    #[arg(long = "secret", value_name = "VAR=kp://...", required = true)]
+    /// Secret mapping `VAR=kp://...` or `VAR=kp-eph://<uuid>` (repeatable). Real secret NEVER enters the child process.
+    #[arg(long = "secret", value_name = "VAR=URI", required = true)]
     pub secrets: Vec<String>,
     /// Approved target origin (`https://host[:port]` or localhost `http://...`, repeatable).
     #[arg(long = "origin", value_name = "ORIGIN")]
@@ -68,7 +75,7 @@ pub struct HttpArgs {
     pub method: String,
     /// Target URL (`https://...` or explicitly approved localhost `http://...`).
     pub url: String,
-    /// Canonical `kp://` or `kp://id/...` secret URI.
+    /// Canonical `kp://`, `kp://id/...`, or single-use `kp-eph://<uuid>` secret URI.
     #[arg(long, required = true)]
     pub uri: String,
     /// Authentication mode (`bearer`, `basic`, `template`, `none`).
@@ -120,10 +127,10 @@ pub enum RefCommand {
     Mint(RefMintArgs),
 }
 
-/// `ref mint kp://... --consumer <id> --origin <origin> [--ttl 300]` arguments.
+/// `ref mint <kp://...|kp-eph://...> --consumer <id> --origin <origin> [--field password|totp] [--ttl 300]` arguments.
 #[derive(Debug, Clone, Args)]
 pub struct RefMintArgs {
-    /// Canonical `kp://` or `kp://id/...` secret URI.
+    /// Canonical `kp://`, `kp://id/...`, or single-use `kp-eph://<uuid>` secret URI.
     pub uri: String,
     /// Target out-of-band consumer identifier.
     #[arg(long, required = true)]
@@ -131,6 +138,9 @@ pub struct RefMintArgs {
     /// Approved target origin bound to this `secretRef`.
     #[arg(long, required = true)]
     pub origin: String,
+    /// Optional field label (`password` or `totp`) for `kp-eph://` redemption.
+    #[arg(long)]
+    pub field: Option<String>,
     /// TTL in seconds (default 300, max 600).
     #[arg(long, default_value_t = 300)]
     pub ttl: i64,
@@ -140,6 +150,90 @@ pub struct RefMintArgs {
     /// Optional bounded JIT wait timeout in seconds (default 45).
     #[arg(long = "wait-timeout")]
     pub wait_timeout: Option<i64>,
+    /// Emit compact JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `request-credential` — ask the owner to save a new permanent account credential to `.kdbx`.
+#[derive(Debug, Clone, Args)]
+pub struct RequestCredentialArgs {
+    /// Short human-readable title for the new KeePass entry.
+    #[arg(long, required = true)]
+    pub title: String,
+    /// Clear explanation shown to the owner describing why this credential is needed.
+    #[arg(long, required = true)]
+    pub reason: String,
+    /// Target KeePass folder path separated by `/` (1..=8 segments, e.g. `Business/Hosting`).
+    #[arg(long = "group-path", required = true)]
+    pub group_path: String,
+    /// Optional login or API URL (at least one of `--url` or `--origin` is required).
+    #[arg(long)]
+    pub url: Option<String>,
+    /// Approved target origin saved to `keeper.origins` (repeatable; at least one of `--url` or `--origin` is required).
+    #[arg(long = "origin", value_name = "ORIGIN")]
+    pub origins: Vec<String>,
+    /// Field to collect from the owner (repeatable; e.g. `username`, `password`, `token`, `totp`, `url`, `notes`, or custom lowercase key).
+    #[arg(long = "field", value_name = "FIELD", required = true)]
+    pub fields: Vec<String>,
+    /// Optional target vault UUID or display name.
+    #[arg(long)]
+    pub vault: Option<String>,
+    /// Optional bounded wait timeout in seconds (default 180, max 300; pass 0 for non-blocking).
+    #[arg(long = "wait-timeout", value_name = "SEC")]
+    pub wait_timeout: Option<i64>,
+    /// Optional pending owner prompt request UUID for caller-bound idempotent re-attach.
+    #[arg(long = "request-id", value_name = "UUID")]
+    pub request_id: Option<String>,
+    /// Emit compact JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Ephemeral one-time secret kind accepted by `prompt-ephemeral --kind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "lowercase")]
+pub enum EphemeralKindArg {
+    Otp,
+    Password,
+    Token,
+}
+
+impl EphemeralKindArg {
+    /// Wire kind string sent to `next_prompt_ephemeral_secret`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Otp => "otp",
+            Self::Password => "password",
+            Self::Token => "token",
+        }
+    }
+}
+
+/// `prompt-ephemeral` — ask the owner for a RAM-only single-use `kp-eph://<uuid>` secret.
+#[derive(Debug, Clone, Args)]
+pub struct PromptEphemeralArgs {
+    /// Short human-readable prompt title shown to the owner.
+    #[arg(long, required = true)]
+    pub title: String,
+    /// Clear explanation shown to the owner describing why this one-time secret is needed.
+    #[arg(long, required = true)]
+    pub reason: String,
+    /// Type of one-time secret requested (`otp`, `password`, or `token`).
+    #[arg(long, value_enum, required = true)]
+    pub kind: EphemeralKindArg,
+    /// Approved target origin pinning where `kp-eph://` may be consumed (repeatable).
+    #[arg(long = "origin", value_name = "ORIGIN", required = true)]
+    pub origins: Vec<String>,
+    /// Optional out-of-band consumer ID (for example `fish`) pinning `ref mint` redemption.
+    #[arg(long = "consumer", value_name = "CONSUMER")]
+    pub consumer: Option<String>,
+    /// Optional bounded wait timeout in seconds (default 180, max 300; pass 0 for non-blocking).
+    #[arg(long = "wait-timeout", value_name = "SEC")]
+    pub wait_timeout: Option<i64>,
+    /// Optional pending owner prompt request UUID for caller-bound idempotent re-attach.
+    #[arg(long = "request-id", value_name = "UUID")]
+    pub request_id: Option<String>,
     /// Emit compact JSON output.
     #[arg(long)]
     pub json: bool,
@@ -264,15 +358,7 @@ pub struct DoctorReport {
     pub mcp_configs: BTreeMap<String, Value>,
 }
 
-/// Parses `VAR=kp://...` pairs for `--secret`, `--env`, and `--file`.
-pub fn parse_var_uri_pair(raw: &str, flag: &str) -> Result<(String, String), CliError> {
-    let Some((var_raw, uri_raw)) = raw.split_once('=') else {
-        return Err(CliError::Usage(format!(
-            "Invalid {flag} argument '{raw}': expected VAR=kp://..."
-        )));
-    };
-    let var = var_raw.trim();
-    let uri = uri_raw.trim();
+fn validate_cli_env_var(var: &str, flag: &str) -> Result<(), CliError> {
     if var.is_empty()
         || var.len() > 64
         || !(var.as_bytes()[0].is_ascii_alphabetic() || var.as_bytes()[0] == b'_')
@@ -282,8 +368,44 @@ pub fn parse_var_uri_pair(raw: &str, flag: &str) -> Result<(String, String), Cli
             "Invalid environment variable name '{var}' in {flag}."
         )));
     }
+    Ok(())
+}
+
+/// Parses `VAR=kp://...` pairs for Tier 2 `--env`, `--env-file`, and `--file` (strictly rejecting `kp-eph://`).
+pub fn parse_var_uri_pair(raw: &str, flag: &str) -> Result<(String, String), CliError> {
+    let Some((var_raw, uri_raw)) = raw.split_once('=') else {
+        return Err(CliError::Usage(format!(
+            "Invalid {flag} argument '{raw}': expected VAR=kp://..."
+        )));
+    };
+    let var = var_raw.trim();
+    let uri = uri_raw.trim();
+    validate_cli_env_var(var, flag)?;
+    if uri.to_ascii_lowercase().starts_with(KP_EPH_URI_SCHEME) {
+        return Err(CliError::Usage(format!(
+            "Ephemeral secrets (kp-eph://) are strictly prohibited in Tier 2 run_command (in {flag})."
+        )));
+    }
     SecretUri::parse(uri)
         .map_err(|e| CliError::Usage(format!("Invalid kp:// URI in {flag} '{raw}': {e}")))?;
+    Ok((var.to_owned(), uri.to_owned()))
+}
+
+/// Parses `VAR=kp://...` or `VAR=kp-eph://<uuid>` pairs for Tier 1 `proxy-run --secret`.
+pub fn parse_tier1_var_uri_pair(raw: &str, flag: &str) -> Result<(String, String), CliError> {
+    let Some((var_raw, uri_raw)) = raw.split_once('=') else {
+        return Err(CliError::Usage(format!(
+            "Invalid {flag} argument '{raw}': expected VAR=kp://... or VAR=kp-eph://<uuid>"
+        )));
+    };
+    let var = var_raw.trim();
+    let uri = uri_raw.trim();
+    validate_cli_env_var(var, flag)?;
+    Tier1SecretUri::parse(uri).map_err(|e| {
+        CliError::Usage(format!(
+            "Invalid kp:// or kp-eph:// URI in {flag} '{raw}': {e}"
+        ))
+    })?;
     Ok((var.to_owned(), uri.to_owned()))
 }
 
@@ -476,7 +598,7 @@ pub async fn run_proxy_run(
     }
     let mut secrets_json = Vec::with_capacity(args.secrets.len());
     for raw in &args.secrets {
-        match parse_var_uri_pair(raw, "--secret") {
+        match parse_tier1_var_uri_pair(raw, "--secret") {
             Ok((var, uri)) => secrets_json.push(json!({"env_var": var, "uri": uri})),
             Err(err) => {
                 let _ = writeln!(stderr, "Keeper: {err}");
@@ -613,6 +735,13 @@ pub async fn run_next_command(
     }
 
     if let Some(ref u) = stdin_uri {
+        if u.trim().to_ascii_lowercase().starts_with(KP_EPH_URI_SCHEME) {
+            let _ = writeln!(
+                stderr,
+                "Keeper: Ephemeral secrets (kp-eph://) are strictly prohibited in Tier 2 run_command (in --stdin)."
+            );
+            return 2;
+        }
         if let Err(e) = SecretUri::parse(u) {
             let _ = writeln!(stderr, "Keeper: invalid --stdin kp:// URI '{u}': {e}");
             return 2;
@@ -671,7 +800,7 @@ pub async fn run_next_command(
     .await
 }
 
-/// Executes `http <METHOD> <URL> --uri kp://...`.
+/// Executes `http <METHOD> <URL> --uri <kp://...|kp-eph://...>`.
 pub async fn run_http(
     args: HttpArgs,
     config: &CliRuntimeConfig,
@@ -679,7 +808,7 @@ pub async fn run_http(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
-    if let Err(e) = SecretUri::parse(&args.uri) {
+    if let Err(e) = Tier1SecretUri::parse(&args.uri) {
         let _ = writeln!(stderr, "Keeper: invalid --uri '{}': {e}", args.uri);
         return 2;
     }
@@ -803,7 +932,7 @@ pub async fn run_resolve(
     .await
 }
 
-/// Executes `ref mint kp://... --consumer <id> --origin <origin> [--ttl 300]`.
+/// Executes `ref mint <kp://...|kp-eph://...> --consumer <id> --origin <origin> [--field password|totp] [--ttl 300]`.
 pub async fn run_ref(
     cmd: RefCommand,
     config: &CliRuntimeConfig,
@@ -813,13 +942,26 @@ pub async fn run_ref(
 ) -> u8 {
     match cmd {
         RefCommand::Mint(args) => {
-            if let Err(e) = SecretUri::parse(&args.uri) {
-                let _ = writeln!(stderr, "Keeper: invalid kp:// URI '{}': {e}", args.uri);
+            if let Err(e) = Tier1SecretUri::parse(&args.uri) {
+                let _ = writeln!(
+                    stderr,
+                    "Keeper: invalid kp:// or kp-eph:// URI '{}': {e}",
+                    args.uri
+                );
                 return 2;
             }
             if !(1..=600).contains(&args.ttl) {
                 let _ = writeln!(stderr, "Keeper: --ttl must be between 1 and 600 seconds.");
                 return 2;
+            }
+            if let Some(ref field) = args.field {
+                if !matches!(field.as_str(), "password" | "totp") {
+                    let _ = writeln!(
+                        stderr,
+                        "Keeper: --field must be 'password' or 'totp' (got '{field}')."
+                    );
+                    return 2;
+                }
             }
             let mut payload = Map::new();
             payload.insert("version".to_owned(), Value::from(PROTOCOL_VERSION));
@@ -830,6 +972,9 @@ pub async fn run_ref(
             payload.insert("uri".to_owned(), Value::String(args.uri));
             payload.insert("consumer_id".to_owned(), Value::String(args.consumer));
             payload.insert("origin".to_owned(), Value::String(args.origin));
+            if let Some(field) = args.field {
+                payload.insert("field".to_owned(), Value::String(field));
+            }
             payload.insert("ttl_secs".to_owned(), Value::from(args.ttl));
             if let Some(rid) = args.request_id {
                 if Uuid::parse_str(&rid).is_err() {
@@ -856,6 +1001,244 @@ pub async fn run_ref(
             .await
         }
     }
+}
+
+/// Executes `request-credential --title <T> --reason <R> --group-path <G> ...`.
+pub async fn run_request_credential(
+    args: RequestCredentialArgs,
+    config: &CliRuntimeConfig,
+    transport: &dyn CliTransport,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    let title = args.title.trim();
+    if title.is_empty() || title.chars().count() > 120 {
+        let _ = writeln!(
+            stderr,
+            "Keeper: --title must be between 1 and 120 characters."
+        );
+        return 2;
+    }
+    let reason = args.reason.trim();
+    if reason.is_empty() || reason.chars().count() > 500 {
+        let _ = writeln!(
+            stderr,
+            "Keeper: --reason must be between 1 and 500 characters."
+        );
+        return 2;
+    }
+    if let Err(e) = validate_group_path(&args.group_path) {
+        let _ = writeln!(stderr, "Keeper: invalid --group-path: {e}");
+        return 2;
+    }
+    if args.url.is_none() && args.origins.is_empty() {
+        let _ = writeln!(
+            stderr,
+            "Keeper: at least one of --url or --origin is required."
+        );
+        return 2;
+    }
+    if args.origins.len() > 8 {
+        let _ = writeln!(stderr, "Keeper: --origin supports at most 8 entries.");
+        return 2;
+    }
+    let mut validated_origins = Vec::with_capacity(args.origins.len());
+    for raw_origin in &args.origins {
+        match validate_prompt_origin(raw_origin) {
+            Ok(norm) => {
+                if !validated_origins.contains(&norm) {
+                    validated_origins.push(norm);
+                }
+            }
+            Err(e) => {
+                let _ = writeln!(stderr, "Keeper: invalid --origin '{raw_origin}': {e}");
+                return 2;
+            }
+        }
+    }
+    if args.fields.is_empty() || args.fields.len() > 8 {
+        let _ = writeln!(stderr, "Keeper: --field requires between 1 and 8 entries.");
+        return 2;
+    }
+    let mut validated_fields = Vec::with_capacity(args.fields.len());
+    for raw_field in &args.fields {
+        match validate_credential_field_name(raw_field) {
+            Ok(f) => {
+                if !validated_fields.contains(&f) {
+                    validated_fields.push(f);
+                }
+            }
+            Err(e) => {
+                let _ = writeln!(stderr, "Keeper: invalid --field '{raw_field}': {e}");
+                return 2;
+            }
+        }
+    }
+    if let Some(wt) = args.wait_timeout {
+        if !(0..=300).contains(&wt) {
+            let _ = writeln!(
+                stderr,
+                "Keeper: --wait-timeout must be between 0 and 300 seconds."
+            );
+            return 2;
+        }
+    }
+    if let Some(ref rid) = args.request_id {
+        if Uuid::parse_str(rid).is_err() {
+            let _ = writeln!(stderr, "Keeper: --request-id must be a valid UUID.");
+            return 2;
+        }
+    }
+
+    let mut payload = Map::new();
+    payload.insert("version".to_owned(), Value::from(PROTOCOL_VERSION));
+    payload.insert(
+        "operation".to_owned(),
+        Value::String("next_request_vault_credential".into()),
+    );
+    payload.insert("title".to_owned(), Value::String(title.to_owned()));
+    payload.insert("reason".to_owned(), Value::String(reason.to_owned()));
+    payload.insert(
+        "group_path".to_owned(),
+        Value::String(args.group_path.clone()),
+    );
+    if let Some(url) = args.url {
+        payload.insert("url".to_owned(), Value::String(url));
+    }
+    if !validated_origins.is_empty() {
+        payload.insert(
+            "allowed_origins".to_owned(),
+            Value::Array(validated_origins.into_iter().map(Value::String).collect()),
+        );
+    }
+    payload.insert(
+        "fields".to_owned(),
+        Value::Array(validated_fields.into_iter().map(Value::String).collect()),
+    );
+    if let Some(vault) = args.vault {
+        payload.insert("vault".to_owned(), Value::String(vault));
+    }
+    if let Some(wt) = args.wait_timeout {
+        payload.insert("wait_timeout_sec".to_owned(), Value::from(wt));
+    }
+    if let Some(rid) = args.request_id {
+        payload.insert("request_id".to_owned(), Value::String(rid));
+    }
+    attach_optional_context(&mut payload, config);
+    send_next_rpc(
+        Value::Object(payload),
+        config,
+        transport,
+        OWNER_PROMPT_CLIENT_TIMEOUT_SECS,
+        stdout,
+        stderr,
+    )
+    .await
+}
+
+/// Executes `prompt-ephemeral --title <T> --reason <R> --kind <otp|password|token> --origin <O>...`.
+pub async fn run_prompt_ephemeral(
+    args: PromptEphemeralArgs,
+    config: &CliRuntimeConfig,
+    transport: &dyn CliTransport,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    let title = args.title.trim();
+    if title.is_empty() || title.chars().count() > 120 {
+        let _ = writeln!(
+            stderr,
+            "Keeper: --title must be between 1 and 120 characters."
+        );
+        return 2;
+    }
+    let reason = args.reason.trim();
+    if reason.is_empty() || reason.chars().count() > 500 {
+        let _ = writeln!(
+            stderr,
+            "Keeper: --reason must be between 1 and 500 characters."
+        );
+        return 2;
+    }
+    if args.origins.is_empty() || args.origins.len() > 8 {
+        let _ = writeln!(stderr, "Keeper: --origin requires between 1 and 8 entries.");
+        return 2;
+    }
+    let mut validated_origins = Vec::with_capacity(args.origins.len());
+    for raw_origin in &args.origins {
+        match validate_prompt_origin(raw_origin) {
+            Ok(norm) => {
+                if !validated_origins.contains(&norm) {
+                    validated_origins.push(norm);
+                }
+            }
+            Err(e) => {
+                let _ = writeln!(stderr, "Keeper: invalid --origin '{raw_origin}': {e}");
+                return 2;
+            }
+        }
+    }
+    if let Some(ref cid) = args.consumer {
+        let trimmed = cid.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > 128 {
+            let _ = writeln!(
+                stderr,
+                "Keeper: --consumer must be between 1 and 128 characters."
+            );
+            return 2;
+        }
+    }
+    if let Some(wt) = args.wait_timeout {
+        if !(0..=300).contains(&wt) {
+            let _ = writeln!(
+                stderr,
+                "Keeper: --wait-timeout must be between 0 and 300 seconds."
+            );
+            return 2;
+        }
+    }
+    if let Some(ref rid) = args.request_id {
+        if Uuid::parse_str(rid).is_err() {
+            let _ = writeln!(stderr, "Keeper: --request-id must be a valid UUID.");
+            return 2;
+        }
+    }
+
+    let mut payload = Map::new();
+    payload.insert("version".to_owned(), Value::from(PROTOCOL_VERSION));
+    payload.insert(
+        "operation".to_owned(),
+        Value::String("next_prompt_ephemeral_secret".into()),
+    );
+    payload.insert("title".to_owned(), Value::String(title.to_owned()));
+    payload.insert("reason".to_owned(), Value::String(reason.to_owned()));
+    payload.insert("kind".to_owned(), Value::String(args.kind.as_str().into()));
+    payload.insert(
+        "allowed_origins".to_owned(),
+        Value::Array(validated_origins.into_iter().map(Value::String).collect()),
+    );
+    if let Some(consumer) = args.consumer {
+        payload.insert(
+            "consumer_id".to_owned(),
+            Value::String(consumer.trim().to_owned()),
+        );
+    }
+    if let Some(wt) = args.wait_timeout {
+        payload.insert("wait_timeout_sec".to_owned(), Value::from(wt));
+    }
+    if let Some(rid) = args.request_id {
+        payload.insert("request_id".to_owned(), Value::String(rid));
+    }
+    attach_optional_context(&mut payload, config);
+    send_next_rpc(
+        Value::Object(payload),
+        config,
+        transport,
+        OWNER_PROMPT_CLIENT_TIMEOUT_SECS,
+        stdout,
+        stderr,
+    )
+    .await
 }
 
 /// Formats a concise human-readable summary for `consumer pair`.

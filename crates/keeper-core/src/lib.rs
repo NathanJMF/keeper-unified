@@ -23,9 +23,11 @@ pub use redactor::{
 };
 pub use uri::{
     is_agent_deny_tag, is_immutable_policy_attribute, parse_env_map, parse_policy_origins,
-    tags_contain_agent_deny, validate_policy_origin, EntryPolicyHints, PolicyOriginError,
-    PreferredTier, SecretField, SecretUri, UriError, AGENT_DENY_TAG, IMMUTABLE_POLICY_ATTRIBUTES,
-    KP_URI_SCHEME, POLICY_ATTR_ENV_MAP, POLICY_ATTR_ORIGINS, POLICY_ATTR_TIER,
+    sanitize_agent_display_text, tags_contain_agent_deny, validate_credential_field_name,
+    validate_group_path, validate_policy_origin, validate_prompt_origin, EntryPolicyHints,
+    EphemeralSecretUri, PolicyOriginError, PreferredTier, SecretField, SecretUri, Tier1SecretUri,
+    UriError, AGENT_DENY_TAG, BUILTIN_CREDENTIAL_FIELDS, IMMUTABLE_POLICY_ATTRIBUTES,
+    KP_EPH_URI_SCHEME, KP_URI_SCHEME, POLICY_ATTR_ENV_MAP, POLICY_ATTR_ORIGINS, POLICY_ATTR_TIER,
 };
 
 /// Returns `true` when `ch` matches Python's `str.isprintable()` semantics.

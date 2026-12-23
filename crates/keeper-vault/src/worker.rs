@@ -868,6 +868,19 @@ pub fn serve_worker_io<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io
                 edit,
                 staged,
             } => {
+                if matches!(edit, VaultEditSpec::CreateOwnerCredential { .. }) {
+                    write_response_frame(
+                        &mut writer,
+                        &WorkerResponse::Error {
+                            code: VaultError::PolicyViolation(String::new())
+                                .code()
+                                .to_string(),
+                            message: "CreateOwnerCredential is restricted to owner operations."
+                                .to_string(),
+                        },
+                    )?;
+                    continue;
+                }
                 handle_edit_request(
                     &mut vault,
                     Some(request_id),

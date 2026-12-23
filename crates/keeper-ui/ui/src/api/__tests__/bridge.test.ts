@@ -97,4 +97,39 @@ describe("workspaceApi v0.3.1 Tauri IPC contract", () => {
       secret: "kpc_secret_value",
     });
   });
+
+  it("invokes exact v0.4.0 Owner Prompt Tauri commands", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    invokeMock.mockResolvedValue({});
+
+    await workspaceApi.listPendingOwnerPrompts();
+    expect(invokeMock).toHaveBeenLastCalledWith("list_pending_owner_prompts");
+
+    await workspaceApi.submitOwnerPrompt("550e8400-e29b-41d4-a716-446655440000", {
+      vault_id: "11111111-1111-4111-8111-111111111111",
+      values: { username: "ops@example.com", password: "demo-password" },
+    });
+    expect(invokeMock).toHaveBeenLastCalledWith("submit_owner_prompt", {
+      promptId: "550e8400-e29b-41d4-a716-446655440000",
+      payload: {
+        vault_id: "11111111-1111-4111-8111-111111111111",
+        values: { username: "ops@example.com", password: "demo-password" },
+      },
+    });
+
+    await workspaceApi.denyOwnerPrompt(
+      "660e8400-e29b-41d4-a716-446655440001",
+      "Declined by owner",
+    );
+    expect(invokeMock).toHaveBeenLastCalledWith("deny_owner_prompt", {
+      promptId: "660e8400-e29b-41d4-a716-446655440001",
+      payload: { reason: "Declined by owner" },
+    });
+
+    await workspaceApi.generateOwnerPassword();
+    expect(invokeMock).toHaveBeenLastCalledWith("generate_owner_password");
+
+    await workspaceApi.closeOwnerPromptWindow();
+    expect(invokeMock).toHaveBeenLastCalledWith("close_owner_prompt_window");
+  });
 });

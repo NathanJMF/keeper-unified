@@ -1,4 +1,4 @@
-//! Tests for Keeper Next slim default 11-tool MCP surface vs `--legacy-tools` gating.
+//! Tests for Keeper Next slim default 13-tool MCP surface vs `--legacy-tools` gating.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -56,7 +56,7 @@ impl BrokerTransport for RecordingBroker {
 }
 
 #[tokio::test]
-async fn default_mcp_exposes_exact_11_next_tools_and_blocks_legacy_v1_tools() {
+async fn default_mcp_exposes_exact_13_next_tools_and_blocks_legacy_v1_tools() {
     let dir = tempfile::tempdir().unwrap();
     #[cfg(unix)]
     {
@@ -89,7 +89,7 @@ async fn default_mcp_exposes_exact_11_next_tools_and_blocks_legacy_v1_tools() {
     assert!(instructions.contains("ssh_exec"));
     assert!(instructions.contains("run_command"));
 
-    // 2. Default tools/list exposes EXACTLY the 11 crisp Keeper Next tools!
+    // 2. Default tools/list exposes EXACTLY the 13 crisp Keeper Next tools!
     let list = runner
         .dispatch_message(json!({
             "jsonrpc": "2.0",
@@ -100,7 +100,7 @@ async fn default_mcp_exposes_exact_11_next_tools_and_blocks_legacy_v1_tools() {
         .await
         .unwrap();
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 13);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(names, NEXT_TOOL_NAMES);
 
@@ -869,4 +869,348 @@ async fn slim_mcp_ssh_exec_ssh_transfer_and_vault_edit_work_zero_token_and_proje
     let edit_applied: Value =
         serde_json::from_str(edit_applied_tool["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(edit_applied["status"], "applied");
+}
+
+#[tokio::test]
+async fn v0_4_0_owner_prompt_schemas_timeouts_and_ssh_ephemeral_validation() {
+    #[derive(Default)]
+    struct TimeoutRecordingBroker {
+        calls: Mutex<Vec<(Value, Duration)>>,
+    }
+
+    impl BrokerTransport for TimeoutRecordingBroker {
+        fn call<'a>(
+            &'a self,
+            request: Value,
+            _upload: Option<&'a [u8]>,
+            timeout: Duration,
+        ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
+            Box::pin(async move {
+                self.calls.lock().push((request.clone(), timeout));
+                let op = request
+                    .get("operation")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                match op {
+                    "next_request_vault_credential" => Ok(json!({
+                        "status": "approved",
+                        "uri": "kp://id/11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222",
+                        "field_uris": {
+                            "username": "kp://id/11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222#username",
+                            "password": "kp://id/11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222#password"
+                        },
+                        "group_path": request["group_path"],
+                        "title": request["title"]
+                    })),
+                    "next_prompt_ephemeral_secret" => Ok(json!({
+                        "status": "approved",
+                        "ephemeral_ref": "kp-eph://33333333-3333-4333-8333-333333333333",
+                        "expires_in_sec": 120,
+                        "allowed_origins": request["allowed_origins"]
+                    })),
+                    "next_ssh_exec" => Ok(json!({
+                        "outcome": "succeeded",
+                        "exit_code": 0,
+                        "stdout": "ok",
+                        "stderr": ""
+                    })),
+                    _ => Ok(json!({"ok": true})),
+                }
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let broker = Arc::new(TimeoutRecordingBroker::default());
+    let mut runner = McpRunner::new(
+        broker.clone(),
+        RunnerMode::FixedProfile {
+            profile_dir: dir.path().to_path_buf(),
+        },
+        RunnerAttribution::default(),
+    )
+    .unwrap();
+
+    // 1. Inspect tools/list schemas for all v0.4.0 additions and updates.
+    let list = runner
+        .dispatch_message(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+            "params": {}
+        }))
+        .await
+        .unwrap();
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 13);
+
+    let find_tool = |name: &str| {
+        tools
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("missing tool schema: {name}"))
+    };
+
+    // request_vault_credential: flat schema, no top-level anyOf/oneOf, pattern on fields items
+    let req_cred = find_tool("request_vault_credential");
+    assert_eq!(req_cred["annotations"]["readOnlyHint"], false);
+    assert_eq!(req_cred["inputSchema"]["additionalProperties"], false);
+    assert!(req_cred["inputSchema"].get("anyOf").is_none());
+    assert!(req_cred["inputSchema"].get("oneOf").is_none());
+    assert_eq!(
+        req_cred["inputSchema"]["required"],
+        json!(["title", "reason", "group_path", "fields"])
+    );
+    assert_eq!(
+        req_cred["inputSchema"]["properties"]["fields"]["items"]["pattern"],
+        "^[a-z][a-z0-9_]{1,31}$"
+    );
+
+    // prompt_ephemeral_secret: flat schema, no top-level anyOf/oneOf, enum kind, optional consumer_id
+    let prompt_eph = find_tool("prompt_ephemeral_secret");
+    assert_eq!(prompt_eph["annotations"]["readOnlyHint"], false);
+    assert_eq!(prompt_eph["inputSchema"]["additionalProperties"], false);
+    assert!(prompt_eph["inputSchema"].get("anyOf").is_none());
+    assert!(prompt_eph["inputSchema"].get("oneOf").is_none());
+    assert_eq!(
+        prompt_eph["inputSchema"]["required"],
+        json!(["title", "reason", "kind", "allowed_origins"])
+    );
+    assert_eq!(
+        prompt_eph["inputSchema"]["properties"]["kind"]["enum"],
+        json!(["otp", "password", "token"])
+    );
+    assert!(prompt_eph["inputSchema"]["properties"]
+        .get("consumer_id")
+        .is_some());
+
+    // Tier-1 tools document kp-eph:// cleanly; mint_secret_ref allows optional field
+    for tname in ["http_request", "proxy_run", "mint_secret_ref"] {
+        let t = find_tool(tname);
+        let serialized = serde_json::to_string(t).unwrap();
+        assert!(
+            serialized.contains("kp-eph://"),
+            "{tname} schema/description should document kp-eph://"
+        );
+    }
+    let mint = find_tool("mint_secret_ref");
+    assert_eq!(
+        mint["inputSchema"]["properties"]["field"]["enum"],
+        json!(["password", "totp"])
+    );
+
+    // ssh_exec allows omitting vault/entry in favor of username + password_uri,
+    // while ssh_transfer still mandates vault & entry and rejects password_uri/sudo_secret_uri.
+    let ssh_exec = find_tool("ssh_exec");
+    assert_eq!(
+        ssh_exec["inputSchema"]["required"],
+        json!(["origin", "command"])
+    );
+    for prop in ["username", "password_uri", "sudo_secret_uri"] {
+        assert!(
+            ssh_exec["inputSchema"]["properties"].get(prop).is_some(),
+            "ssh_exec missing optional property {prop}"
+        );
+    }
+    let ssh_transfer = find_tool("ssh_transfer");
+    assert_eq!(
+        ssh_transfer["inputSchema"]["required"],
+        json!(["mode", "vault", "entry", "origin", "remote_path"])
+    );
+    assert!(ssh_transfer["inputSchema"]["properties"]
+        .get("password_uri")
+        .is_none());
+    assert!(ssh_transfer["inputSchema"]["properties"]
+        .get("sudo_secret_uri")
+        .is_none());
+
+    // 2. request_vault_credential invocation routing & timeouts (default 180+30=210s, max 300+30=330s, min 1+30=31s)
+    let r1 = runner
+        .call_tool(&json!({
+            "name": "request_vault_credential",
+            "arguments": {
+                "title": "Cloud Hosting",
+                "reason": "Needed to deploy staging service.",
+                "group_path": "Business/Hosting",
+                "url": "https://api.example.com",
+                "fields": ["username", "password", "api_key"]
+            }
+        }))
+        .await;
+    assert_eq!(r1["isError"], false, "r1 failed: {r1}");
+
+    let r2 = runner
+        .call_tool(&json!({
+            "name": "request_vault_credential",
+            "arguments": {
+                "title": "Cloud Hosting",
+                "reason": "Needed to deploy staging service.",
+                "group_path": "Business/Hosting",
+                "allowed_origins": ["https://api.example.com"],
+                "fields": ["token"],
+                "wait_timeout_sec": 300
+            }
+        }))
+        .await;
+    assert_eq!(r2["isError"], false, "r2 failed: {r2}");
+
+    let r3 = runner
+        .call_tool(&json!({
+            "name": "request_vault_credential",
+            "arguments": {
+                "title": "Cloud Hosting",
+                "reason": "Needed to deploy staging service.",
+                "group_path": "Business/Hosting",
+                "allowed_origins": ["https://api.example.com"],
+                "fields": ["token"],
+                "wait_timeout_sec": 0
+            }
+        }))
+        .await;
+    assert_eq!(r3["isError"], false, "r3 failed: {r3}");
+
+    // Missing both url and allowed_origins rejected client-side.
+    let bad_cred = runner
+        .call_tool(&json!({
+            "name": "request_vault_credential",
+            "arguments": {
+                "title": "Missing Origin",
+                "reason": "No origin provided.",
+                "group_path": "Business",
+                "fields": ["password"]
+            }
+        }))
+        .await;
+    assert_eq!(bad_cred["isError"], true);
+
+    // 3. prompt_ephemeral_secret routing & timeouts (default 210s, clamped max 330s)
+    let e1 = runner
+        .call_tool(&json!({
+            "name": "prompt_ephemeral_secret",
+            "arguments": {
+                "title": "2FA Code",
+                "reason": "Complete staging sign-in.",
+                "kind": "otp",
+                "allowed_origins": ["https://dash.example.com"],
+                "consumer_id": "fish"
+            }
+        }))
+        .await;
+    assert_eq!(e1["isError"], false, "e1 failed: {e1}");
+
+    let e2 = runner
+        .call_tool(&json!({
+            "name": "prompt_ephemeral_secret",
+            "arguments": {
+                "title": "Temp Token",
+                "reason": "One-time bootstrap token.",
+                "kind": "token",
+                "allowed_origins": ["https://api.example.com"],
+                "wait_timeout_sec": 500
+            }
+        }))
+        .await;
+    assert_eq!(e2["isError"], false, "e2 failed: {e2}");
+
+    // 4. ssh_exec with (username, password_uri) and kp-eph:// passes without vault/entry!
+    let eph_uri = "kp-eph://44444444-4444-4444-8444-444444444444";
+    let sudo_eph_uri = "kp-eph://55555555-5555-4555-8555-555555555555";
+    let ssh_ok = runner
+        .call_tool(&json!({
+            "name": "ssh_exec",
+            "arguments": {
+                "origin": "ssh://bastion.example:22",
+                "command": "id",
+                "username": "deploy",
+                "password_uri": eph_uri,
+                "sudo": true,
+                "sudo_secret_uri": sudo_eph_uri,
+                "host_key_sha256": "a".repeat(64)
+            }
+        }))
+        .await;
+    assert_eq!(
+        ssh_ok["isError"], false,
+        "ssh_exec ephemeral failed: {ssh_ok}"
+    );
+
+    // ssh_exec rejects sudo_secret_uri without sudo=true and rejects partial vault/entry.
+    let ssh_bad_sudo = runner
+        .call_tool(&json!({
+            "name": "ssh_exec",
+            "arguments": {
+                "origin": "ssh://bastion.example:22",
+                "command": "id",
+                "username": "deploy",
+                "password_uri": eph_uri,
+                "sudo_secret_uri": sudo_eph_uri
+            }
+        }))
+        .await;
+    assert_eq!(ssh_bad_sudo["isError"], true);
+
+    let ssh_missing_auth = runner
+        .call_tool(&json!({
+            "name": "ssh_exec",
+            "arguments": {
+                "origin": "ssh://bastion.example:22",
+                "command": "id"
+            }
+        }))
+        .await;
+    assert_eq!(ssh_missing_auth["isError"], true);
+
+    // ssh_transfer still requires vault & entry and rejects password_uri/sudo_secret_uri.
+    let transfer_no_vault = runner
+        .call_tool(&json!({
+            "name": "ssh_transfer",
+            "arguments": {
+                "mode": "download",
+                "origin": "ssh://bastion.example:22",
+                "remote_path": "/etc/hostname"
+            }
+        }))
+        .await;
+    assert_eq!(transfer_no_vault["isError"], true);
+
+    let transfer_with_pw_uri = runner
+        .call_tool(&json!({
+            "name": "ssh_transfer",
+            "arguments": {
+                "mode": "download",
+                "vault": "11111111-1111-4111-8111-111111111111",
+                "entry": "22222222-2222-4222-8222-222222222222",
+                "origin": "ssh://bastion.example:22",
+                "remote_path": "/etc/hostname",
+                "password_uri": eph_uri
+            }
+        }))
+        .await;
+    assert_eq!(transfer_with_pw_uri["isError"], true);
+
+    // Verify exact recorded operations, arguments, and broker call timeouts.
+    let calls = broker.calls.lock();
+    assert_eq!(calls.len(), 6);
+    assert_eq!(calls[0].0["operation"], "next_request_vault_credential");
+    assert_eq!(calls[0].1, Duration::from_secs(210));
+    assert_eq!(calls[1].0["operation"], "next_request_vault_credential");
+    assert_eq!(calls[1].1, Duration::from_secs(330));
+    assert_eq!(calls[2].0["operation"], "next_request_vault_credential");
+    assert_eq!(calls[2].1, Duration::from_secs(31));
+    assert_eq!(calls[3].0["operation"], "next_prompt_ephemeral_secret");
+    assert_eq!(calls[3].0["consumer_id"], "fish");
+    assert_eq!(calls[3].1, Duration::from_secs(210));
+    assert_eq!(calls[4].0["operation"], "next_prompt_ephemeral_secret");
+    assert_eq!(calls[4].1, Duration::from_secs(330));
+    assert_eq!(calls[5].0["operation"], "next_ssh_exec");
+    assert_eq!(calls[5].0["username"], "deploy");
+    assert_eq!(calls[5].0["password_uri"], eph_uri);
+    assert_eq!(calls[5].0["sudo_secret_uri"], sudo_eph_uri);
+    assert!(calls[5].0.get("vault").is_none());
+    assert!(calls[5].0.get("entry").is_none());
 }

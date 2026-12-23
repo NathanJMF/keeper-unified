@@ -210,6 +210,8 @@ async fn headless_daemon_isolated_data_dir_lifecycle_broker_consumer_and_shutdow
             HeadlessDaemonOptions {
                 data_dir: Some(daemon_data_dir),
                 autonomous_only: true,
+                owner_plane_disable: true,
+                ..Default::default()
             },
             HeadlessDaemonOverrides {
                 broker_endpoint: broker_override,
@@ -218,6 +220,7 @@ async fn headless_daemon_isolated_data_dir_lifecycle_broker_consumer_and_shutdow
                 vault_mode: Some(LiveVaultMode::InProcess),
                 keyring: Some(keyring),
                 ready_tx: Some(ready_tx),
+                ..Default::default()
             },
             shutdown_rx,
         )

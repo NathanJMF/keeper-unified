@@ -550,3 +550,61 @@ export interface UpdateApplyOutcome {
   sha256: string;
   message: string;
 }
+
+export type OwnerPromptKind = "vault_credential" | "ephemeral_secret";
+
+export type EphemeralSecretKind = "otp" | "password" | "token";
+
+export interface OwnerPromptVaultCredentialSpec {
+  group_path: string;
+  url: string | null;
+  fields: string[];
+  preferred_vault_id: string | null;
+}
+
+export interface OwnerPromptEphemeralSpec {
+  secret_kind: EphemeralSecretKind;
+  ttl_sec: number;
+  consumer_id: string | null;
+}
+
+export interface OwnerPromptDto {
+  id: string;
+  kind: OwnerPromptKind;
+  title: string;
+  reason: string;
+  caller_label: string;
+  allowed_origins: string[];
+  created_at_epoch_ms: number;
+  expires_at_epoch_ms: number;
+  remaining_sec: number;
+  vault_credential: OwnerPromptVaultCredentialSpec | null;
+  ephemeral: OwnerPromptEphemeralSpec | null;
+}
+
+export interface OwnerPromptVaultSummary {
+  id: string;
+  name: string;
+  locked: boolean;
+}
+
+export interface OwnerPromptsSnapshotDto {
+  prompts: OwnerPromptDto[];
+  vaults: OwnerPromptVaultSummary[];
+  paused: boolean;
+}
+
+export type OwnerPromptsListDto = OwnerPromptsSnapshotDto;
+
+export type SubmitOwnerPromptPayload =
+  | {
+      vault_id: string;
+      values: Record<string, string>;
+    }
+  | {
+      secret: string;
+    };
+
+export interface DenyOwnerPromptPayload {
+  reason: string;
+}

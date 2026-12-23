@@ -1464,4 +1464,159 @@ mod tests {
             WorkerResponse::Error { ref code, .. } if code == "policy_violation"
         ));
     }
+
+    #[test]
+    fn create_owner_credential_in_process_and_agent_rejection() {
+        let dir = tempdir().unwrap();
+        let (path, _work_group, _existing_entry) =
+            create_sample_vault_file(dir.path(), "owner-cred.kdbx", "pw123", true);
+
+        let mut vault =
+            KdbxVault::open(&path, Zeroizing::new("pw123".to_string()), None, true).unwrap();
+
+        let spec = VaultEditSpec::CreateOwnerCredential {
+            group_path: vec!["Business".to_string(), "Hosting".to_string()],
+            title: "Cloud Hosting".to_string(),
+            username: Some(SecretText::new("ops@example.com")),
+            password: Some(SecretText::new("Sup3rS3cret!Pass")),
+            url: Some("https://api.example.com".to_string()),
+            notes: Some(SecretText::new("Staging deploy creds")),
+            totp: Some(SecretText::new("JBSWY3DPEHPK3PXP")),
+            extra_protected_attrs: vec![("api_key".to_string(), SecretText::new("ak_live_999"))],
+            allowed_origins: vec!["https://api.example.com".to_string()],
+            tier: "proxy".to_string(),
+        };
+
+        // Defense-in-depth: agent edit MUST be rejected in-process.
+        assert!(matches!(
+            vault.stage_edit(&spec, true),
+            Err(VaultError::PolicyViolation(_))
+        ));
+
+        // Owner edit succeeds atomically and creates missing groups + entry + policy hints.
+        let staged = vault.stage_edit(&spec, false).unwrap();
+        let outcome = staged.commit(&mut vault).unwrap();
+        let entry_id = outcome.id;
+
+        // Reopen from disk and verify every field, protection flag, and policy hint.
+        let reopened =
+            KdbxVault::open(&path, Zeroizing::new("pw123".to_string()), None, true).unwrap();
+        let snap = reopened.owner_snapshot();
+        let created = snap.entries.iter().find(|e| e.id == entry_id).unwrap();
+        assert_eq!(created.group_path, vec!["Business", "Hosting"]);
+        assert_eq!(created.title, "Cloud Hosting");
+        assert_eq!(created.username, "ops@example.com");
+        assert_eq!(created.url, "https://api.example.com");
+        assert_eq!(created.notes, "Staging deploy creds");
+        assert!(created.has_totp);
+        assert_eq!(
+            created.policy_hints.origins,
+            vec!["https://api.example.com:443/"]
+        );
+        assert_eq!(
+            created.policy_hints.tier,
+            Some(keeper_core::uri::PreferredTier::Proxy)
+        );
+        assert_eq!(
+            reopened.entry_password(entry_id).unwrap().as_str(),
+            "Sup3rS3cret!Pass"
+        );
+        assert_eq!(
+            reopened
+                .entry_custom_attribute(entry_id, "api_key")
+                .unwrap()
+                .as_str(),
+            "ak_live_999"
+        );
+        let (totp_seed, _) = reopened.entry_totp_secret(entry_id).unwrap();
+        assert_eq!(totp_seed.as_str(), "JBSWY3DPEHPK3PXP");
+
+        // Second CreateOwnerCredential with the SAME title creates a NEW entry (never overwrites)
+        // and supports otpauth:// URI stored in "otp".
+        let mut vault2 = reopened;
+        let spec2 = VaultEditSpec::CreateOwnerCredential {
+            group_path: vec!["Business".to_string(), "Hosting".to_string()],
+            title: "Cloud Hosting".to_string(),
+            username: Some(SecretText::new("ops2@example.com")),
+            password: Some(SecretText::new("Second!Pass99")),
+            url: None,
+            notes: None,
+            totp: Some(SecretText::new(
+                "otpauth://totp/Cloud:ops2?secret=JBSWY3DPEHPK3PXP&digits=6&period=30",
+            )),
+            extra_protected_attrs: Vec::new(),
+            allowed_origins: vec!["https://api.example.com:8443".to_string()],
+            tier: "proxy".to_string(),
+        };
+        let outcome2 = vault2
+            .stage_edit(&spec2, false)
+            .unwrap()
+            .commit(&mut vault2)
+            .unwrap();
+        assert_ne!(outcome2.id, entry_id);
+        let hosting_entries: Vec<_> = outcome2
+            .snapshot
+            .entries
+            .iter()
+            .filter(|e| e.group_path == vec!["Business", "Hosting"] && e.title == "Cloud Hosting")
+            .collect();
+        assert_eq!(hosting_entries.len(), 2);
+
+        // Reject invalid extra_protected_attrs (standard KDBX keys & immutable policy keys) and Recycle Bin.
+        for bad_key in [
+            "Password",
+            "Title",
+            "otp",
+            "TOTP Seed",
+            "keeper.origins",
+            "keeper.tier",
+            "agent:deny",
+        ] {
+            let bad_spec = VaultEditSpec::CreateOwnerCredential {
+                group_path: vec!["Work".to_string()],
+                title: "Bad Attr".to_string(),
+                username: None,
+                password: Some(SecretText::new("pw")),
+                url: None,
+                notes: None,
+                totp: None,
+                extra_protected_attrs: vec![(bad_key.to_string(), SecretText::new("val"))],
+                allowed_origins: vec!["https://api.example.com".to_string()],
+                tier: "proxy".to_string(),
+            };
+            assert!(
+                vault2.stage_edit(&bad_spec, false).is_err(),
+                "expected rejection for extra_protected_attrs key '{bad_key}'"
+            );
+        }
+
+        let bad_recycle = VaultEditSpec::CreateOwnerCredential {
+            group_path: vec!["Recycle Bin".to_string()],
+            title: "In Bin".to_string(),
+            username: None,
+            password: Some(SecretText::new("pw")),
+            url: None,
+            notes: None,
+            totp: None,
+            extra_protected_attrs: Vec::new(),
+            allowed_origins: vec!["https://api.example.com".to_string()],
+            tier: "proxy".to_string(),
+        };
+        assert!(vault2.stage_edit(&bad_recycle, false).is_err());
+
+        // Reject invalid TOTP seed.
+        let bad_totp = VaultEditSpec::CreateOwnerCredential {
+            group_path: vec!["Work".to_string()],
+            title: "Bad TOTP".to_string(),
+            username: None,
+            password: Some(SecretText::new("pw")),
+            url: None,
+            notes: None,
+            totp: Some(SecretText::new("not-valid-base32!@#")),
+            extra_protected_attrs: Vec::new(),
+            allowed_origins: vec!["https://api.example.com".to_string()],
+            tier: "proxy".to_string(),
+        };
+        assert!(vault2.stage_edit(&bad_totp, false).is_err());
+    }
 }

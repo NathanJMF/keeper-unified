@@ -73,6 +73,22 @@ impl CliTransport for MockNextTransport {
                         ],
                         "reloaded_count": 1
                     }),
+                    "next_request_vault_credential" => json!({
+                        "status": "approved",
+                        "uri": "kp://id/11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222",
+                        "field_uris": {
+                            "username": "kp://id/11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222#username",
+                            "password": "kp://id/11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222#password"
+                        },
+                        "group_path": req["group_path"],
+                        "title": req["title"]
+                    }),
+                    "next_prompt_ephemeral_secret" => json!({
+                        "status": "approved",
+                        "ephemeral_ref": "kp-eph://33333333-3333-4333-8333-333333333333",
+                        "expires_in_sec": 120,
+                        "allowed_origins": req["allowed_origins"]
+                    }),
                     _ => json!({"error": "invalid_request", "detail": "unexpected op"}),
                 };
                 let mut bytes = serde_json::to_vec(&resp).unwrap();
@@ -1024,4 +1040,398 @@ async fn keeper_agent_vault_reload_sends_next_vault_reload_rpc() {
     assert_eq!(captured[0]["operation"], "next_vault_reload");
     assert_eq!(captured[0]["vault"], "sandbox");
     assert_eq!(captured[0]["force"], true);
+}
+
+#[tokio::test]
+async fn tier1_cli_subcommands_accept_kp_eph_uris() {
+    let dir = tempdir().unwrap();
+    let transport = MockNextTransport::default();
+    let eph_uri = "kp-eph://44444444-4444-4444-8444-444444444444";
+
+    let invocations: Vec<Vec<&str>> = vec![
+        vec![
+            "keeper-agent",
+            "http",
+            "POST",
+            "https://api.example.com/v1/verify",
+            "--uri",
+            eph_uri,
+            "--auth",
+            "bearer",
+        ],
+        vec![
+            "keeper-agent",
+            "proxy-run",
+            "--secret",
+            "OTP_TOKEN=kp-eph://44444444-4444-4444-8444-444444444444",
+            "--origin",
+            "https://api.example.com",
+            "--",
+            "curl",
+            "https://api.example.com/v1/check",
+        ],
+        vec![
+            "keeper-agent",
+            "ref",
+            "mint",
+            eph_uri,
+            "--consumer",
+            "fish",
+            "--origin",
+            "https://dash.example.com",
+            "--field",
+            "totp",
+            "--ttl",
+            "120",
+        ],
+    ];
+
+    for argv in invocations {
+        let mut stdin = Cursor::new(Vec::<u8>::new());
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = run_keeper_agent_with(
+            argv.clone(),
+            dir.path(),
+            r"\\.\pipe\keeper-broker-test",
+            &transport,
+            &mut stdin,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+        assert_eq!(
+            code,
+            0,
+            "argv={argv:?} failed: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+    }
+
+    let captured = transport.captured.lock().unwrap();
+    assert_eq!(captured.len(), 3);
+    assert_eq!(captured[0]["operation"], "next_http_request");
+    assert_eq!(captured[0]["uri"], eph_uri);
+    assert_eq!(captured[1]["operation"], "next_proxy_run");
+    assert_eq!(captured[1]["secrets"][0]["uri"], eph_uri);
+    assert_eq!(captured[2]["operation"], "next_mint_secret_ref");
+    assert_eq!(captured[2]["uri"], eph_uri);
+    assert_eq!(captured[2]["field"], "totp");
+    assert_eq!(captured[2]["ttl_secs"], 120);
+}
+
+#[tokio::test]
+async fn tier2_run_rejects_kp_eph_uris_across_env_env_file_file_and_stdin() {
+    let dir = tempdir().unwrap();
+    let eph_uri = "kp-eph://55555555-5555-4555-8555-555555555555";
+    let env_file = dir.path().join(".env.eph");
+    std::fs::write(&env_file, format!("TEMP_SECRET={eph_uri}\n")).unwrap();
+    let transport = MockNextTransport::default();
+
+    let bad_invocations: Vec<Vec<String>> = vec![
+        vec![
+            "keeper-agent".into(),
+            "run".into(),
+            "--env".into(),
+            format!("TEMP_SECRET={eph_uri}"),
+            "--".into(),
+            "psql".into(),
+            "-c".into(),
+            "select 1".into(),
+        ],
+        vec![
+            "keeper-agent".into(),
+            "run".into(),
+            "--env-file".into(),
+            env_file.to_string_lossy().into_owned(),
+            "--".into(),
+            "psql".into(),
+            "-c".into(),
+            "select 1".into(),
+        ],
+        vec![
+            "keeper-agent".into(),
+            "run".into(),
+            "--file".into(),
+            format!("CERT_PATH={eph_uri}"),
+            "--".into(),
+            "psql".into(),
+            "-c".into(),
+            "select 1".into(),
+        ],
+        vec![
+            "keeper-agent".into(),
+            "run".into(),
+            "--stdin".into(),
+            eph_uri.into(),
+            "--".into(),
+            "psql".into(),
+            "-c".into(),
+            "select 1".into(),
+        ],
+    ];
+
+    for argv in bad_invocations {
+        let mut stdin = Cursor::new(Vec::<u8>::new());
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = run_keeper_agent_with(
+            argv.clone(),
+            dir.path(),
+            r"\\.\pipe\keeper-broker-test",
+            &transport,
+            &mut stdin,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+        assert_eq!(code, 2, "expected exit 2 for argv={argv:?}");
+        let err_txt = String::from_utf8_lossy(&stderr);
+        assert!(
+            err_txt.contains(
+                "Ephemeral secrets (kp-eph://) are strictly prohibited in Tier 2 run_command"
+            ),
+            "missing explicit Tier-2 kp-eph rejection message for argv={argv:?}, stderr={err_txt}"
+        );
+    }
+
+    assert!(
+        transport.captured.lock().unwrap().is_empty(),
+        "rejected Tier-2 kp-eph:// calls must never reach the broker"
+    );
+}
+
+#[tokio::test]
+async fn request_credential_and_prompt_ephemeral_cli_parsing_and_dispatch() {
+    use clap::Parser;
+    use keeper_cli::entrypoint::{
+        resolve_env_broker_endpoint, KeeperAgentArgs, KeeperAgentCommand,
+    };
+
+    let dir = tempdir().unwrap();
+    let transport = MockNextTransport::default();
+    let req_uuid = "66666666-6666-4666-8666-666666666666";
+
+    // 1. Parse & verify both commands are zero-profile Keeper Next commands.
+    let parsed_cred = KeeperAgentArgs::try_parse_from([
+        "keeper-agent",
+        "request-credential",
+        "--title",
+        "Cloud Hosting",
+        "--reason",
+        "Deploy staging service",
+        "--group-path",
+        "Business/Hosting",
+        "--url",
+        "https://api.example.com",
+        "--origin",
+        "https://api.example.com",
+        "--field",
+        "username",
+        "--field",
+        "password",
+        "--field",
+        "totp",
+        "--vault",
+        "sandbox",
+        "--wait-timeout",
+        "240",
+        "--request-id",
+        req_uuid,
+        "--json",
+    ])
+    .unwrap();
+    match parsed_cred.command {
+        KeeperAgentCommand::Agent(ref cmd) => assert!(cmd.is_next_command()),
+        _ => panic!("expected Agent subcommand"),
+    }
+
+    let parsed_eph = KeeperAgentArgs::try_parse_from([
+        "keeper-agent",
+        "prompt-ephemeral",
+        "--title",
+        "Authenticator Code",
+        "--reason",
+        "Complete staging 2FA",
+        "--kind",
+        "otp",
+        "--origin",
+        "https://dash.example.com",
+        "--consumer",
+        "fish",
+        "--wait-timeout",
+        "180",
+        "--request-id",
+        req_uuid,
+        "--json",
+    ])
+    .unwrap();
+    match parsed_eph.command {
+        KeeperAgentCommand::Agent(ref cmd) => assert!(cmd.is_next_command()),
+        _ => panic!("expected Agent subcommand"),
+    }
+
+    // Invalid --kind is rejected by clap.
+    assert!(KeeperAgentArgs::try_parse_from([
+        "keeper-agent",
+        "prompt-ephemeral",
+        "--title",
+        "Bad",
+        "--reason",
+        "Bad",
+        "--kind",
+        "ssh_key",
+        "--origin",
+        "https://dash.example.com",
+    ])
+    .is_err());
+
+    // 2. Dispatch request-credential over mock transport.
+    let mut stdin = Cursor::new(Vec::<u8>::new());
+    let mut stdout1 = Vec::new();
+    let mut stderr1 = Vec::new();
+    let rc1 = run_keeper_agent_with(
+        [
+            "keeper-agent",
+            "request-credential",
+            "--title",
+            "Cloud Hosting",
+            "--reason",
+            "Deploy staging service",
+            "--group-path",
+            "Business/Hosting",
+            "--url",
+            "https://api.example.com",
+            "--origin",
+            "https://api.example.com",
+            "--field",
+            "username",
+            "--field",
+            "password",
+            "--vault",
+            "sandbox",
+            "--wait-timeout",
+            "240",
+            "--request-id",
+            req_uuid,
+            "--json",
+        ],
+        dir.path(),
+        r"\\.\pipe\keeper-broker-test",
+        &transport,
+        &mut stdin,
+        &mut stdout1,
+        &mut stderr1,
+    )
+    .await;
+    assert_eq!(rc1, 0, "stderr1={}", String::from_utf8_lossy(&stderr1));
+    let out1: Value = serde_json::from_slice(&stdout1).unwrap();
+    assert_eq!(out1["status"], "approved");
+    assert_eq!(out1["group_path"], "Business/Hosting");
+
+    // Missing both --url and --origin fails with exit code 2.
+    let mut stdout_bad = Vec::new();
+    let mut stderr_bad = Vec::new();
+    let rc_bad = run_keeper_agent_with(
+        [
+            "keeper-agent",
+            "request-credential",
+            "--title",
+            "Missing Origin",
+            "--reason",
+            "Need origin",
+            "--group-path",
+            "Business",
+            "--field",
+            "password",
+        ],
+        dir.path(),
+        r"\\.\pipe\keeper-broker-test",
+        &transport,
+        &mut stdin,
+        &mut stdout_bad,
+        &mut stderr_bad,
+    )
+    .await;
+    assert_eq!(rc_bad, 2);
+
+    // 3. Dispatch prompt-ephemeral over mock transport.
+    let mut stdout2 = Vec::new();
+    let mut stderr2 = Vec::new();
+    let rc2 = run_keeper_agent_with(
+        [
+            "keeper-agent",
+            "prompt-ephemeral",
+            "--title",
+            "Authenticator Code",
+            "--reason",
+            "Complete staging 2FA",
+            "--kind",
+            "otp",
+            "--origin",
+            "https://dash.example.com",
+            "--consumer",
+            "fish",
+            "--wait-timeout",
+            "180",
+            "--request-id",
+            req_uuid,
+            "--json",
+        ],
+        dir.path(),
+        r"\\.\pipe\keeper-broker-test",
+        &transport,
+        &mut stdin,
+        &mut stdout2,
+        &mut stderr2,
+    )
+    .await;
+    assert_eq!(rc2, 0, "stderr2={}", String::from_utf8_lossy(&stderr2));
+    let out2: Value = serde_json::from_slice(&stdout2).unwrap();
+    assert_eq!(out2["status"], "approved");
+    assert_eq!(
+        out2["ephemeral_ref"],
+        "kp-eph://33333333-3333-4333-8333-333333333333"
+    );
+
+    let captured = transport.captured.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    assert_eq!(captured[0]["operation"], "next_request_vault_credential");
+    assert_eq!(captured[0]["group_path"], "Business/Hosting");
+    assert_eq!(captured[0]["fields"], json!(["username", "password"]));
+    assert_eq!(captured[0]["vault"], "sandbox");
+    assert_eq!(captured[0]["wait_timeout_sec"], 240);
+    assert_eq!(captured[0]["request_id"], req_uuid);
+    assert_eq!(captured[1]["operation"], "next_prompt_ephemeral_secret");
+    assert_eq!(captured[1]["kind"], "otp");
+    assert_eq!(captured[1]["consumer_id"], "fish");
+    assert_eq!(captured[1]["wait_timeout_sec"], 180);
+    assert_eq!(captured[1]["request_id"], req_uuid);
+
+    // 4. Verify env broker endpoint override priority:
+    //    KEEPASSXC_AGENT_PIPE > KEEPASSXC_AGENT_SOCKET > KEEPER_BROKER_PIPE.
+    let p1 = resolve_env_broker_endpoint(|k| match k {
+        "KEEPASSXC_AGENT_PIPE" => Some(r"\\.\pipe\test-pipe".into()),
+        "KEEPASSXC_AGENT_SOCKET" => Some("/tmp/test.sock".into()),
+        "KEEPER_BROKER_PIPE" => Some(r"\\.\pipe\fallback".into()),
+        _ => None,
+    });
+    assert_eq!(p1.as_deref(), Some(r"\\.\pipe\test-pipe"));
+
+    let p2 = resolve_env_broker_endpoint(|k| match k {
+        "KEEPASSXC_AGENT_PIPE" => Some("   ".into()),
+        "KEEPASSXC_AGENT_SOCKET" => Some("/tmp/test.sock".into()),
+        "KEEPER_BROKER_PIPE" => Some(r"\\.\pipe\fallback".into()),
+        _ => None,
+    });
+    assert_eq!(p2.as_deref(), Some("/tmp/test.sock"));
+
+    let p3 = resolve_env_broker_endpoint(|k| match k {
+        "KEEPER_BROKER_PIPE" => Some(r"\\.\pipe\fallback".into()),
+        _ => None,
+    });
+    assert_eq!(p3.as_deref(), Some(r"\\.\pipe\fallback"));
+
+    let p4 = resolve_env_broker_endpoint(|_| None);
+    assert_eq!(p4, None);
 }

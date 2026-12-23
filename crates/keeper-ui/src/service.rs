@@ -8,10 +8,16 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use keeper_broker::ConsumerScope;
+use keeper_broker::{
+    ConsumerScope, OwnerPromptDto, OwnerPromptError, OwnerPromptOutcome, OwnerPromptSubmission,
+    OwnerPromptVaultDto, OwnerPromptsListDto,
+};
 use parking_lot::RwLock;
+use rand::rngs::OsRng;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::security::{
@@ -31,6 +37,59 @@ pub const MIN_DAYS_SETTING: u16 = 1;
 pub const MAX_DAYS_SETTING: u16 = 365;
 /// Auto-clear window for copied passwords in seconds.
 pub const PASSWORD_CLIPBOARD_TTL_SECS: u64 = 30;
+/// Length of generated owner prompt passwords (shared 24-char unambiguous CSPRNG spec).
+pub const OWNER_GENERATED_PASSWORD_LEN: usize = 24;
+
+/// Generates a 24-character unambiguous CSPRNG password guaranteed to contain at least one
+/// uppercase letter, lowercase letter, digit, and symbol, using unbiased rejection sampling
+/// backed by [`OsRng`].
+pub fn generate_unambiguous_owner_password() -> Zeroizing<String> {
+    const UPPER: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ";
+    const LOWER: &[u8] = b"abcdefghijkmnpqrstuvwxyz";
+    const DIGITS: &[u8] = b"23456789";
+    const SYMBOLS: &[u8] = b"!@#$%^&*-_=+?";
+    const ALL: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!@#$%^&*-_=+?";
+
+    fn sample_index(bound: usize) -> usize {
+        debug_assert!(bound > 0 && bound <= u32::MAX as usize);
+        let bound_u32 = bound as u32;
+        let zone = (u32::MAX / bound_u32) * bound_u32;
+        loop {
+            let v = OsRng.next_u32();
+            if v < zone {
+                return (v % bound_u32) as usize;
+            }
+        }
+    }
+
+    let mut buf = Zeroizing::new(Vec::with_capacity(OWNER_GENERATED_PASSWORD_LEN));
+    buf.push(UPPER[sample_index(UPPER.len())]);
+    buf.push(LOWER[sample_index(LOWER.len())]);
+    buf.push(DIGITS[sample_index(DIGITS.len())]);
+    buf.push(SYMBOLS[sample_index(SYMBOLS.len())]);
+    while buf.len() < OWNER_GENERATED_PASSWORD_LEN {
+        buf.push(ALL[sample_index(ALL.len())]);
+    }
+    for i in (1..buf.len()).rev() {
+        let j = sample_index(i + 1);
+        buf.swap(i, j);
+    }
+    let s = String::from_utf8(buf.to_vec()).expect("ASCII password alphabet is always valid UTF-8");
+    Zeroizing::new(s)
+}
+
+/// Maps a broker [`OwnerPromptError`] to a [`ServiceError`] preserving human-readable codes.
+pub(crate) fn map_owner_prompt_error(err: OwnerPromptError) -> ServiceError {
+    match err {
+        OwnerPromptError::NotFound(msg) => ServiceError::NotFound(msg),
+        OwnerPromptError::Conflict(msg) => ServiceError::Conflict(msg),
+        OwnerPromptError::Expired(msg) => ServiceError::Conflict(msg),
+        OwnerPromptError::VaultLocked(msg) => ServiceError::Locked(msg),
+        OwnerPromptError::Paused(msg) => ServiceError::Paused(msg),
+        OwnerPromptError::InvalidRequest(msg) => ServiceError::Validation(msg),
+        OwnerPromptError::Internal(msg) => ServiceError::Conflict(msg),
+    }
+}
 
 /// All 9 token auto-approval danger option keys matching `access_settings.py`.
 pub const TOKEN_DANGER_KEYS: [&str; 9] = [
@@ -935,6 +994,20 @@ pub trait WorkspaceService: Send + Sync {
         &self,
         input: NextApprovalDecisionInput,
     ) -> Result<NextApprovalDecisionOutcome, ServiceError>;
+    async fn list_pending_owner_prompts(&self) -> Result<OwnerPromptsListDto, ServiceError>;
+    async fn submit_owner_prompt(
+        &self,
+        prompt_id: Uuid,
+        submission: OwnerPromptSubmission,
+    ) -> Result<OwnerPromptOutcome, ServiceError>;
+    async fn deny_owner_prompt(
+        &self,
+        prompt_id: Uuid,
+        reason: Option<String>,
+    ) -> Result<(), ServiceError>;
+    async fn generate_owner_password(&self) -> Result<Zeroizing<String>, ServiceError> {
+        Ok(generate_unambiguous_owner_password())
+    }
     async fn list_saved_rules(&self) -> Result<Vec<SavedRuleDto>, ServiceError>;
     async fn set_saved_rule_enabled(
         &self,
@@ -1041,6 +1114,7 @@ struct MockState {
     grants: Vec<GrantRow>,
     pending_reviews: Vec<PendingReviewItem>,
     next_pending_approvals: Vec<NextPendingApprovalDto>,
+    owner_prompts: Vec<OwnerPromptDto>,
     saved_rules: Vec<SavedRuleDto>,
     consumers: Vec<PairedConsumerDto>,
     activity: Vec<ActivityRow>,
@@ -1083,6 +1157,7 @@ impl MockWorkspaceService {
                 grants,
                 pending_reviews,
                 next_pending_approvals,
+                owner_prompts: Vec::new(),
                 saved_rules,
                 consumers: Vec::new(),
                 activity,
@@ -3207,6 +3282,105 @@ impl WorkspaceService for MockWorkspaceService {
 
     fn request_popups_enabled(&self) -> bool {
         self.state.read().settings.request_popups
+    }
+
+    async fn list_pending_owner_prompts(&self) -> Result<OwnerPromptsListDto, ServiceError> {
+        let state = self.state.read();
+        let vaults = state
+            .vaults
+            .values()
+            .map(|v| {
+                let id = Uuid::parse_str(&v.summary.id).unwrap_or_else(|_| {
+                    Uuid::new_v5(&Uuid::NAMESPACE_OID, v.summary.id.as_bytes())
+                });
+                OwnerPromptVaultDto {
+                    id,
+                    name: v.summary.name.clone(),
+                    locked: v.summary.locked,
+                }
+            })
+            .collect();
+        Ok(OwnerPromptsListDto {
+            prompts: state.owner_prompts.clone(),
+            vaults,
+            paused: state.manual_paused,
+        })
+    }
+
+    async fn submit_owner_prompt(
+        &self,
+        prompt_id: Uuid,
+        submission: OwnerPromptSubmission,
+    ) -> Result<OwnerPromptOutcome, ServiceError> {
+        let mut state = self.state.write();
+        if state.manual_paused {
+            return Err(ServiceError::Paused("Agent access is paused.".to_owned()));
+        }
+        let Some(pos) = state.owner_prompts.iter().position(|p| p.id == prompt_id) else {
+            return Err(ServiceError::NotFound(format!(
+                "Owner prompt '{prompt_id}' was not found."
+            )));
+        };
+        let prompt = state.owner_prompts.remove(pos);
+        match submission {
+            OwnerPromptSubmission::VaultCredential { vault_id, values } => {
+                let entry_id = Uuid::new_v4();
+                let uri = format!("kp://id/{vault_id}/{entry_id}");
+                let mut field_uris = BTreeMap::new();
+                for k in values.keys() {
+                    if k != "notes" {
+                        let frag = match k.as_str() {
+                            "username" | "password" | "totp" | "url" => k.clone(),
+                            other => format!("attr.{other}"),
+                        };
+                        field_uris.insert(k.clone(), format!("{uri}#{frag}"));
+                    }
+                }
+                let group_path = prompt
+                    .vault_credential
+                    .map(|vc| vc.group_path)
+                    .unwrap_or_else(|| "General".to_owned());
+                Ok(OwnerPromptOutcome::VaultCredential {
+                    uri,
+                    field_uris,
+                    group_path,
+                    title: prompt.title,
+                })
+            }
+            OwnerPromptSubmission::EphemeralSecret { secret } => {
+                if secret.as_str().trim().is_empty() {
+                    state.owner_prompts.insert(pos, prompt);
+                    return Err(ServiceError::Validation(
+                        "Ephemeral secret must not be empty.".to_owned(),
+                    ));
+                }
+                let eph_id = Uuid::new_v4();
+                Ok(OwnerPromptOutcome::EphemeralSecret {
+                    ephemeral_ref: format!("kp-eph://{eph_id}"),
+                    expires_at: std::time::Instant::now() + std::time::Duration::from_secs(120),
+                    allowed_origins: prompt.allowed_origins,
+                })
+            }
+        }
+    }
+
+    async fn deny_owner_prompt(
+        &self,
+        prompt_id: Uuid,
+        _reason: Option<String>,
+    ) -> Result<(), ServiceError> {
+        let mut state = self.state.write();
+        let Some(pos) = state.owner_prompts.iter().position(|p| p.id == prompt_id) else {
+            return Err(ServiceError::NotFound(format!(
+                "Owner prompt '{prompt_id}' was not found."
+            )));
+        };
+        state.owner_prompts.remove(pos);
+        Ok(())
+    }
+
+    async fn generate_owner_password(&self) -> Result<Zeroizing<String>, ServiceError> {
+        Ok(generate_unambiguous_owner_password())
     }
 }
 

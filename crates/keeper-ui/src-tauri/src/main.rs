@@ -10,32 +10,37 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::collections::HashSet;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use keeper_core::sanitize_agent_display_text;
 use keeper_ui::{
-    is_allowed_navigation_url, run_headless_daemon, spawn_session_lock_watcher,
-    start_broker_server, start_consumer_server, start_mcp_connect_bridge, AccessSettingsDto,
-    ActivityFilter, ActivityRow, AgentStatusDto, ClientIntegrationInstallResult,
-    ClipboardCopyReceipt, CreateEntryInput, CreateGroupInput, EntryDetail, EntryRow, GrantRow,
-    GrantStatus, GroupNode, HeadlessDaemonOptions, LiveWorkspaceConfig, LiveWorkspaceService,
-    MockWorkspaceService, MoveEntryOutcome, MoveEntryToVaultInput, NextApprovalDecisionInput,
-    NextApprovalDecisionOutcome, NextPendingApprovalDto, PairConsumerResponseDto,
+    is_allowed_navigation_url, parse_headless_daemon_args, run_headless_daemon,
+    spawn_session_lock_watcher, start_broker_server, start_consumer_server,
+    start_mcp_connect_bridge, AccessSettingsDto, ActivityFilter, ActivityRow, AgentStatusDto,
+    ClientIntegrationInstallResult, ClipboardCopyReceipt, CreateEntryInput, CreateGroupInput,
+    EntryDetail, EntryRow, GrantRow, GrantStatus, GroupNode, HeadlessDaemonOptions,
+    LiveWorkspaceConfig, LiveWorkspaceService, MockWorkspaceService, MoveEntryOutcome,
+    MoveEntryToVaultInput, NextApprovalDecisionInput, NextApprovalDecisionOutcome,
+    NextPendingApprovalDto, OwnerPromptSubmission, OwnerPromptsListDto, PairConsumerResponseDto,
     PairedConsumerDto, PendingReviewItem, ReviewDecisionInput, ReviewDecisionOutcome,
     RunningBrokerServer, RunningMcpRunner, SavedRuleDto, SecretInput, SessionWatcherHandle,
     SettingsUpdateDto, TrustedUiInteractionDto, UpdateApplyOutcome, UpdateCheckOutcome,
     UpdateEntryInput, VaultSummary, WorkspaceInstanceLock, WorkspaceService,
 };
+use keeper_vault::SecretText;
 use parking_lot::Mutex;
+use serde::Deserialize;
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::TrayIconBuilder,
     webview::NewWindowResponse,
     AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
+use tauri_plugin_notification::NotificationExt;
+use uuid::Uuid;
 
 struct TrayMenuHandles {
     status_item: MenuItem<tauri::Wry>,
@@ -53,6 +58,7 @@ struct AppState {
     poller_stop: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     tray_handles: Mutex<Option<TrayMenuHandles>>,
     tray_available: AtomicBool,
+    owner_prompt_count: AtomicUsize,
 }
 
 impl AppState {
@@ -72,6 +78,7 @@ impl AppState {
             poller_stop: Mutex::new(None),
             tray_handles: Mutex::new(None),
             tray_available: AtomicBool::new(false),
+            owner_prompt_count: AtomicUsize::new(0),
         }
     }
 }
@@ -90,48 +97,7 @@ fn parse_desktop_cli_action(args: &[String]) -> Result<DesktopCliAction, String>
     if !args.iter().any(|arg| arg == "--headless") {
         return Ok(DesktopCliAction::Gui);
     }
-
-    let mut data_dir: Option<PathBuf> = None;
-    let mut autonomous_only = false;
-    let mut idx = 0usize;
-    while idx < args.len() {
-        let arg = args[idx].as_str();
-        match arg {
-            "--headless" => {
-                idx += 1;
-            }
-            "--autonomous-only" => {
-                autonomous_only = true;
-                idx += 1;
-            }
-            "--data-dir" => {
-                let value = args
-                    .get(idx + 1)
-                    .filter(|v| !v.is_empty())
-                    .ok_or_else(|| "Missing path argument for --data-dir.".to_owned())?;
-                data_dir = Some(PathBuf::from(value));
-                idx += 2;
-            }
-            _ if arg.starts_with("--data-dir=") => {
-                let value = &arg["--data-dir=".len()..];
-                if value.is_empty() {
-                    return Err("Missing path argument for --data-dir.".to_owned());
-                }
-                data_dir = Some(PathBuf::from(value));
-                idx += 1;
-            }
-            other => {
-                return Err(format!(
-                    "Unrecognized option '{other}' in --headless mode. Supported options: --headless, --data-dir <PATH>, --autonomous-only."
-                ));
-            }
-        }
-    }
-
-    Ok(DesktopCliAction::Headless(HeadlessDaemonOptions {
-        data_dir,
-        autonomous_only,
-    }))
+    parse_headless_daemon_args(args).map(DesktopCliAction::Headless)
 }
 
 fn is_demo_mode_requested() -> bool {
@@ -146,21 +112,71 @@ fn map_err(err: keeper_ui::ServiceError) -> String {
     err.to_string()
 }
 
-fn sync_tray_from_status(app: &AppHandle, state: &AppState, status: &AgentStatusDto) {
-    if let Some(handles) = state.tray_handles.lock().as_ref() {
-        let status_label = if status.desktop_locked {
-            "Status: Desktop Locked".to_string()
-        } else if status.agent_paused {
-            if status.pending_count > 0 {
-                format!("Status: Paused · {} pending", status.pending_count)
+fn map_owner_prompt_err(err: keeper_ui::ServiceError) -> String {
+    match err {
+        keeper_ui::ServiceError::Locked(msg) => format!("vault_locked: {msg}"),
+        keeper_ui::ServiceError::Paused(msg) => format!("paused: {msg}"),
+        keeper_ui::ServiceError::Validation(msg) => format!("invalid_request: {msg}"),
+        keeper_ui::ServiceError::NotFound(msg) => format!("expired: {msg}"),
+        keeper_ui::ServiceError::Conflict(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("expired")
+                || lower.contains("already denied")
+                || lower.contains("already declined")
+            {
+                format!("expired: {msg}")
             } else {
-                "Status: Agent Access Paused".to_string()
+                format!("conflict: {msg}")
             }
-        } else if status.pending_count > 0 {
-            format!("Status: Active · {} pending", status.pending_count)
+        }
+        other => other.to_string(),
+    }
+}
+
+fn total_pending_count(status: &AgentStatusDto, owner_prompt_count: usize) -> usize {
+    status
+        .pending_count
+        .saturating_add(status.next_pending_count)
+        .saturating_add(owner_prompt_count)
+}
+
+fn format_tray_status_label(status: &AgentStatusDto, owner_prompt_count: usize) -> String {
+    let total_pending = total_pending_count(status, owner_prompt_count);
+    if status.desktop_locked {
+        "Status: Desktop Locked".to_string()
+    } else if status.agent_paused {
+        if total_pending > 0 {
+            format!("Status: Paused · {total_pending} pending")
         } else {
-            "Status: Agent Access Active".to_string()
-        };
+            "Status: Agent Access Paused".to_string()
+        }
+    } else if total_pending > 0 {
+        format!("Status: Active · {total_pending} pending")
+    } else {
+        "Status: Agent Access Active".to_string()
+    }
+}
+
+fn format_tray_tooltip(status: &AgentStatusDto, owner_prompt_count: usize) -> String {
+    let total_pending = total_pending_count(status, owner_prompt_count);
+    let base = if status.desktop_locked {
+        "Desktop locked"
+    } else if status.agent_paused {
+        "Agent access paused"
+    } else {
+        "Agent access active"
+    };
+    if total_pending > 0 && !status.desktop_locked {
+        format!("Keeper — {base} · {total_pending} pending")
+    } else {
+        format!("Keeper — {base}")
+    }
+}
+
+fn sync_tray_from_status(app: &AppHandle, state: &AppState, status: &AgentStatusDto) {
+    let owner_prompt_count = state.owner_prompt_count.load(Ordering::SeqCst);
+    if let Some(handles) = state.tray_handles.lock().as_ref() {
+        let status_label = format_tray_status_label(status, owner_prompt_count);
         let pause_label = if status.agent_paused {
             "Resume Agent Access"
         } else {
@@ -173,9 +189,79 @@ fn sync_tray_from_status(app: &AppHandle, state: &AppState, status: &AgentStatus
             .set_enabled(status.broker_enabled && !status.desktop_locked);
     }
     if let Some(tray) = app.tray_by_id("keeper-tray") {
-        let _ = tray.set_tooltip(Some(&status.tray_tooltip));
+        let tooltip = format_tray_tooltip(status, owner_prompt_count);
+        let _ = tray.set_tooltip(Some(&tooltip));
     }
     let _ = app.emit("workspace:status", status);
+}
+
+fn sanitize_notification_body(title: &str) -> String {
+    let sanitized = sanitize_agent_display_text(title, 80);
+    let stripped: String = sanitized
+        .chars()
+        .filter(|c| !matches!(c, '<' | '>' | '&'))
+        .collect();
+    let trimmed = stripped.trim();
+    if trimmed.is_empty() {
+        "An agent is waiting for your approval in Keeper.".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn send_owner_input_notification(app: &AppHandle, raw_title: &str) {
+    let body = sanitize_notification_body(raw_title);
+    if let Err(err) = app
+        .notification()
+        .builder()
+        .title("Keeper needs your input")
+        .body(&body)
+        .show()
+    {
+        tracing::debug!("Best-effort OS notification skipped: {err}");
+    }
+}
+
+fn hide_owner_prompt_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("owner-prompt") {
+        let _ = win.hide();
+    }
+}
+
+fn is_owner_prompt_window_visible(app: &AppHandle) -> bool {
+    app.get_webview_window("owner-prompt")
+        .and_then(|win| win.is_visible().ok())
+        .unwrap_or(false)
+}
+
+fn is_review_window_visible(app: &AppHandle) -> bool {
+    app.get_webview_window("review")
+        .and_then(|win| win.is_visible().ok())
+        .unwrap_or(false)
+}
+
+fn push_owner_prompt_window(app: &AppHandle, list: &OwnerPromptsListDto) {
+    if let Some(win) = app.get_webview_window("owner-prompt") {
+        let _ = win.emit("owner-prompt:load", list);
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+fn push_next_approval_window(app: &AppHandle, items: &[NextPendingApprovalDto]) {
+    if let Some(win) = app.get_webview_window("owner-prompt") {
+        let _ = win.emit("next-approval:load", items);
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+fn emit_main_workspace_refresh(app: &AppHandle) {
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.emit("workspace:refresh", &());
+    }
 }
 
 fn show_main_window(app: &AppHandle) {
@@ -697,6 +783,156 @@ async fn list_pending_next_approvals(
         .map_err(map_err)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubmitOwnerPromptArg {
+    #[serde(default)]
+    vault_id: Option<String>,
+    #[serde(default)]
+    values: Option<BTreeMap<String, SecretText>>,
+    #[serde(default)]
+    secret: Option<SecretText>,
+}
+
+impl SubmitOwnerPromptArg {
+    fn into_submission(self) -> Result<OwnerPromptSubmission, String> {
+        match (self.secret, self.vault_id, self.values) {
+            (Some(secret), None, None) => Ok(OwnerPromptSubmission::EphemeralSecret { secret }),
+            (None, Some(vault_id_raw), Some(values)) => {
+                let vault_id = Uuid::parse_str(vault_id_raw.trim()).map_err(|_| {
+                    "invalid_request: Target vault ID must be a valid UUID.".to_owned()
+                })?;
+                Ok(OwnerPromptSubmission::VaultCredential { vault_id, values })
+            }
+            (Some(_), _, _) => Err(
+                "invalid_request: Ephemeral submission must not include vault_id or values."
+                    .to_owned(),
+            ),
+            (None, _, _) => Err(
+                "invalid_request: Expected either { vault_id, values } or { secret }.".to_owned(),
+            ),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DenyOwnerPromptArg {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn sync_owner_prompt_queue_after_decision(
+    app: &AppHandle,
+    state: &AppState,
+    known_status: Option<&AgentStatusDto>,
+) {
+    let owner_list = state.service.list_pending_owner_prompts().await.ok();
+    let next_list = state.service.list_pending_next_approvals().await.ok();
+    if let Some(ref list) = owner_list {
+        state
+            .owner_prompt_count
+            .store(list.prompts.len(), Ordering::SeqCst);
+    }
+    if let Some(status) = known_status {
+        sync_tray_from_status(app, state, status);
+    } else if let Ok(status) = state.service.get_status().await {
+        sync_tray_from_status(app, state, &status);
+    }
+
+    let owner_empty = owner_list
+        .as_ref()
+        .map(|l| l.prompts.is_empty())
+        .unwrap_or(false);
+    let next_empty = next_list.as_ref().map(|l| l.is_empty()).unwrap_or(false);
+    if owner_empty && next_empty {
+        hide_owner_prompt_window(app);
+    } else if let Some(win) = app.get_webview_window("owner-prompt") {
+        if win.is_visible().unwrap_or(false) {
+            if let Some(ref list) = owner_list {
+                if !list.prompts.is_empty() {
+                    let _ = win.emit("owner-prompt:load", list);
+                } else if let Some(ref next) = next_list {
+                    if !next.is_empty() {
+                        let _ = win.emit("next-approval:load", next);
+                    }
+                }
+            }
+        }
+    }
+    let _ = app.emit("workspace:refresh", &());
+}
+
+#[tauri::command]
+async fn list_pending_owner_prompts(
+    state: State<'_, AppState>,
+) -> Result<OwnerPromptsListDto, String> {
+    let list = state
+        .service
+        .list_pending_owner_prompts()
+        .await
+        .map_err(map_owner_prompt_err)?;
+    state
+        .owner_prompt_count
+        .store(list.prompts.len(), Ordering::SeqCst);
+    Ok(list)
+}
+
+#[tauri::command]
+async fn submit_owner_prompt(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    prompt_id: String,
+    payload: SubmitOwnerPromptArg,
+) -> Result<(), String> {
+    let parsed_id = Uuid::parse_str(prompt_id.trim())
+        .map_err(|_| "invalid_request: Prompt ID must be a valid UUID.".to_owned())?;
+    let submission = payload.into_submission()?;
+    let _ = state
+        .service
+        .submit_owner_prompt(parsed_id, submission)
+        .await
+        .map_err(map_owner_prompt_err)?;
+    sync_owner_prompt_queue_after_decision(&app, &state, None).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn deny_owner_prompt(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    prompt_id: String,
+    reason: Option<String>,
+    payload: Option<DenyOwnerPromptArg>,
+) -> Result<(), String> {
+    let parsed_id = Uuid::parse_str(prompt_id.trim())
+        .map_err(|_| "invalid_request: Prompt ID must be a valid UUID.".to_owned())?;
+    let resolved_reason = reason.or_else(|| payload.and_then(|p| p.reason));
+    state
+        .service
+        .deny_owner_prompt(parsed_id, resolved_reason)
+        .await
+        .map_err(map_owner_prompt_err)?;
+    sync_owner_prompt_queue_after_decision(&app, &state, None).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn generate_owner_password(state: State<'_, AppState>) -> Result<String, String> {
+    let generated = state
+        .service
+        .generate_owner_password()
+        .await
+        .map_err(map_owner_prompt_err)?;
+    Ok((*generated).clone())
+}
+
+#[tauri::command]
+async fn close_owner_prompt_window(app: AppHandle) -> Result<(), String> {
+    hide_owner_prompt_window(&app);
+    Ok(())
+}
+
 #[tauri::command]
 async fn decide_next_approval(
     app: AppHandle,
@@ -708,8 +944,7 @@ async fn decide_next_approval(
         .decide_next_approval(input)
         .await
         .map_err(map_err)?;
-    sync_tray_from_status(&app, &state, &outcome.status);
-    let _ = app.emit("workspace:refresh", &());
+    sync_owner_prompt_queue_after_decision(&app, &state, Some(&outcome.status)).await;
     Ok(outcome)
 }
 
@@ -894,6 +1129,7 @@ async fn set_desktop_locked(
         if let Some(review_win) = app.get_webview_window("review") {
             let _ = review_win.hide();
         }
+        hide_owner_prompt_window(&app);
     }
     sync_tray_from_status(&app, &state, &status);
     Ok(status)
@@ -952,6 +1188,46 @@ fn prewarm_review_window(app: &AppHandle) -> tauri::Result<()> {
             tauri::async_runtime::spawn(async move {
                 let _ = service.close_review_modal().await;
             });
+        }
+    });
+
+    Ok(())
+}
+
+fn prewarm_owner_prompt_window(app: &AppHandle) -> tauri::Result<()> {
+    if app.get_webview_window("owner-prompt").is_some() {
+        return Ok(());
+    }
+    let prompt_win = WebviewWindowBuilder::new(
+        app,
+        "owner-prompt",
+        WebviewUrl::App("index.html?mode=owner-prompt".into()),
+    )
+    .title("Keeper Request")
+    .inner_size(580.0, 680.0)
+    .resizable(true)
+    .center()
+    .always_on_top(true)
+    .visible(false)
+    .on_navigation(|url| {
+        let allowed = is_allowed_navigation_url(url.as_str(), cfg!(debug_assertions));
+        if !allowed {
+            tracing::warn!(%url, "Blocked disallowed owner-prompt popup navigation");
+        }
+        allowed
+    })
+    .on_new_window(|url, _features| {
+        tracing::warn!(%url, "Blocked new window request from owner-prompt popup");
+        NewWindowResponse::Deny
+    })
+    .build()?;
+
+    let app_handle = app.clone();
+    prompt_win.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            // Keep the hardened owner-prompt popup window pre-warmed and reusable.
+            api.prevent_close();
+            hide_owner_prompt_window(&app_handle);
         }
     });
 
@@ -1046,8 +1322,7 @@ async fn shutdown_backend(app: &AppHandle) {
         let _ = tokio::task::spawn_blocking(move || runner.shutdown()).await;
     }
     if let Some(live) = state.live_service.as_ref() {
-        live.stop_vault_reload_poller();
-        live.cancel_all_startup_retries();
+        live.shutdown_cleanup();
     }
     let _ = state.service.lock_all_vaults().await;
     let watcher = state.session_watcher.lock().take();
@@ -1087,6 +1362,53 @@ fn next_popup_review_id(
         .cloned()
 }
 
+fn collect_new_popup_owner_prompt_ids(
+    prompt_ids: &[Uuid],
+    seen_prompts: &mut HashSet<Uuid>,
+    popups_enabled: bool,
+    desktop_locked: bool,
+    review_modal_active: bool,
+) -> Vec<Uuid> {
+    if !popups_enabled {
+        for id in prompt_ids {
+            seen_prompts.insert(*id);
+        }
+        return Vec::new();
+    }
+    if desktop_locked || review_modal_active {
+        return Vec::new();
+    }
+    prompt_ids
+        .iter()
+        .copied()
+        .filter(|id| !seen_prompts.contains(id))
+        .collect()
+}
+
+fn collect_new_popup_next_approval_ids(
+    approval_ids: &[String],
+    seen_approvals: &mut HashSet<String>,
+    popups_enabled: bool,
+    desktop_locked: bool,
+    review_modal_active: bool,
+    owner_prompt_active: bool,
+) -> Vec<String> {
+    if !popups_enabled {
+        for id in approval_ids {
+            seen_approvals.insert(id.clone());
+        }
+        return Vec::new();
+    }
+    if desktop_locked || review_modal_active || owner_prompt_active {
+        return Vec::new();
+    }
+    approval_ids
+        .iter()
+        .filter(|id| !seen_approvals.contains(*id))
+        .cloned()
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WorkspacePollSnapshot {
     pending_count: usize,
@@ -1100,10 +1422,18 @@ struct WorkspacePollSnapshot {
     total_vault_count: usize,
     state_revision: u64,
     review_ids: Vec<String>,
+    owner_prompt_ids: Vec<Uuid>,
+    next_pending_ids: Vec<String>,
 }
 
 impl WorkspacePollSnapshot {
-    fn from_state(status: &AgentStatusDto, state_revision: u64, review_ids: Vec<String>) -> Self {
+    fn from_state(
+        status: &AgentStatusDto,
+        state_revision: u64,
+        review_ids: Vec<String>,
+        owner_prompt_ids: Vec<Uuid>,
+        next_pending_ids: Vec<String>,
+    ) -> Self {
         Self {
             pending_count: status.pending_count,
             next_pending_count: status.next_pending_count,
@@ -1116,6 +1446,8 @@ impl WorkspacePollSnapshot {
             total_vault_count: status.total_vault_count,
             state_revision,
             review_ids,
+            owner_prompt_ids,
+            next_pending_ids,
         }
     }
 }
@@ -1124,6 +1456,8 @@ fn spawn_workspace_poller(app: AppHandle) -> tokio::sync::watch::Sender<bool> {
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
     tauri::async_runtime::spawn(async move {
         let mut seen_reviews: HashSet<String> = HashSet::new();
+        let mut seen_owner_prompts: HashSet<Uuid> = HashSet::new();
+        let mut seen_next_approvals: HashSet<String> = HashSet::new();
         let mut last_snapshot: Option<WorkspacePollSnapshot> = None;
         let mut change_rx = app.state::<AppState>().service.subscribe_state_changes();
 
@@ -1157,11 +1491,44 @@ fn spawn_workspace_poller(app: AppHandle) -> tokio::sync::watch::Sender<bool> {
                 state.service.get_status().await
             };
             if let Ok(status) = status_res {
+                if status.desktop_locked && is_owner_prompt_window_visible(&app) {
+                    hide_owner_prompt_window(&app);
+                }
+
                 let reviews_opt = if status.pending_count == 0 {
                     Some(Vec::new())
                 } else {
                     state.service.list_pending_reviews().await.ok()
                 };
+                let owner_prompts_list = state.service.list_pending_owner_prompts().await.ok();
+                let next_approvals_list = state.service.list_pending_next_approvals().await.ok();
+
+                let owner_prompt_ids: Vec<Uuid> = owner_prompts_list
+                    .as_ref()
+                    .map(|list| list.prompts.iter().map(|p| p.id).collect())
+                    .unwrap_or_default();
+                let next_pending_ids: Vec<String> = next_approvals_list
+                    .as_ref()
+                    .map(|list| list.iter().map(|a| a.request_id.clone()).collect())
+                    .unwrap_or_default();
+
+                state
+                    .owner_prompt_count
+                    .store(owner_prompt_ids.len(), Ordering::SeqCst);
+
+                let current_owner_ids: HashSet<Uuid> = owner_prompt_ids.iter().copied().collect();
+                seen_owner_prompts.retain(|id| current_owner_ids.contains(id));
+
+                let current_next_ids: HashSet<String> = next_pending_ids.iter().cloned().collect();
+                seen_next_approvals.retain(|id| current_next_ids.contains(id));
+
+                if owner_prompt_ids.is_empty()
+                    && next_pending_ids.is_empty()
+                    && is_owner_prompt_window_visible(&app)
+                {
+                    hide_owner_prompt_window(&app);
+                }
+
                 if let Some(reviews) = reviews_opt {
                     let review_ids: Vec<String> =
                         reviews.iter().map(|r| r.request_id.clone()).collect();
@@ -1173,6 +1540,8 @@ fn spawn_workspace_poller(app: AppHandle) -> tokio::sync::watch::Sender<bool> {
                         &status,
                         state_revision,
                         review_ids.clone(),
+                        owner_prompt_ids.clone(),
+                        next_pending_ids.clone(),
                     );
                     if last_snapshot.as_ref() != Some(&snapshot) {
                         sync_tray_from_status(&app, &state, &status);
@@ -1183,13 +1552,68 @@ fn spawn_workspace_poller(app: AppHandle) -> tokio::sync::watch::Sender<bool> {
                     }
 
                     let popups_enabled = state.service.request_popups_enabled();
-                    let modal_active = state.service.has_active_review_modal();
+                    let review_modal_active =
+                        state.service.has_active_review_modal() || is_review_window_visible(&app);
+
+                    let mut popped_owner_window = false;
+                    let new_owner_ids = collect_new_popup_owner_prompt_ids(
+                        &owner_prompt_ids,
+                        &mut seen_owner_prompts,
+                        popups_enabled,
+                        status.desktop_locked,
+                        review_modal_active,
+                    );
+                    if !new_owner_ids.is_empty() {
+                        if let Some(ref list) = owner_prompts_list {
+                            for id in &new_owner_ids {
+                                seen_owner_prompts.insert(*id);
+                                if let Some(prompt) = list.prompts.iter().find(|p| p.id == *id) {
+                                    send_owner_input_notification(&app, &prompt.title);
+                                }
+                            }
+                            push_owner_prompt_window(&app, list);
+                            emit_main_workspace_refresh(&app);
+                            popped_owner_window = true;
+                        }
+                    }
+
+                    let owner_prompt_active = !owner_prompt_ids.is_empty();
+                    let new_next_ids = collect_new_popup_next_approval_ids(
+                        &next_pending_ids,
+                        &mut seen_next_approvals,
+                        popups_enabled,
+                        status.desktop_locked,
+                        review_modal_active,
+                        owner_prompt_active,
+                    );
+                    if !new_next_ids.is_empty() {
+                        if let Some(ref next_items) = next_approvals_list {
+                            for id in &new_next_ids {
+                                seen_next_approvals.insert(id.clone());
+                                if let Some(item) = next_items.iter().find(|a| a.request_id == *id)
+                                {
+                                    let notif_title = if item.summary.trim().is_empty() {
+                                        item.entry_title.as_str()
+                                    } else {
+                                        item.summary.as_str()
+                                    };
+                                    send_owner_input_notification(&app, notif_title);
+                                }
+                            }
+                            push_next_approval_window(&app, next_items);
+                            emit_main_workspace_refresh(&app);
+                            popped_owner_window = true;
+                        }
+                    }
+
+                    let owner_window_active =
+                        popped_owner_window || is_owner_prompt_window_visible(&app);
                     if let Some(request_id) = next_popup_review_id(
                         &review_ids,
                         &mut seen_reviews,
                         popups_enabled,
                         status.desktop_locked,
-                        modal_active,
+                        review_modal_active || owner_window_active,
                     ) {
                         if let Ok(opened) = state.service.open_review_modal(&request_id).await {
                             seen_reviews.insert(request_id);
@@ -1303,6 +1727,7 @@ fn main() {
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             show_main_window(app);
         }))
+        .plugin(tauri_plugin_notification::init())
         .plugin(navigation_guard_plugin())
         .setup(|app| {
             let (service, live_service, instance_lock): (
@@ -1351,6 +1776,7 @@ fn main() {
 
             let handle = app.handle();
             prewarm_review_window(handle)?;
+            prewarm_owner_prompt_window(handle)?;
             match setup_tray(handle) {
                 Ok(()) => {
                     handle
@@ -1447,6 +1873,7 @@ fn main() {
 
                     live.start_startup_auto_unlock().await;
                     live.start_vault_reload_poller();
+                    live.start_ephemeral_purge_sweeper();
                     let _ = app_for_init.emit("workspace:refresh", &());
                 }
                 if let Ok(status) = state.service.get_status().await {
@@ -1497,6 +1924,11 @@ fn main() {
             list_pending_reviews,
             list_pending_next_approvals,
             decide_next_approval,
+            list_pending_owner_prompts,
+            submit_owner_prompt,
+            deny_owner_prompt,
+            generate_owner_password,
+            close_owner_prompt_window,
             list_saved_rules,
             set_saved_rule_enabled,
             revoke_saved_rule,
@@ -1532,7 +1964,30 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
+
+    fn sample_status(pending: usize, next_pending: usize) -> AgentStatusDto {
+        AgentStatusDto {
+            agent_paused: false,
+            broker_enabled: true,
+            desktop_locked: false,
+            session_lock_state: "unlocked".to_owned(),
+            session_lock_unavailable: false,
+            idle_auto_lock_minutes: None,
+            auto_approve_enabled: true,
+            pending_count: pending,
+            next_pending_count: next_pending,
+            security_alert_count: 0,
+            active_token_count: 1,
+            unlocked_vault_count: 1,
+            total_vault_count: 1,
+            clipboard_clear_in_secs: None,
+            notice: None,
+            tray_tooltip: "Keeper — Agent access active".to_owned(),
+        }
+    }
 
     #[test]
     fn poller_queues_simultaneous_reviews_and_respects_active_modal_and_lock() {
@@ -1584,35 +2039,250 @@ mod tests {
     }
 
     #[test]
-    fn poller_snapshot_detects_broker_state_revision_changes_without_pending_reviews() {
-        let status = AgentStatusDto {
-            agent_paused: false,
-            broker_enabled: true,
-            desktop_locked: false,
-            session_lock_state: "unlocked".to_owned(),
-            session_lock_unavailable: false,
-            idle_auto_lock_minutes: None,
-            auto_approve_enabled: true,
-            pending_count: 0,
-            next_pending_count: 0,
-            security_alert_count: 0,
-            active_token_count: 1,
-            unlocked_vault_count: 1,
-            total_vault_count: 1,
-            clipboard_clear_in_secs: None,
-            notice: None,
-            tray_tooltip: "Keeper — Agent access active".to_owned(),
-        };
-        let before = WorkspacePollSnapshot::from_state(&status, 4, Vec::new());
-        let after = WorkspacePollSnapshot::from_state(&status, 5, Vec::new());
-        assert_ne!(
-            before, after,
-            "broker vault edits must change poll snapshot even when status counters are unchanged"
+    fn poller_coordinates_owner_prompts_and_next_approvals_without_clobbering() {
+        let p1 = Uuid::new_v4();
+        let p2 = Uuid::new_v4();
+        let mut seen_owner = HashSet::new();
+        let mut seen_next = HashSet::new();
+        let next_ids = vec!["next-1".to_owned()];
+
+        // Desktop locked: neither pops and neither is dropped into seen.
+        assert!(
+            collect_new_popup_owner_prompt_ids(&[p1], &mut seen_owner, true, true, false)
+                .is_empty()
+        );
+        assert!(collect_new_popup_next_approval_ids(
+            &next_ids,
+            &mut seen_next,
+            true,
+            true,
+            false,
+            false
+        )
+        .is_empty());
+        assert!(seen_owner.is_empty());
+        assert!(seen_next.is_empty());
+
+        // Legacy review active: neither pops and neither is marked seen.
+        assert!(
+            collect_new_popup_owner_prompt_ids(&[p1], &mut seen_owner, true, false, true)
+                .is_empty()
+        );
+        assert!(collect_new_popup_next_approval_ids(
+            &next_ids,
+            &mut seen_next,
+            true,
+            false,
+            true,
+            false
+        )
+        .is_empty());
+        assert!(seen_owner.is_empty());
+        assert!(seen_next.is_empty());
+
+        // Unlocked with active owner prompt: owner prompt pops, Next approval defers unseen.
+        let new_owner =
+            collect_new_popup_owner_prompt_ids(&[p1, p2], &mut seen_owner, true, false, false);
+        assert_eq!(new_owner, vec![p1, p2]);
+        for id in new_owner {
+            seen_owner.insert(id);
+        }
+        assert!(collect_new_popup_next_approval_ids(
+            &next_ids,
+            &mut seen_next,
+            true,
+            false,
+            false,
+            true
+        )
+        .is_empty());
+        assert!(seen_next.is_empty());
+
+        // Once owner prompts clear, queued Next approval pops immediately.
+        let new_next = collect_new_popup_next_approval_ids(
+            &next_ids,
+            &mut seen_next,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(new_next, vec!["next-1".to_owned()]);
+        seen_next.insert("next-1".to_owned());
+
+        // Popups disabled marks newly arrived items seen without popping.
+        let p3 = Uuid::new_v4();
+        let next2 = vec!["next-2".to_owned()];
+        assert!(
+            collect_new_popup_owner_prompt_ids(&[p3], &mut seen_owner, false, false, false)
+                .is_empty()
+        );
+        assert!(collect_new_popup_next_approval_ids(
+            &next2,
+            &mut seen_next,
+            false,
+            false,
+            false,
+            false
+        )
+        .is_empty());
+        assert!(seen_owner.contains(&p3));
+        assert!(seen_next.contains("next-2"));
+    }
+
+    #[test]
+    fn poller_snapshot_tracks_revision_owner_prompts_and_next_approvals_independently() {
+        let status = sample_status(0, 0);
+        let p1 = Uuid::new_v4();
+
+        let base =
+            WorkspacePollSnapshot::from_state(&status, 4, Vec::new(), Vec::new(), Vec::new());
+        let rev_changed =
+            WorkspacePollSnapshot::from_state(&status, 5, Vec::new(), Vec::new(), Vec::new());
+        let owner_changed =
+            WorkspacePollSnapshot::from_state(&status, 4, Vec::new(), vec![p1], Vec::new());
+        let next_changed = WorkspacePollSnapshot::from_state(
+            &status,
+            4,
+            Vec::new(),
+            Vec::new(),
+            vec!["next-1".to_owned()],
+        );
+
+        assert_ne!(base, rev_changed);
+        assert_ne!(base, owner_changed);
+        assert_ne!(base, next_changed);
+    }
+
+    #[test]
+    fn tray_labels_and_tooltips_sum_all_pending_queues() {
+        let status = sample_status(1, 2);
+        assert_eq!(total_pending_count(&status, 3), 6);
+        assert_eq!(
+            format_tray_status_label(&status, 3),
+            "Status: Active · 6 pending"
+        );
+        assert_eq!(
+            format_tray_tooltip(&status, 3),
+            "Keeper — Agent access active · 6 pending"
+        );
+
+        let mut paused = sample_status(0, 1);
+        paused.agent_paused = true;
+        assert_eq!(
+            format_tray_status_label(&paused, 1),
+            "Status: Paused · 2 pending"
+        );
+        assert_eq!(
+            format_tray_tooltip(&paused, 1),
+            "Keeper — Agent access paused · 2 pending"
+        );
+
+        let mut locked = sample_status(2, 2);
+        locked.desktop_locked = true;
+        assert_eq!(
+            format_tray_status_label(&locked, 2),
+            "Status: Desktop Locked"
+        );
+        assert_eq!(format_tray_tooltip(&locked, 2), "Keeper — Desktop locked");
+    }
+
+    #[test]
+    fn notification_body_sanitizes_control_bidi_markup_and_caps_length() {
+        let dirty = "  <b>Cloud\u{202E} & Staging\u{200B}</b>\n\t<script>alert(1)</script>  ";
+        let clean = sanitize_notification_body(dirty);
+        assert!(!clean.contains('<'));
+        assert!(!clean.contains('>'));
+        assert!(!clean.contains('&'));
+        assert!(!clean.contains('\u{202E}'));
+        assert!(!clean.contains('\u{200B}'));
+        assert!(!clean.contains('\n'));
+        assert!(clean.contains("Cloud"));
+        assert!(clean.contains("Staging"));
+
+        let long_title = "A".repeat(200);
+        let capped = sanitize_notification_body(&long_title);
+        assert!(capped.chars().count() <= 80);
+
+        let empty_after_strip = "<>&\u{202E}\u{200B}\n\t";
+        assert_eq!(
+            sanitize_notification_body(empty_after_strip),
+            "An agent is waiting for your approval in Keeper."
         );
     }
 
     #[test]
-    fn desktop_cli_parses_version_and_headless_flags() {
+    fn owner_prompt_arg_parses_vault_and_ephemeral_and_maps_error_codes() {
+        let vault_id = Uuid::new_v4();
+        let vault_arg: SubmitOwnerPromptArg = serde_json::from_value(serde_json::json!({
+            "vault_id": vault_id.to_string(),
+            "values": { "username": "ops", "password": "secret-value" }
+        }))
+        .unwrap();
+        match vault_arg.into_submission().unwrap() {
+            OwnerPromptSubmission::VaultCredential {
+                vault_id: parsed,
+                values,
+            } => {
+                assert_eq!(parsed, vault_id);
+                assert_eq!(values.get("username").map(|s| s.as_str()), Some("ops"));
+                assert_eq!(
+                    values.get("password").map(|s| s.as_str()),
+                    Some("secret-value")
+                );
+            }
+            _ => panic!("expected vault credential submission"),
+        }
+
+        let eph_arg: SubmitOwnerPromptArg = serde_json::from_value(serde_json::json!({
+            "secret": "482910"
+        }))
+        .unwrap();
+        match eph_arg.into_submission().unwrap() {
+            OwnerPromptSubmission::EphemeralSecret { secret } => {
+                assert_eq!(secret.as_str(), "482910");
+            }
+            _ => panic!("expected ephemeral secret submission"),
+        }
+
+        let bad_uuid: SubmitOwnerPromptArg = serde_json::from_value(serde_json::json!({
+            "vault_id": "not-a-uuid",
+            "values": {}
+        }))
+        .unwrap();
+        assert!(bad_uuid
+            .into_submission()
+            .unwrap_err()
+            .contains("invalid_request"));
+
+        assert!(
+            map_owner_prompt_err(keeper_ui::ServiceError::Locked("Locked".to_owned()))
+                .contains("vault_locked")
+        );
+        assert!(
+            map_owner_prompt_err(keeper_ui::ServiceError::Paused("Paused".to_owned()))
+                .contains("paused")
+        );
+        assert!(
+            map_owner_prompt_err(keeper_ui::ServiceError::Validation("Bad".to_owned()))
+                .contains("invalid_request")
+        );
+        assert!(map_owner_prompt_err(keeper_ui::ServiceError::Conflict(
+            "Prompt already handled".to_owned()
+        ))
+        .contains("conflict"));
+        assert!(map_owner_prompt_err(keeper_ui::ServiceError::Conflict(
+            "Prompt has expired".to_owned()
+        ))
+        .contains("expired"));
+        assert!(
+            map_owner_prompt_err(keeper_ui::ServiceError::NotFound("Prompt".to_owned()))
+                .contains("expired")
+        );
+    }
+
+    #[test]
+    fn desktop_cli_delegates_to_shared_headless_parser_with_owner_plane_and_e2e_gating() {
         assert_eq!(
             parse_desktop_cli_action(&["--version".to_owned()]).unwrap(),
             DesktopCliAction::Version
@@ -1625,30 +2295,82 @@ mod tests {
             parse_desktop_cli_action(&[]).unwrap(),
             DesktopCliAction::Gui
         );
+
+        let parsed = parse_desktop_cli_action(&[
+            "--headless".to_owned(),
+            "--data-dir".to_owned(),
+            "/tmp/keeper-data".to_owned(),
+            "--autonomous-only".to_owned(),
+            "--owner-plane-bind".to_owned(),
+            "127.0.0.1:18430".to_owned(),
+            "--owner-plane-host".to_owned(),
+            "keeper.internal".to_owned(),
+            "--owner-plane-host=keeper-alt.internal".to_owned(),
+        ])
+        .unwrap();
         assert_eq!(
-            parse_desktop_cli_action(&[
-                "--headless".to_owned(),
-                "--data-dir".to_owned(),
-                "/tmp/keeper-data".to_owned(),
-                "--autonomous-only".to_owned(),
-            ])
-            .unwrap(),
+            parsed,
             DesktopCliAction::Headless(HeadlessDaemonOptions {
                 data_dir: Some(PathBuf::from("/tmp/keeper-data")),
                 autonomous_only: true,
+                owner_plane_bind: "127.0.0.1:18430".to_owned(),
+                owner_plane_hosts: vec![
+                    "keeper.internal".to_owned(),
+                    "keeper-alt.internal".to_owned(),
+                ],
+                ..HeadlessDaemonOptions::default()
             })
         );
+
+        let disabled = parse_desktop_cli_action(&[
+            "--headless".to_owned(),
+            "--data-dir=/tmp/keeper-inline".to_owned(),
+            "--owner-plane-disable".to_owned(),
+        ])
+        .unwrap();
         assert_eq!(
-            parse_desktop_cli_action(&[
-                "--headless".to_owned(),
-                "--data-dir=/tmp/keeper-inline".to_owned(),
-            ])
-            .unwrap(),
+            disabled,
             DesktopCliAction::Headless(HeadlessDaemonOptions {
                 data_dir: Some(PathBuf::from("/tmp/keeper-inline")),
-                autonomous_only: false,
+                owner_plane_disable: true,
+                ..HeadlessDaemonOptions::default()
             })
         );
+
+        // E2E flags MUST be rejected without --e2e-mode.
+        assert!(parse_desktop_cli_action(&[
+            "--headless".to_owned(),
+            "--owner-plane-passphrase-stdin".to_owned(),
+        ])
+        .is_err());
+        assert!(parse_desktop_cli_action(&[
+            "--headless".to_owned(),
+            "--e2e-broker-endpoint".to_owned(),
+            "pipe://test".to_owned(),
+        ])
+        .is_err());
+
+        // E2E flags succeed when gated by --e2e-mode.
+        let e2e = parse_desktop_cli_action(&[
+            "--headless".to_owned(),
+            "--e2e-mode".to_owned(),
+            "--e2e-broker-endpoint".to_owned(),
+            "pipe://test-broker".to_owned(),
+            "--e2e-skip-mcp-runner".to_owned(),
+            "--owner-plane-passphrase-stdin".to_owned(),
+        ])
+        .unwrap();
+        assert_eq!(
+            e2e,
+            DesktopCliAction::Headless(HeadlessDaemonOptions {
+                e2e_mode: true,
+                e2e_broker_endpoint: Some("pipe://test-broker".to_owned()),
+                e2e_skip_mcp_runner: true,
+                owner_plane_passphrase_stdin: true,
+                ..HeadlessDaemonOptions::default()
+            })
+        );
+
         assert!(
             parse_desktop_cli_action(&["--headless".to_owned(), "--data-dir".to_owned(),]).is_err()
         );

@@ -45,8 +45,8 @@ pub const TOOL_SELECTION_GUIDE: &str = "Tool selection guide:\n\
 - Remote SSH/SFTP -> ssh_exec / ssh_transfer (Tier 1, secret hidden)\n\
 - Local non-HTTP CLI (psql, kubectl, terraform) -> run_command (Tier 2, output redacted)";
 
-/// Canonical ordered list of the 11 crisp Keeper Next MCP tools exposed by default.
-pub const NEXT_TOOL_NAMES: [&str; 11] = [
+/// Canonical ordered list of the 13 crisp Keeper Next MCP tools exposed by default.
+pub const NEXT_TOOL_NAMES: [&str; 13] = [
     "search_secrets",
     "http_request",
     "proxy_run",
@@ -58,6 +58,8 @@ pub const NEXT_TOOL_NAMES: [&str; 11] = [
     "vault_edit",
     "approval_status",
     "pair_consumer",
+    "request_vault_credential",
+    "prompt_ephemeral_secret",
 ];
 
 /// Instructions returned in MCP `initialize` responses for default Keeper Next mode.
@@ -68,20 +70,22 @@ Tool selection guide:\n\
 - HTTPS CLI (git, curl, node, python, npm, cargo) -> proxy_run (Tier 1, secret hidden)\n\
 - Remote SSH/SFTP -> ssh_exec / ssh_transfer (Tier 1, secret hidden)\n\
 - Local non-HTTP CLI (psql, kubectl, terraform) -> run_command (Tier 2, output redacted)\n\
+- Ask owner for a new permanent account saved to .kdbx -> request_vault_credential\n\
+- Ask owner for a one-time code/PIN/secret (RAM-only kp-eph://, Tier 1 only) -> prompt_ephemeral_secret\n\
 If a call returns {status: \"pending_approval\", request_id}, poll approval_status or retry with the same request_id.";
 
-/// Returns `true` when `name` is one of the 11 default Keeper Next MCP tools.
+/// Returns `true` when `name` is one of the 13 default Keeper Next MCP tools.
 pub fn is_next_tool(name: &str) -> bool {
     NEXT_TOOL_NAMES.contains(&name)
 }
 
-/// Returns a cached reference to the 11 default Keeper Next MCP tool JSON definitions.
+/// Returns a cached reference to the 13 default Keeper Next MCP tool JSON definitions.
 pub fn cached_next_tools() -> &'static [Value] {
     static NEXT_TOOLS: OnceLock<Vec<Value>> = OnceLock::new();
     NEXT_TOOLS.get_or_init(build_next_tools)
 }
 
-/// Returns a cloned vector of the 11 default Keeper Next MCP tool definitions.
+/// Returns a cloned vector of the 13 default Keeper Next MCP tool definitions.
 pub fn next_tools() -> Vec<Value> {
     cached_next_tools().to_vec()
 }
@@ -1367,13 +1371,13 @@ fn build_next_tools() -> Vec<Value> {
         // 2. http_request
         build_next_tool(
             "http_request",
-            "Tier 1 (secret hidden): Execute a single HTTPS API call using a kp:// secret URI. Redirects disabled by default; response headers and body scrubbed. Tool selection: Single HTTPS API call -> http_request; HTTPS CLI -> proxy_run; Remote SSH/SFTP -> ssh_exec / ssh_transfer; Local non-HTTP CLI -> run_command.",
+            "Tier 1 (secret hidden): Execute a single HTTPS API call using a kp:// or single-use RAM-only kp-eph://<uuid> secret URI (auth=basic is not supported for kp-eph://). Redirects disabled by default; response headers and body scrubbed. Tool selection: Single HTTPS API call -> http_request; HTTPS CLI -> proxy_run; Remote SSH/SFTP -> ssh_exec / ssh_transfer; Local non-HTTP CLI -> run_command.",
             props_from(vec![
                 (
                     "uri",
                     json!({
                         "type": "string",
-                        "description": "Canonical kp:// or kp://id/... secret URI."
+                        "description": "Canonical kp://, kp://id/..., or RAM-only single-use kp-eph://<uuid> secret URI."
                     }),
                 ),
                 (
@@ -1394,7 +1398,7 @@ fn build_next_tools() -> Vec<Value> {
                     "auth",
                     json!({
                         "enum": ["bearer", "basic", "template", "none"],
-                        "description": "Auth injection mode (default: bearer)."
+                        "description": "Auth injection mode (default: bearer; basic is rejected for kp-eph://)."
                     }),
                 ),
                 (
@@ -1446,7 +1450,7 @@ fn build_next_tools() -> Vec<Value> {
         // 3. proxy_run
         build_next_tool(
             "proxy_run",
-            "Tier 1 (secret hidden): Run an HTTPS CLI (git, curl, node, python, npm, cargo) behind Keeper's zero-knowledge placeholder MITM proxy. Real secrets NEVER enter the child process; unapproved origins are blocked with 403. Tool selection: Single HTTPS API call -> http_request; HTTPS CLI -> proxy_run; Remote SSH/SFTP -> ssh_exec / ssh_transfer; Local non-HTTP CLI -> run_command.",
+            "Tier 1 (secret hidden): Run an HTTPS CLI (git, curl, node, python, npm, cargo) behind Keeper's zero-knowledge placeholder MITM proxy using kp:// or single-use kp-eph://<uuid> URIs. Real secrets NEVER enter the child process; unapproved origins are blocked with 403. Tool selection: Single HTTPS API call -> http_request; HTTPS CLI -> proxy_run; Remote SSH/SFTP -> ssh_exec / ssh_transfer; Local non-HTTP CLI -> run_command.",
             props_from(vec![
                 (
                     "secrets",
@@ -1457,13 +1461,16 @@ fn build_next_tools() -> Vec<Value> {
                             "type": "object",
                             "properties": {
                                 "env_var": {"type": "string"},
-                                "uri": {"type": "string"},
+                                "uri": {
+                                    "type": "string",
+                                    "description": "Canonical kp://, kp://id/..., or RAM-only single-use kp-eph://<uuid> secret URI."
+                                },
                                 "origins": {"type": "array", "items": {"type": "string"}}
                             },
                             "required": ["env_var", "uri"],
                             "additionalProperties": false
                         },
-                        "description": "Secret mappings injected as KP_PH_... placeholders into child env."
+                        "description": "Secret mappings (kp:// or single-use kp-eph://<uuid>) injected as KP_PH_... placeholders into child env."
                     }),
                 ),
                 (
@@ -1556,16 +1563,19 @@ fn build_next_tools() -> Vec<Value> {
         // 5. ssh_exec
         build_next_tool(
             "ssh_exec",
-            "Tier 1 (secret hidden): Run a remote command over pure-Rust SSH (russh) without exposing credentials. Tool selection: Single HTTPS API call -> http_request; HTTPS CLI -> proxy_run; Remote SSH/SFTP -> ssh_exec / ssh_transfer; Local non-HTTP CLI -> run_command.",
+            "Tier 1 (secret hidden): Run a remote command over pure-Rust SSH (russh) without exposing credentials. Provide either (vault, entry) or (username, password_uri); supports kp:// and single-use kp-eph://<uuid> URIs (host_key_sha256 is required when using kp-eph:// without a vault entry). Tool selection: Single HTTPS API call -> http_request; HTTPS CLI -> proxy_run; Remote SSH/SFTP -> ssh_exec / ssh_transfer; Local non-HTTP CLI -> run_command.",
             props_from(vec![
-                ("vault", uuid_ref()),
-                ("entry", uuid_ref()),
+                ("vault", uuid_ref_with_desc("Optional vault UUID (required with entry unless authenticating via username + password_uri).")),
+                ("entry", uuid_ref_with_desc("Optional entry UUID (required with vault unless authenticating via username + password_uri).")),
                 ("origin", json!({"type": "string", "description": "Approved SSH origin (e.g. ssh://host:22)."})),
                 ("command", json!({"type": "string", "minLength": 1, "maxLength": 4096})),
                 ("sudo", json!({"type": "boolean"})),
-                ("sudo_entry", uuid_ref()),
+                ("sudo_entry", uuid_ref_with_desc("Optional separate entry UUID in the same vault for sudo password (requires sudo=true).")),
+                ("username", json!({"type": "string", "minLength": 1, "maxLength": 256, "description": "Optional SSH username (required when authenticating via password_uri without vault/entry)."})),
+                ("password_uri", json!({"type": "string", "description": "Optional kp:// or single-use kp-eph://<uuid> secret URI for SSH password authentication."})),
+                ("sudo_secret_uri", json!({"type": "string", "description": "Optional kp:// or single-use kp-eph://<uuid> secret URI for sudo password (requires sudo=true; mutually exclusive with sudo_entry)."})),
                 ("attachment", json!({"type": "string", "minLength": 1, "maxLength": 160})),
-                ("host_key_sha256", json!({"type": "string"})),
+                ("host_key_sha256", json!({"type": "string", "description": "Expected SSH host key fingerprint (64-hex or SHA256:<b64>; required when using kp-eph:// without a vault entry)."})),
                 ("timeout", json!({"type": "integer", "minimum": 1, "maximum": MAX_SSH_TIMEOUT})),
                 ("reuse_minutes", json!({"type": "integer", "minimum": 1, "maximum": MAX_SSH_REUSE_MINUTES})),
                 ("request_id", uuid_ref_with_desc("Optional pending JIT approval request_id.")),
@@ -1573,7 +1583,7 @@ fn build_next_tools() -> Vec<Value> {
                 ("session_token", json!({"type": "string"})),
                 ("profile", json!({"type": "string", "pattern": PROFILE_NAME_PATTERN})),
             ]),
-            &["vault", "entry", "origin", "command"],
+            &["origin", "command"],
             false,
         ),
         // 6. ssh_transfer
@@ -1620,12 +1630,13 @@ fn build_next_tools() -> Vec<Value> {
         // 8. mint_secret_ref
         build_next_tool(
             "mint_secret_ref",
-            "Tier 3 (consumer-isolated): Mint a single-use, TTL-bounded opaque kpref_... token bound to (consumer_id, origin). Agents can NEVER redeem secretRefs; only the authenticated out-of-band consumer can redeem once.",
+            "Tier 3 (consumer-isolated): Mint a single-use, TTL-bounded opaque kpref_... token from a kp:// or RAM-only kp-eph://<uuid> URI bound to (consumer_id, origin). Agents can NEVER redeem secretRefs; only the authenticated out-of-band consumer can redeem once.",
             props_from(vec![
-                ("uri", json!({"type": "string", "description": "Canonical kp:// or kp://id/... secret URI."})),
+                ("uri", json!({"type": "string", "description": "Canonical kp://, kp://id/..., or RAM-only single-use kp-eph://<uuid> secret URI."})),
                 ("consumer_id", json!({"type": "string", "minLength": 1, "maxLength": 128})),
                 ("origin", json!({"type": "string", "description": "Approved target origin bound to this secretRef."})),
-                ("ttl_secs", json!({"type": "integer", "minimum": 1, "maximum": 600, "description": "TTL in seconds (default 300, max 600)."})),
+                ("field", json!({"enum": ["password", "totp"], "description": "Optional field label for kp-eph:// secretRef redemption ('password' or 'totp'; omit for kp:// URIs which use #<field> fragments)."})),
+                ("ttl_secs", json!({"type": "integer", "minimum": 1, "maximum": 600, "description": "TTL in seconds (default 300, max 600; clamped to remaining ephemeral TTL for kp-eph://)."})),
                 ("request_id", uuid_ref_with_desc("Optional pending JIT approval request_id.")),
                 ("wait_timeout_sec", json!({"type": "integer", "minimum": 0, "maximum": 120})),
                 ("session_token", json!({"type": "string"})),
@@ -1682,10 +1693,10 @@ fn build_next_tools() -> Vec<Value> {
         // 10. approval_status
         build_next_tool(
             "approval_status",
-            "Check the current status (pending | approved | denied | expired | not_found) of a bounded JIT approval request_id.",
+            "Check the current status (pending | approved | denied | expired | consumed | not_found) of a bounded JIT approval or owner prompt request_id.",
             props_from(vec![(
                 "request_id",
-                uuid_ref_with_desc("JIT approval request_id UUID returned by a pending call."),
+                uuid_ref_with_desc("Pending JIT approval or owner prompt request_id UUID."),
             )]),
             &["request_id"],
             true,
@@ -1715,6 +1726,165 @@ fn build_next_tools() -> Vec<Value> {
                 ),
             ]),
             &["consumer_id", "allowed_exe_path"],
+            false,
+        ),
+        // 12. request_vault_credential
+        build_next_tool(
+            "request_vault_credential",
+            "Ask the owner (via Desktop UI or Headless Owner Plane) to enter a permanent account credential saved atomically into KeePass (.kdbx) with missing groups created and keeper.origins + keeper.tier='proxy' pinned. Returns only deterministic kp://id/... URIs and metadata (zero raw secrets). At least one of url or allowed_origins is required.",
+            props_from(vec![
+                (
+                    "title",
+                    json!({
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 120,
+                        "description": "Short human-readable entry title shown to the owner and saved in KeePass."
+                    }),
+                ),
+                (
+                    "reason",
+                    json!({
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 500,
+                        "description": "Clear explanation shown to the owner describing why this credential is needed."
+                    }),
+                ),
+                (
+                    "group_path",
+                    json!({
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 520,
+                        "description": "Target KeePass folder path separated by '/' (1 to 8 segments, e.g. 'Business/Hosting')."
+                    }),
+                ),
+                (
+                    "url",
+                    json!({
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 2048,
+                        "description": "Optional login or API URL (at least one of url or allowed_origins is required; origin must be https://, ssh://, or loopback http://)."
+                    }),
+                ),
+                (
+                    "allowed_origins",
+                    json!({
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 8,
+                        "uniqueItems": true,
+                        "items": {"type": "string", "minLength": 1, "maxLength": 2048},
+                        "description": "Optional list of approved origins saved to keeper.origins (at least one of url or allowed_origins is required; https://, ssh://, or loopback http://)."
+                    }),
+                ),
+                (
+                    "fields",
+                    json!({
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 8,
+                        "uniqueItems": true,
+                        "items": {
+                            "type": "string",
+                            "pattern": "^[a-z][a-z0-9_]{1,31}$"
+                        },
+                        "description": "Non-empty list of fields to collect (built-in: username, password, token, totp, url, notes; or custom lowercase protected attributes matching ^[a-z][a-z0-9_]{1,31}$)."
+                    }),
+                ),
+                (
+                    "vault",
+                    json!({
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 160,
+                        "description": "Optional target vault UUID or display name."
+                    }),
+                ),
+                (
+                    "wait_timeout_sec",
+                    json!({
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 300,
+                        "description": "Bounded wait timeout in seconds (default 180, max 300; pass 0 to enqueue and return pending_approval immediately)."
+                    }),
+                ),
+                (
+                    "request_id",
+                    uuid_ref_with_desc("Optional pending owner prompt request_id UUID for caller-bound idempotent re-attach."),
+                ),
+            ]),
+            &["title", "reason", "group_path", "fields"],
+            false,
+        ),
+        // 13. prompt_ephemeral_secret
+        build_next_tool(
+            "prompt_ephemeral_secret",
+            "Ask the owner (via Desktop UI or Headless Owner Plane) for a one-time RAM-only ephemeral secret (OTP/2FA code, temporary password, or token). Never saved to disk or .kdbx; single-use with a 120s TTL; returns opaque kp-eph://<uuid> usable ONLY in Tier 1 tools (http_request, proxy_run, ssh_exec, mint_secret_ref) and strictly prohibited in Tier 2 run_command.",
+            props_from(vec![
+                (
+                    "title",
+                    json!({
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 120,
+                        "description": "Short human-readable prompt title shown to the owner."
+                    }),
+                ),
+                (
+                    "reason",
+                    json!({
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 500,
+                        "description": "Clear explanation shown to the owner describing why this one-time secret is needed."
+                    }),
+                ),
+                (
+                    "kind",
+                    json!({
+                        "enum": ["otp", "password", "token"],
+                        "description": "Type of one-time secret requested: otp, password, or token."
+                    }),
+                ),
+                (
+                    "allowed_origins",
+                    json!({
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 8,
+                        "uniqueItems": true,
+                        "items": {"type": "string", "minLength": 1, "maxLength": 2048},
+                        "description": "Non-empty list of approved origins (https://, ssh://, or loopback http://) pinning where kp-eph:// may be consumed."
+                    }),
+                ),
+                (
+                    "consumer_id",
+                    json!({
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "description": "Optional out-of-band consumer ID (for example 'fish') pinning mint_secret_ref redemption."
+                    }),
+                ),
+                (
+                    "wait_timeout_sec",
+                    json!({
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 300,
+                        "description": "Bounded wait timeout in seconds (default 180, max 300; pass 0 to enqueue and return pending_approval immediately)."
+                    }),
+                ),
+                (
+                    "request_id",
+                    uuid_ref_with_desc("Optional pending owner prompt request_id UUID for caller-bound idempotent re-attach."),
+                ),
+            ]),
+            &["title", "reason", "kind", "allowed_origins"],
             false,
         ),
     ]

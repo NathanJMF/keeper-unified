@@ -16,21 +16,26 @@ keeper-transports.workspace = true
 keeper-vault.workspace = true
 keeper-platform.workspace = true
 
+argon2.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 clap.workspace = true
 hex.workspace = true
+hmac.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 parking_lot.workspace = true
+rand.workspace = true
+rcgen.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
@@ -48,6 +53,7 @@ libc = "0.2"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
+    "Win32_System_Console",
     "Win32_System_IO",
 ] }
 
